@@ -1,0 +1,3730 @@
+"""FoxDen Switcher: a theme for every OBS scene.
+
+Pages: Dashboard, Scene Switcher (filter + multi-select), Scene Builder (canvas layout
+designer, v2.1), Themes (one theme per
+scene), Settings. Reads and writes the same config.json as switcher.py.
+
+- Talks to OBS over its built-in WebSocket server (OBS 28 or newer).
+- Does not run at startup and does not schedule anything; it only runs while open.
+- Your OBS password is typed in each time unless you tick Remember; then it is kept
+  in Windows Credential Manager (never in config.json) and can be cleared by unticking.
+- config.json is only written when you create, edit, copy or delete themes,
+  or save settings. Nothing in OBS is ever deleted by this app.
+
+Needs:  pip install customtkinter obsws-python
+Optional (system tray):  pip install pystray pillow
+"""
+
+import json
+import math
+import os
+import traceback
+from pathlib import Path
+from urllib.parse import urlencode, parse_qs, urlsplit, urlunsplit
+import queue
+import hashlib
+import shutil
+import urllib.request
+import socket
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import colorchooser, messagebox
+
+try:
+    import customtkinter as ctk
+except ImportError:
+    ctk = None
+
+try:
+    import obsws_python as obs
+except ImportError:
+    obs = None
+
+try:  # optional: hide in the system tray instead of the taskbar
+    import pystray
+    from PIL import Image, ImageDraw
+except ImportError:
+    pystray = None
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "config.json")
+
+TICK_MS = 1500              # how often the app checks OBS (connection + active scene)
+RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
+MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
+SINGLE_INSTANCE_PORT = 47855  # loopback-only
+VERSION = "0.2.12.9"
+# Built-in update source: the app checks this by itself, so nobody has to paste a link.
+DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
+
+# Look: dark, with the FoxDen orange accent (BetterTok-style dark cards and sidebar)
+BG = "#0b0b0d"
+SIDEBAR = "#101014"
+CARD = "#15151a"
+CARD2 = "#1d1d24"
+BORDER = "#2a2a33"
+ACCENT = "#FF8C00"
+ACCENT_HOVER = "#e07b00"
+ACCENT_SOFT = "#2a1a08"
+TEXT = "#ececf1"
+MUTED = "#8b8b96"
+GREEN = "#2ecc71"
+RED = "#e5484d"
+AMBER = "#f5a623"
+
+THEME_DEFAULTS = {
+    "name": "",
+    "scene": "",
+    "accent_color": "#FF8C00",
+    "font": "",
+    "title": "",
+    "category": "",
+    "accent_sources": [],
+    "font_sources": [],
+    "overlays": [],
+    "overrides": [],
+    "animations": [],
+    "anim_speed": 1.0,
+    "anim_amount": 10.0,
+}
+SETTINGS_DEFAULTS = {"update_url": "", "check_updates_on_start": False, "auto_update_check": True, "last_update_check": "", "apply_on_switch": True, "follow_obs": False, "twitch_name": "", "tiktok_name": "",
+                     "remember_password": False}
+
+# Animated Starting Soon pages (HTML files in the starting_soon folder next to this app)
+PAGES_DIR = HERE
+PAGES = {
+    "Fox embers": "starting_soon/fox_embers.html",
+    "Neon den": "starting_soon/neon_den.html",
+    "Night sky": "starting_soon/night_sky.html",
+    "War Thunder HUD": "overlays/war_thunder.html",
+    "Forza racing": "overlays/forza_horizon.html",
+    "Just Chatting ambience": "overlays/just_chatting.html",
+    "Just Chatting background": "overlays/just_chatting_bg.html",
+    "Chill Time background": "overlays/chill_time_bg.html",
+    "Fox sticker": "overlays/fox_sticker.html",
+    "Face border": "overlays/face_border.html",
+    "War Thunder Starting Soon": "overlays/war_thunder_soon.html",
+    "Forza Horizon 6 Starting Soon": "overlays/forza_soon.html",
+    "War Thunder Story": "overlays/war_thunder_story.html",
+}
+# Opaque full-scene backgrounds: "Create in OBS" puts these at the very bottom of the scene
+BACKGROUND_PAGES = {"Just Chatting background", "Chill Time background", "War Thunder Starting Soon", "Forza Horizon 6 Starting Soon", "War Thunder Story"}
+
+# One-click presets: what each game theme should look like
+PRESETS = {
+    "Forza Horizon 6": {"scene": "Forza Horizon 6", "accent": "#FF8C00", "category": "Forza Horizon 6",
+                        "title": "FOX HUNT | Forza Horizon 6 | FoxDen", "page": "Forza racing", "minutes": "0"},
+    "Chill Den": {"scene": "Chill Time", "accent": "#7B68EE", "category": "Just Chatting",
+                  "title": "Chill Time", "page": "Chill Time background", "minutes": "0"},
+    "Chill Time": {"scene": "Just Chatting", "accent": "#7B68EE", "category": "Just Chatting",
+                   "title": "FoxDen Hangout Time: chill and chat", "page": "Just Chatting background", "minutes": "0"},
+    "Starting Soon": {"scene": "Starting Soon", "accent": "#FF8C00", "category": "",
+                      "title": "FOX HUNT", "page": "Fox embers", "minutes": "10"},
+    "Starting Soon: Neon den": {"scene": "Starting Soon", "accent": "#FF3CAC", "category": "",
+                                "title": "FOX HUNT", "page": "Neon den", "minutes": "10"},
+    "Starting Soon: Night sky": {"scene": "Starting Soon", "accent": "#6C8CFF", "category": "",
+                                 "title": "FOX HUNT", "page": "Night sky", "minutes": "10"},
+}
+# The Looks gallery shows Starting Soon screens only for now
+LOOK_NAMES = ["Starting Soon", "Starting Soon: Neon den", "Starting Soon: Night sky"]
+ANIM_KINDS = ["None", "Float", "Drift", "Sway", "Pulse"]
+
+
+# ---------------------------------------------------------------- config ----
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except ValueError:
+        # config.json is damaged: fall back to the last good copy instead of failing to start
+        with open(CONFIG_PATH + ".bak", "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        shutil.copy2(CONFIG_PATH + ".bak", CONFIG_PATH)
+    cfg.setdefault("obs", {"host": "localhost", "port": 4455})
+    cfg.setdefault("layouts", [])
+    if "themes" not in cfg:  # older config files called them "games"
+        cfg["themes"] = cfg.pop("games", [])
+    settings = cfg.setdefault("settings", {})
+    for key, value in SETTINGS_DEFAULTS.items():
+        settings.setdefault(key, value)
+    for theme in cfg["themes"]:
+        for key, value in THEME_DEFAULTS.items():
+            theme.setdefault(key, list(value) if isinstance(value, list) else value)
+    return cfg
+
+
+# -- optional remembered password (Windows Credential Manager, via ctypes) -------
+
+CRED_TARGET = "FoxDenSwitcher/OBS"
+
+
+def _cred_api():
+    import ctypes
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("lo", wintypes.DWORD), ("hi", wintypes.DWORD)]
+
+    class CREDENTIAL(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD),
+                    ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+                    ("LastWritten", FILETIME), ("CredentialBlobSize", wintypes.DWORD),
+                    ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                    ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                    ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                    ("UserName", wintypes.LPWSTR)]
+    return ctypes, CREDENTIAL, ctypes.windll.advapi32
+
+
+def cred_save(password):
+    try:
+        ctypes, CREDENTIAL, adv = _cred_api()
+        blob = password.encode("utf-16-le")
+        buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+        cred = CREDENTIAL()
+        cred.Type = 1                      # generic
+        cred.TargetName = CRED_TARGET
+        cred.CredentialBlobSize = len(blob)
+        cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+        cred.Persist = 2                   # this PC, this Windows user
+        cred.UserName = "obs"
+        return bool(adv.CredWriteW(ctypes.byref(cred), 0))
+    except Exception:
+        return False
+
+
+def cred_load():
+    try:
+        ctypes, CREDENTIAL, adv = _cred_api()
+        ptr = ctypes.POINTER(CREDENTIAL)()
+        if not adv.CredReadW(CRED_TARGET, 1, 0, ctypes.byref(ptr)):
+            return None
+        try:
+            c = ptr.contents
+            raw = bytes(ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize))
+            return raw.decode("utf-16-le")
+        finally:
+            adv.CredFree(ptr)
+    except Exception:
+        return None
+
+
+def cred_clear():
+    try:
+        ctypes, CREDENTIAL, adv = _cred_api()
+        adv.CredDeleteW(CRED_TARGET, 1, 0)
+    except Exception:
+        pass
+
+
+def save_config(cfg):
+    """Write config.json safely: write a temp file first, keep the last good copy as config.json.bak,
+    then swap it in, so a crash or power loss mid-save can't leave a half-written config."""
+    text = json.dumps(cfg, indent=2) + "\n"
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                json.load(f)                      # only keep a backup of a config that is valid
+            shutil.copy2(CONFIG_PATH, CONFIG_PATH + ".bak")
+        except Exception:
+            pass
+    os.replace(tmp, CONFIG_PATH)
+
+
+def atomic_write_text(path, text):
+    """Write a file so a power cut can't leave it half-written: temp file, flush to disk, then swap."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+ANIM_STATE_PATH = os.path.join(HERE, "animation_state.json")
+UPDATE_PENDING_PATH = os.path.join(HERE, "backups", "INSTALL_PENDING.json")
+RECOVERY_NOTE = ""
+
+
+def recover_interrupted_update():
+    """If the last update install was cut off (PC off, crash), put the backed-up files back so the app
+    is never left half old, half new. Runs before anything else loads."""
+    global RECOVERY_NOTE
+    if not os.path.exists(UPDATE_PENDING_PATH):
+        return
+    try:
+        with open(UPDATE_PENDING_PATH, "r", encoding="utf-8") as f:
+            info = json.load(f)
+        backup = Path(info["backup"])
+        base = Path(HERE).resolve()
+        if backup.is_dir():
+            for f in backup.rglob("*"):
+                if f.is_file():
+                    target = (base / f.relative_to(backup)).resolve()
+                    if base in target.parents:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = target.with_name(target.name + ".new")
+                        shutil.copy2(f, tmp)
+                        os.replace(tmp, target)
+        RECOVERY_NOTE = "An update was interrupted last time, so v{} was put back. Close the app fully and reopen it.".format(
+            info.get("from", "?"))
+    except Exception as exc:
+        RECOVERY_NOTE = "An update was interrupted and could not be undone automatically ({}). Use Settings > Restore previous version.".format(exc)
+        return
+    try:
+        os.remove(UPDATE_PENDING_PATH)
+    except OSError:
+        pass
+
+
+def theme_for_scene(cfg, scene):
+    for theme in cfg["themes"]:
+        if theme.get("scene") == scene:
+            return theme
+    return None
+
+
+def build_page_url(settings, page_name, title, up_next, accent, font, minutes):
+    """A file:// link to one of the animated pages, with this theme's look in the query."""
+    path = Path(PAGES_DIR) / PAGES[page_name]
+    params = {"title": title, "next": up_next, "minutes": minutes, "accent": (accent or "FF8C00").lstrip("#")}
+    if font:
+        params["font"] = font
+    if settings.get("twitch_name"):
+        params["twitch"] = settings["twitch_name"]
+    if settings.get("tiktok_name"):
+        params["tiktok"] = settings["tiktok_name"]
+    params = {k: v for k, v in params.items() if v not in ("", None)}
+    return path.as_uri() + "?" + urlencode(params)
+
+
+def refresh_page_url(settings, url, title, up_next, accent, font):
+    """If url is one of our animated pages, rebuild it with the theme's current title, color and font
+    (keeping its minutes). Any other link is returned unchanged."""
+    if not url.startswith("file:"):
+        return url
+    page_name = next((n for n, rel in PAGES.items() if url.split("?")[0].endswith("/" + rel)), None)
+    if page_name is None:
+        return url
+    minutes = parse_qs(urlsplit(url).query).get("minutes", ["0"])[0]
+    return build_page_url(settings, page_name, title, up_next, accent, font, minutes)
+
+
+def new_theme(scene, accent="#FF8C00"):
+    theme = {k: (list(v) if isinstance(v, list) else v) for k, v in THEME_DEFAULTS.items()}
+    theme.update({"name": scene, "scene": scene, "accent_color": accent, "category": ""})
+    return theme
+
+
+# ------------------------------------------------------------- OBS logic ----
+
+class SceneMissing(Exception):
+    pass
+
+
+def hex_to_obs_color(hex_color):
+    """Convert '#RRGGBB' to the integer OBS color sources expect (0xAABBGGRR)."""
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return (0xFF << 24) | (b << 16) | (g << 8) | r
+
+
+def color_settings(kind, hex_color):
+    value = hex_to_obs_color(hex_color)
+    if "text_ft2" in kind:
+        return {"color1": value, "color2": value}
+    return {"color": value}
+
+
+def apply_theme(client, theme, switch_scene=True, settings=None):
+    """Switch to the theme's scene (optional) and restyle its attached sources.
+
+    Returns a list of problems (strings). Raises SceneMissing if the scene does
+    not exist in OBS.
+    """
+    scene = theme.get("scene", "")
+    available = [s["sceneName"] for s in client.get_scene_list().scenes]
+    if scene not in available:
+        raise SceneMissing(scene)
+    if switch_scene:
+        client.set_current_program_scene(scene)
+
+    problems = []
+    kinds = {i["inputName"]: i["inputKind"] for i in client.get_input_list().inputs}
+
+    color = theme.get("accent_color", "")
+    for name in theme.get("accent_sources", []):
+        if name not in kinds:
+            problems.append("Source '{}' was not found in OBS".format(name))
+            continue
+        if not color:
+            continue
+        try:
+            client.set_input_settings(name, color_settings(kinds[name], color), True)
+        except Exception as exc:
+            problems.append("Color on '{}': {}".format(name, exc))
+
+    face = theme.get("font", "")
+    if face:
+        for name in theme.get("font_sources", []):
+            if name not in kinds:
+                problems.append("Source '{}' was not found in OBS".format(name))
+                continue
+            try:
+                current = client.get_input_settings(name).input_settings.get("font", {})
+                font = dict(current) if current else {"size": 72, "style": "Regular", "flags": 0}
+                font["face"] = face
+                client.set_input_settings(name, {"font": font}, True)
+            except Exception as exc:
+                problems.append("Font on '{}': {}".format(name, exc))
+
+    for overlay in theme.get("overlays", []):
+        name, url = overlay.get("source", ""), overlay.get("url", "")
+        if not name or not url:
+            continue
+        if settings is not None:
+            # the theme's title/color/font are the source of truth for our animated pages
+            url = refresh_page_url(settings, url, theme.get("title", ""), theme.get("name", ""),
+                                   theme.get("accent_color", ""), theme.get("font", ""))
+            overlay["url"] = url
+        if name not in kinds:
+            problems.append("Overlay source '{}' was not found in OBS".format(name))
+            continue
+        try:
+            settings = {"url": url}
+            if "browser" in kinds[name]:
+                settings["is_local_file"] = False  # we pass a link, not a local-file path
+            client.set_input_settings(name, settings, True)
+        except Exception as exc:
+            problems.append("Overlay '{}': {}".format(name, exc))
+
+    for override in theme.get("overrides", []):
+        name = override.get("source", "")
+        if name not in kinds:
+            problems.append("Source '{}' was not found in OBS".format(name))
+            continue
+        try:
+            client.set_input_settings(name, override.get("settings", {}), True)
+        except Exception as exc:
+            problems.append("Settings on '{}': {}".format(name, exc))
+
+    return problems
+
+
+class Session:
+    """The OBS connection: connect, check it every tick, reconnect on its own."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.client = None
+        self.password = None        # in memory only, never saved
+        self.reconnecting = False
+        self.tries = 0
+        self._skip = 0
+        self.scenes = []
+        self.kinds = {}
+        self.active_scene = ""
+
+    @property
+    def connected(self):
+        return self.client is not None
+
+    def open_connection(self, password):
+        o = self.cfg["obs"]
+        client = obs.ReqClient(host=o["host"], port=int(o["port"]), password=password, timeout=3)
+        client.get_version()
+        return client
+
+    def connect(self, password):
+        client = self.open_connection(password)
+        self.client = client
+        self.password = password
+        self.reconnecting = False
+        self.refresh()
+
+    def refresh(self):
+        """Re-read the scene list, source list and active scene from OBS."""
+        if self.client is None:
+            return
+        try:
+            self.scenes = [s["sceneName"] for s in self.client.get_scene_list().scenes]
+        except Exception:
+            pass
+        try:
+            self.kinds = {i["inputName"]: i["inputKind"] for i in self.client.get_input_list().inputs}
+        except Exception:
+            pass
+        try:
+            self.active_scene = self._current_scene() or self.active_scene
+        except Exception:
+            pass
+
+    def _current_scene(self):
+        resp = self.client.get_current_program_scene()
+        return getattr(resp, "current_program_scene_name", None) or getattr(resp, "scene_name", None)
+
+    def connection_lost(self):
+        self.client = None
+        if self.password is not None:
+            self.reconnecting = True
+            self.tries = 0
+
+    def tick(self):
+        """Call regularly. Returns a list of events: 'lost', 'scene', 'reconnected', 'gave_up'."""
+        events = []
+        if self.client is not None:
+            try:
+                scene = self._current_scene()
+            except Exception:
+                self.connection_lost()
+                return ["lost"]
+            if scene and scene != self.active_scene:
+                self.active_scene = scene
+                events.append("scene")
+        elif self.reconnecting and self.password is not None:
+            self._skip = (self._skip + 1) % RECONNECT_EVERY
+            if self._skip == 0:
+                events.extend(self._try_reconnect())
+        return events
+
+    def _try_reconnect(self):
+        self.tries += 1
+        try:
+            self.client = self.open_connection(self.password)
+        except Exception:
+            self.client = None
+            if self.tries >= MAX_RECONNECT_TRIES:
+                self.reconnecting = False
+                self.password = None
+                return ["gave_up"]
+            return []
+        self.reconnecting = False
+        self.refresh()
+        return ["reconnected"]
+
+    def disconnect(self):
+        client, self.client = self.client, None
+        self.password = None
+        self.reconnecting = False
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                try:
+                    client.base_client.ws.close()
+                except Exception:
+                    pass
+
+
+def compute_transform(base, kind, t, speed, amount):
+    """Transform keys to set for one animated source at time t (seconds)."""
+    w = 6.2832 * speed * t
+    if kind == "float":
+        return {"positionY": base["positionY"] + amount * math.sin(w * 0.25)}
+    if kind == "drift":
+        return {"positionX": base["positionX"] + amount * math.sin(w * 0.2),
+                "positionY": base["positionY"] + amount * 0.5 * math.sin(w * 0.13 + 1.0)}
+    if kind == "sway":
+        return {"rotation": base["rotation"] + amount * 0.3 * math.sin(w * 0.2)}
+    if kind == "pulse":
+        k = 1.0 + amount / 200.0 * math.sin(w * 0.3)
+        return {"scaleX": base["scaleX"] * k, "scaleY": base["scaleY"] * k}
+    return {}
+
+
+class Animator:
+    """Gently animates existing OBS sources in one scene (float, drift, sway, pulse).
+    Runs only while this app is open; stop() puts every source back where it was."""
+
+    KEYS = ("positionX", "positionY", "rotation", "scaleX", "scaleY")
+
+    def __init__(self, client, scene, animations, speed, amount):
+        self.client, self.scene = client, scene
+        self.speed, self.amount = speed, amount
+        ids = {i["sourceName"]: i["sceneItemId"] for i in client.get_scene_item_list(scene).scene_items}
+        self.items = []
+        for anim in animations:
+            item_id = ids.get(anim.get("source"))
+            kind = str(anim.get("type", "")).lower()
+            if item_id is None or kind not in ("float", "drift", "sway", "pulse"):
+                continue
+            tr = client.get_scene_item_transform(scene, item_id).scene_item_transform
+            self.items.append({"id": item_id, "kind": kind, "base": {k: tr[k] for k in self.KEYS}})
+        self.t0 = None
+        if self.items:    # remember where everything belongs, so a crash or power-off can't leave sources displaced
+            try:
+                atomic_write_text(ANIM_STATE_PATH, json.dumps(
+                    {"scene": scene, "items": [{"id": i["id"], "base": i["base"]} for i in self.items]}))
+            except Exception:
+                pass
+
+    def frame(self, now):
+        if self.t0 is None:
+            self.t0 = now
+        t = now - self.t0
+        for item in self.items:
+            self.client.set_scene_item_transform(
+                self.scene, item["id"], compute_transform(item["base"], item["kind"], t, self.speed, self.amount))
+
+    def stop(self):
+        restored = True
+        for item in self.items:
+            try:
+                self.client.set_scene_item_transform(self.scene, item["id"], dict(item["base"]))
+            except Exception:
+                restored = False
+        if restored:
+            try:
+                os.remove(ANIM_STATE_PATH)
+            except OSError:
+                pass
+
+
+# ------------------------------------------------------- tray / one copy ----
+
+def make_tray_image():
+    image = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.polygon([(8, 26), (14, 4), (28, 18)], fill=(200, 90, 0, 255))     # ears
+    draw.polygon([(56, 26), (50, 4), (36, 18)], fill=(200, 90, 0, 255))
+    draw.ellipse([6, 14, 58, 60], fill=(255, 140, 0, 255))                  # face
+    draw.ellipse([20, 30, 28, 38], fill=(30, 30, 30, 255))                  # eyes
+    draw.ellipse([36, 30, 44, 38], fill=(30, 30, 30, 255))
+    return image
+
+
+def claim_single_instance():
+    """First copy: returns a listening socket. Later copies: ask the first to
+    show its window, then return None so they exit."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
+        sock.listen(1)
+        return sock
+    except OSError:
+        try:
+            with socket.create_connection(("127.0.0.1", SINGLE_INSTANCE_PORT), timeout=1) as conn:
+                conn.sendall(b"show")
+        except OSError:
+            pass
+        sock.close()
+        return None
+
+
+def listen_for_second_launch(sock, events):
+    while True:
+        try:
+            conn, _ = sock.accept()
+        except OSError:
+            return
+        try:
+            if conn.recv(16).startswith(b"show"):
+                events.put("show")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+
+def describe_theme(theme):
+    """Plain-language lines saying what applying this theme will do in OBS."""
+    lines = []
+    lines.append("Accent: {}".format(theme.get("accent_color") or "unchanged"))
+    lines.append("Font: {}".format(theme.get("font") or "unchanged"))
+    lines.append("Recolors {} source(s)".format(len(theme.get("accent_sources", []))))
+    if theme.get("font"):
+        lines.append("Font on {} source(s)".format(len(theme.get("font_sources", []))))
+    for overlay in theme.get("overlays", []):
+        if overlay.get("source") and overlay.get("url"):
+            lines.append("Overlay link on '{}'".format(overlay["source"]))
+    animated = [a for a in theme.get("animations", []) if a.get("type") not in (None, "", "none")]
+    if animated:
+        lines.append("Animates {} source(s)".format(len(animated)))
+    return lines
+
+
+# ------------------------------------------------------------ UI helpers ----
+
+def make_button(parent, text, command, kind="secondary", width=None, height=34, anchor="center"):
+    styles = {
+        "primary": (ACCENT, ACCENT_HOVER, "#0b0b0d"),
+        "secondary": (CARD2, BORDER, TEXT),
+        "danger": ("#3a1518", "#5a1d22", "#ff8a8f"),
+        "ghost": ("transparent", CARD2, TEXT),
+    }
+    fg, hover, text_color = styles[kind]
+    kwargs = {"width": width} if width else {}
+    return ctk.CTkButton(
+        parent, text=text, command=command, height=height, corner_radius=8,
+        fg_color=fg, hover_color=hover, text_color=text_color, anchor=anchor,
+        font=ctk.CTkFont(size=13, weight="bold" if kind == "primary" else "normal"),
+        **kwargs,
+    )
+
+
+def make_card(parent, **kwargs):
+    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER, **kwargs)
+
+
+def make_label(parent, text, size=13, bold=False, color=TEXT, **kwargs):
+    return ctk.CTkLabel(
+        parent, text=text, text_color=color, anchor=kwargs.pop("anchor", "w"),
+        font=ctk.CTkFont(size=size, weight="bold" if bold else "normal"), **kwargs,
+    )
+
+
+def make_entry(parent, variable=None, width=240, show=None, placeholder=""):
+    kwargs = {}
+    if show:
+        kwargs["show"] = show
+    return ctk.CTkEntry(
+        parent, textvariable=variable, width=width, height=34, corner_radius=8,
+        fg_color=CARD2, border_color=BORDER, text_color=TEXT,
+        placeholder_text=placeholder, **kwargs,
+    )
+
+
+def make_combo(parent, variable, values, width=240):
+    return ctk.CTkComboBox(
+        parent, variable=variable, values=list(values) or [""], width=width, height=34,
+        corner_radius=8, fg_color=CARD2, border_color=BORDER, button_color=BORDER,
+        button_hover_color=ACCENT, text_color=TEXT, dropdown_fg_color=CARD2, dropdown_text_color=TEXT,
+    )
+
+
+def page_header(parent, title, subtitle):
+    box = ctk.CTkFrame(parent, fg_color="transparent")
+    make_label(box, title, size=24, bold=True).pack(anchor="w")
+    make_label(box, subtitle, size=13, color=MUTED).pack(anchor="w", pady=(2, 0))
+    return box
+
+
+def safe_font(family, size, bold=True):
+    """A font for previews; falls back to the default if the family is not installed."""
+    try:
+        if family:
+            return ctk.CTkFont(family=family, size=size, weight="bold" if bold else "normal")
+    except Exception:
+        pass
+    return ctk.CTkFont(size=size, weight="bold" if bold else "normal")
+
+
+class ThemePreview(ctk.CTkFrame):
+    """A small mock-up of a theme: accent bar, name and title in the theme's font,
+    category, and what it will change in OBS."""
+
+    def __init__(self, master):
+        super().__init__(master, fg_color=CARD2, corner_radius=12, border_width=1, border_color=BORDER)
+        self.bar = ctk.CTkFrame(self, height=8, corner_radius=4, fg_color=ACCENT)
+        self.bar.pack(fill="x", padx=14, pady=(14, 10))
+        self.name_label = ctk.CTkLabel(self, text="", anchor="w", text_color=TEXT)
+        self.name_label.pack(fill="x", padx=14)
+        self.title_label = ctk.CTkLabel(self, text="", anchor="w", text_color=TEXT, wraplength=420, justify="left")
+        self.title_label.pack(fill="x", padx=14, pady=(2, 0))
+        self.meta_label = ctk.CTkLabel(self, text="", anchor="w", text_color=MUTED, font=ctk.CTkFont(size=12))
+        self.meta_label.pack(fill="x", padx=14, pady=(4, 0))
+        self.detail_label = ctk.CTkLabel(self, text="", anchor="w", justify="left", text_color=MUTED,
+                                         font=ctk.CTkFont(size=12))
+        self.detail_label.pack(fill="x", padx=14, pady=(8, 14))
+
+    def show(self, name, scene, color, font, title, category, lines):
+        try:
+            self.bar.configure(fg_color=color if color else ACCENT)
+        except Exception:
+            self.bar.configure(fg_color=ACCENT)
+        self.name_label.configure(text=name or "(unnamed theme)", font=safe_font(font, 22))
+        self.title_label.configure(text=title or "(no stream title)", font=safe_font(font, 15, bold=False))
+        self.meta_label.configure(text="Scene: {}    Category: {}".format(scene or "-", category or "-"))
+        self.detail_label.configure(text="   |   ".join(lines))
+
+
+# ------------------------------------------------------------------ pages ----
+
+class DashboardPage(ctk.CTkFrame):
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)   # scrolls when the window is small
+        host.pack(fill="both", expand=True)
+        host.grid_columnconfigure(0, weight=1)
+
+        page_header(host, "Dashboard", "Your OBS connection and one-click themes.").grid(
+            row=0, column=0, sticky="ew", padx=24, pady=(20, 10))
+
+        status = make_card(host)
+        status.grid(row=1, column=0, sticky="ew", padx=24, pady=8)
+        self.status_label = make_label(status, "", size=15, bold=True)
+        self.status_label.pack(anchor="w", padx=16, pady=(14, 2))
+        self.scene_label = make_label(status, "", color=MUTED)
+        self.scene_label.pack(anchor="w", padx=16, pady=(0, 14))
+
+        title_card = make_card(host)
+        title_card.grid(row=2, column=0, sticky="ew", padx=24, pady=8)
+        make_label(title_card, "Title (changes your OBS screen live; also paste into TikTok or Twitch)", bold=True).pack(
+            anchor="w", padx=16, pady=(14, 6))
+        row = ctk.CTkFrame(title_card, fg_color="transparent")
+        row.pack(fill="x", padx=16)
+        title_entry = make_entry(row, variable=app.title_var, width=520)
+        title_entry.pack(side="left")
+        title_entry.bind("<KeyRelease>", lambda _e: app.live_title_soon())
+        make_button(row, "Copy title", app.copy_title, width=110).pack(side="left", padx=8)
+        make_label(title_card, "", color=MUTED).pack()  # spacer
+        self.category_label = make_label(title_card, "", color=MUTED)
+        self.category_label.pack(anchor="w", padx=16, pady=(0, 14))
+
+        timer_card = make_card(host)
+        timer_card.grid(row=3, column=0, sticky="ew", padx=24, pady=8)
+        make_label(timer_card, "Starting Soon countdown", bold=True).pack(anchor="w", padx=16, pady=(14, 2))
+        self.cd_start = None             # time.time() when Start was pressed
+        self.cd_total = 0.0              # seconds
+        self.cd_label = make_label(timer_card, "--:--", size=30, bold=True)
+        self.cd_label.pack(anchor="w", padx=16, pady=(0, 6))
+        trow = ctk.CTkFrame(timer_card, fg_color="transparent")
+        trow.pack(fill="x", padx=16, pady=(0, 6))
+        make_label(trow, "Minutes", color=MUTED).pack(side="left")
+        self.cd_minutes = tk.StringVar(value="10")
+        make_entry(trow, self.cd_minutes, width=60).pack(side="left", padx=(6, 12))
+        make_button(trow, "Start countdown", self.start_countdown, kind="primary", width=150).pack(side="left")
+        make_button(trow, "End countdown", self.end_countdown, kind="danger", width=150).pack(side="left", padx=8)
+        srow = ctk.CTkFrame(timer_card, fg_color="transparent")
+        srow.pack(fill="x", padx=16, pady=(6, 4))
+        self.seq_armed = False          # go-live sequence armed: it fires when the countdown above reaches zero
+        self._retime_job = None
+        self.seq_from = tk.StringVar()
+        self.seq_to = tk.StringVar()
+        make_label(srow, "Go live: open", color=MUTED).pack(side="left")
+        self.seq_from_combo = make_combo(srow, self.seq_from, [], width=170)
+        self.seq_from_combo.pack(side="left", padx=(6, 10))
+        make_label(srow, "then switch to", color=MUTED).pack(side="left")
+        self.seq_to_combo = make_combo(srow, self.seq_to, [], width=170)
+        self.seq_to_combo.pack(side="left", padx=(6, 10))
+        srow2 = ctk.CTkFrame(timer_card, fg_color="transparent")
+        srow2.pack(fill="x", padx=16, pady=(0, 6))
+        make_button(srow2, "Start go-live sequence", self.start_sequence, kind="primary", width=190).pack(side="left")
+        make_button(srow2, "Cancel", self.cancel_sequence, width=90).pack(side="left", padx=8)
+        make_button(srow2, "Switch now", self.switch_now, kind="danger", width=120).pack(side="left")
+        self.seq_label = make_label(srow2, "", color=MUTED)
+        self.seq_label.pack(side="left", padx=8)
+        self.cd_minutes.trace_add("write", lambda *_a: self.schedule_retime())
+        make_label(timer_card, "Controls the countdown on every Starting Soon screen in OBS (Fox embers, Neon den, "
+                   "Night sky, War Thunder, Forza). Start (re)starts it from the minutes above; End jumps it to zero "
+                   "and cancels a go-live sequence. The go-live sequence switches OBS to the first scene now, then switches to "
+                   "the second scene the moment the countdown above reaches zero, so the two are always the same clock: change "
+                   "the minutes while it runs and both change. Switch now jumps to the second scene immediately and ends the "
+                   "countdown. Only scenes you manage in this app (your themes) are listed. It never starts your stream.", color=MUTED, size=12,
+                   wraplength=720, justify="left").pack(anchor="w", padx=16, pady=(2, 14))
+        self.after(500, self.cd_tick)
+
+        make_label(host, "Scene themes", size=15, bold=True).grid(
+            row=4, column=0, sticky="w", padx=24, pady=(14, 4))
+        self.grid_frame = ctk.CTkFrame(host, fg_color="transparent")
+        self.grid_frame.grid(row=5, column=0, sticky="ew", padx=20)
+
+    # ---- Starting Soon countdown ---------------------------------------
+    SOON_FILES = ("starting_soon/", "overlays/war_thunder_soon.html", "overlays/forza_soon.html", "overlays/war_thunder_story.html")
+
+    @staticmethod
+    def fmt_time(sec):
+        sec = int(max(0, sec))
+        return "{:02d}:{:02d}".format(sec // 60, sec % 60) if sec < 3600 else "{}:{:02d}:{:02d}".format(
+            sec // 3600, sec % 3600 // 60, sec % 60)
+
+    def start_sequence(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        first, then = self.seq_from.get().strip(), self.seq_to.get().strip()
+        ok = self.managed_scenes()
+        if not first or not then or first not in ok or then not in ok:
+            messagebox.showinfo("Go-live sequence", "Pick both scenes from the lists first.")
+            return
+        try:
+            minutes = float(self.cd_minutes.get().strip())
+            if minutes <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showinfo("Minutes", "Type how many minutes the countdown should run, for example 10.")
+            return
+        if not messagebox.askyesno(
+                "Go-live sequence",
+                "Switch OBS to '{}' now, run a {} minute countdown, then switch to '{}' when it ends?\n\n"
+                "This does not start your stream. You can cancel any time.".format(first, self.cd_minutes.get().strip(), then)):
+            return
+        self.cancel_sequence(quiet=True)
+        app.switch_to_scene(first, True)
+        self.cd_start = None
+        self.start_countdown()
+        if self.cd_start is None:       # no Starting Soon screens were found, don't leave a timer hanging
+            return
+        self.seq_to_scene = then
+        self.seq_from_scene = first
+        self.seq_begin = time.time()
+        self.seq_armed = True
+
+    def finish_sequence(self):
+        self.seq_armed = False
+        self.seq_label.configure(text="")
+        scene = getattr(self, "seq_to_scene", "")
+        if scene:
+            self.app.switch_to_scene(scene, True)
+            self.app.flash("Countdown finished, switched to '{}'".format(scene), GREEN, 8000)
+
+    def cancel_sequence(self, quiet=False):
+        if self.seq_armed:
+            self.seq_armed = False
+            self.seq_label.configure(text="")
+            if not quiet:
+                self.app.flash("Go-live sequence cancelled", AMBER)
+
+    def cd_tick(self):
+        try:
+            now = time.time()
+            left = None if self.cd_start is None else self.cd_total - (now - self.cd_start)
+            if self.seq_armed and now - self.seq_begin > 5:
+                active = self.app.session.active_scene
+                if active and active not in (self.seq_from_scene, self.seq_to_scene):
+                    self.cancel_sequence(quiet=True)
+                    self.app.flash("Go-live sequence cancelled because you switched scenes", AMBER, 9000)
+            if self.seq_armed:
+                if left is None:
+                    self.cancel_sequence(quiet=True)
+                elif left <= 0:
+                    self.finish_sequence()          # the switch is tied to the countdown's own clock
+                else:
+                    self.seq_label.configure(text="Switching to '{}' in {}".format(
+                        self.seq_to_scene, self.fmt_time(left)))
+            if left is not None:
+                self.cd_label.configure(text=self.fmt_time(left), text_color=GREEN if left > 0 else MUTED)
+        finally:
+            self.after(500, self.cd_tick)
+
+    def managed_scenes(self):
+        """Only the scenes you manage in this app (the ones with a theme) can be used for the go-live sequence."""
+        have = set(self.app.session.scenes)
+        out = []
+        for theme in self.app.cfg.get("themes", []):
+            name = theme.get("scene")
+            if name and name in have and name not in out:
+                out.append(name)
+        return out
+
+    def schedule_retime(self):
+        if self._retime_job is not None:
+            self.after_cancel(self._retime_job)
+        self._retime_job = self.after(700, self.retime_countdown)
+
+    def retime_countdown(self):
+        """Minutes box changed while a countdown is running: move the running countdown (and so the scene switch) too."""
+        self._retime_job = None
+        try:
+            if self.cd_start is None or not self.app.session.connected:
+                return
+            if self.cd_total - (time.time() - self.cd_start) <= 0:
+                return                              # already ended, don't bring it back
+            minutes = float(self.cd_minutes.get().strip())
+            if minutes <= 0 or abs(minutes * 60 - self.cd_total) < 1:
+                return
+            text = str(int(minutes)) if minutes == int(minutes) else str(minutes)
+            n = self.push_countdown(self.cd_start * 1000, text)
+            if n:
+                self.cd_total = minutes * 60
+                self.app.flash("Countdown now {} min total, {} left".format(
+                    text, self.fmt_time(self.cd_total - (time.time() - self.cd_start))), GREEN)
+        except Exception:
+            pass
+
+    def switch_now(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        then = self.seq_to.get().strip()
+        if not then or then not in self.managed_scenes():
+            messagebox.showinfo("Switch now", "Pick the scene to switch to in the 'then switch to' list first.")
+            return
+        self.cancel_sequence(quiet=True)
+        app.switch_to_scene(then, True)
+        try:
+            self.push_countdown(1, self.cd_minutes.get().strip() or "10")
+        except Exception:
+            pass
+        self.cd_start, self.cd_total = time.time(), 0.0
+        self.cd_label.configure(text="00:00", text_color=MUTED)
+        app.flash("Switched to '{}'".format(then), GREEN, 8000)
+
+    def push_countdown(self, go_ms, minutes):
+        """Point every Starting Soon browser source at the countdown start time. Returns how many were updated."""
+        client = self.app.session.client
+        done = 0
+        for name, kind in list(self.app.session.kinds.items()):
+            if "browser" not in kind:
+                continue
+            try:
+                url = client.get_input_settings(name).input_settings.get("url", "")
+                if not url.startswith("file:") or not any(f in url.split("?")[0] for f in self.SOON_FILES):
+                    continue
+                parts = urlsplit(url)
+                query = parse_qs(parts.query)
+                query = {k: v[0] for k, v in query.items()}
+                query["go"] = str(int(go_ms))
+                query["minutes"] = minutes
+                new = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+                client.set_input_settings(name, {"url": new}, True)
+                done += 1
+            except Exception:
+                pass
+        return done
+
+    def start_countdown(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        try:
+            minutes = float(self.cd_minutes.get().strip())
+            if minutes <= 0:
+                raise ValueError
+        except ValueError:
+            messagebox.showinfo("Minutes", "Type how many minutes the countdown should run, for example 10.")
+            return
+        text = str(int(minutes)) if minutes == int(minutes) else str(minutes)
+        now = time.time()
+        n = self.push_countdown(now * 1000, text)
+        if n == 0:
+            app.flash("No Starting Soon screens found in OBS", AMBER, 7000)
+            return
+        self.cd_start, self.cd_total = now, minutes * 60
+        app.flash("Countdown started on {} screen(s)".format(n), GREEN)
+
+    def end_countdown(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        self.cancel_sequence(quiet=True)
+        n = self.push_countdown(1, self.cd_minutes.get().strip() or "10")
+        self.cd_start, self.cd_total = time.time(), 0.0
+        self.cd_label.configure(text="00:00", text_color=MUTED)
+        app.flash("Countdown ended on {} screen(s)".format(n), GREEN)
+
+    def refresh(self):
+        app = self.app
+        session = app.session
+        scenes = self.managed_scenes()
+        self.seq_from_combo.configure(values=scenes)
+        self.seq_to_combo.configure(values=scenes)
+        for var in (self.seq_from, self.seq_to):
+            if var.get() and var.get() not in scenes:
+                var.set("")
+        if session.connected:
+            self.status_label.configure(text="Connected to OBS", text_color=GREEN)
+        elif session.reconnecting:
+            self.status_label.configure(text="OBS connection lost. Reconnecting...", text_color=AMBER)
+        else:
+            self.status_label.configure(text="Not connected to OBS", text_color=MUTED)
+        active = session.active_scene or "-"
+        theme = theme_for_scene(app.cfg, session.active_scene) if session.active_scene else None
+        self.scene_label.configure(
+            text="Active scene: {}    Theme: {}".format(active, theme["name"] if theme else "none"))
+        self.category_label.configure(text="Category: {}".format(app.category_var.get()))
+
+        for widget in self.grid_frame.winfo_children():
+            widget.destroy()
+        themes = app.cfg["themes"]
+        if not themes:
+            make_label(self.grid_frame, "No themes yet. Create one in Scene Switcher or Themes.",
+                       color=MUTED).grid(row=0, column=0, padx=8, pady=8)
+            return
+        for index, theme in enumerate(themes):
+            cell = make_card(self.grid_frame)
+            cell.grid(row=index // 3, column=index % 3, padx=4, pady=4, sticky="nsew")
+            self.grid_frame.grid_columnconfigure(index % 3, weight=1)
+            bar = ctk.CTkFrame(cell, fg_color=theme.get("accent_color") or ACCENT, height=6, corner_radius=3)
+            bar.pack(fill="x", padx=14, pady=(14, 8))
+            make_label(cell, theme["name"], size=15, bold=True).pack(anchor="w", padx=14)
+            tag = theme["scene"] + ("   (active)" if theme["scene"] == session.active_scene else "")
+            make_label(cell, tag, color=GREEN if theme["scene"] == session.active_scene else MUTED).pack(
+                anchor="w", padx=14, pady=(0, 8))
+            ctk.CTkLabel(cell, text=(theme.get("title") or theme["name"])[:40], anchor="w", text_color=TEXT,
+                         font=safe_font(theme.get("font"), 14, bold=False), wraplength=240,
+                         justify="left").pack(fill="x", padx=14)
+            make_label(cell, "Category: {}".format(theme.get("category") or "-"), color=MUTED, size=12).pack(
+                anchor="w", padx=14, pady=(2, 0))
+            make_label(cell, "\n".join(describe_theme(theme)), color=MUTED, size=12, justify="left").pack(
+                anchor="w", padx=14, pady=(6, 10))
+            make_button(cell, "Switch + apply theme",
+                        lambda s=theme["scene"]: app.switch_to_scene(s, True), kind="primary").pack(
+                fill="x", padx=14, pady=(0, 14))
+
+
+class ScenesPage(ctk.CTkFrame):
+    """Scene Switcher: an expanded list of your OBS scenes with selection tools."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.selected = set()
+        self.focus_scene = ""
+        self.filter_var = tk.StringVar(value="")
+        self.mode_var = tk.StringVar(value="All")
+
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        page_header(self, "Scene Switcher", "Pick scenes, switch to them, and give each one its own theme.").grid(
+            row=0, column=0, columnspan=2, sticky="ew", padx=24, pady=(20, 10))
+
+        # left: expanded scene menu
+        left = make_card(self, width=360)
+        left.grid(row=1, column=0, sticky="nsw", padx=(24, 8), pady=(0, 20))
+        left.grid_propagate(False)
+        top = ctk.CTkFrame(left, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(14, 6))
+        make_label(top, "Scenes", size=15, bold=True).pack(side="left")
+        make_button(top, "Refresh", self.app.refresh_scenes, kind="ghost", width=70, height=28).pack(side="right")
+
+        flt = make_entry(left, variable=self.filter_var, width=330, placeholder="Filter scenes...")
+        flt.pack(padx=14, pady=4)
+        self.filter_var.trace_add("write", lambda *_: self.render_list())
+
+        self.mode = ctk.CTkSegmentedButton(
+            left, values=["All", "With theme", "No theme"], variable=self.mode_var,
+            command=lambda _v: self.render_list(), selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+            unselected_color=CARD2, unselected_hover_color=BORDER, text_color=TEXT, fg_color=CARD2)
+        self.mode.pack(fill="x", padx=14, pady=6)
+
+        tools = ctk.CTkFrame(left, fg_color="transparent")
+        tools.pack(fill="x", padx=14, pady=(2, 6))
+        make_button(tools, "Select all", self.select_all, kind="secondary", width=95, height=28).pack(side="left")
+        make_button(tools, "Clear", self.clear_selection, kind="secondary", width=70, height=28).pack(side="left", padx=6)
+        make_button(tools, "Invert", self.invert_selection, kind="secondary", width=70, height=28).pack(side="left")
+
+        self.list_frame = ctk.CTkScrollableFrame(left, fg_color="transparent")
+        self.list_frame.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.count_label = make_label(left, "", color=MUTED)
+        self.count_label.pack(anchor="w", padx=16, pady=(0, 12))
+
+        # right: details + bulk actions
+        right = ctk.CTkScrollableFrame(self, fg_color="transparent")   # scrolls when the window is small
+        right.grid(row=1, column=1, sticky="nsew", padx=(8, 24), pady=(0, 20))
+        right.grid_columnconfigure(0, weight=1)
+        self.detail = make_card(right)
+        self.detail.grid(row=0, column=0, sticky="ew")
+        self.bulk = make_card(right)
+        self.bulk.grid(row=1, column=0, sticky="ew", pady=(12, 0))
+
+    # -- helpers ---------------------------------------------------------------
+
+    def visible_scenes(self):
+        scenes = self.app.session.scenes
+        text = self.filter_var.get().strip().lower()
+        mode = self.mode_var.get()
+        shown = []
+        for scene in scenes:
+            has = theme_for_scene(self.app.cfg, scene) is not None
+            if text and text not in scene.lower():
+                continue
+            if mode == "With theme" and not has:
+                continue
+            if mode == "No theme" and has:
+                continue
+            shown.append(scene)
+        return shown
+
+    def select_all(self):
+        self.selected = set(self.visible_scenes())
+        self.render_list()
+
+    def clear_selection(self):
+        self.selected = set()
+        self.render_list()
+
+    def invert_selection(self):
+        shown = set(self.visible_scenes())
+        self.selected = (shown - self.selected) | (self.selected - shown)
+        self.render_list()
+
+    def toggle(self, scene, var):
+        if var.get():
+            self.selected.add(scene)
+        else:
+            self.selected.discard(scene)
+        self.render_detail()
+
+    def set_focus(self, scene):
+        self.focus_scene = scene
+        self.render_list()
+
+    # -- drawing ---------------------------------------------------------------
+
+    def refresh(self):
+        scenes = self.app.session.scenes
+        self.selected = {s for s in self.selected if s in scenes}
+        if self.focus_scene not in scenes:
+            self.focus_scene = self.app.session.active_scene if self.app.session.active_scene in scenes else (
+                scenes[0] if scenes else "")
+        self.render_list()
+
+    def render_list(self):
+        app = self.app
+        for widget in self.list_frame.winfo_children():
+            widget.destroy()
+        shown = self.visible_scenes()
+        if not app.session.connected and not shown:
+            make_label(self.list_frame, "Connect to OBS to see your scenes.", color=MUTED).pack(pady=20)
+        for scene in shown:
+            row = ctk.CTkFrame(
+                self.list_frame, corner_radius=8,
+                fg_color=ACCENT_SOFT if scene == self.focus_scene else "transparent")
+            row.pack(fill="x", pady=2)
+            var = tk.BooleanVar(value=scene in self.selected)
+            ctk.CTkCheckBox(
+                row, text="", width=24, variable=var, checkbox_width=18, checkbox_height=18,
+                fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                command=lambda s=scene, v=var: self.toggle(s, v)).pack(side="left", padx=(8, 0), pady=6)
+            theme = theme_for_scene(app.cfg, scene)
+            swatch = theme.get("accent_color") if theme else None
+            if swatch:
+                ctk.CTkFrame(row, width=8, height=22, corner_radius=4, fg_color=swatch).pack(side="left", padx=(2, 4))
+            is_active = scene == app.session.active_scene
+            ctk.CTkButton(
+                row, text=scene, anchor="w", fg_color="transparent", hover_color=CARD2,
+                text_color=GREEN if is_active else TEXT, height=30, corner_radius=6,
+                command=lambda s=scene: self.set_focus(s)).pack(side="left", fill="x", expand=True)
+            make_button(row, "Go", lambda s=scene: app.switch_to_scene(s), kind="secondary",
+                        width=44, height=26).pack(side="right", padx=6)
+        self.count_label.configure(
+            text="{} shown   {} selected   {} total".format(len(shown), len(self.selected), len(app.session.scenes)))
+        self.render_detail()
+
+    def render_detail(self):
+        app = self.app
+        for card in (self.detail, self.bulk):
+            for widget in card.winfo_children():
+                widget.destroy()
+
+        scene = self.focus_scene
+        if not scene:
+            make_label(self.detail, "No scene selected", size=15, bold=True).pack(anchor="w", padx=16, pady=16)
+        else:
+            theme = theme_for_scene(app.cfg, scene)
+            head = ctk.CTkFrame(self.detail, fg_color="transparent")
+            head.pack(fill="x", padx=16, pady=(14, 4))
+            make_label(head, scene, size=18, bold=True).pack(side="left")
+            if scene == app.session.active_scene:
+                make_label(head, "   ACTIVE IN OBS", size=11, bold=True, color=GREEN).pack(side="left")
+            if theme:
+                row = ctk.CTkFrame(self.detail, fg_color="transparent")
+                row.pack(fill="x", padx=16, pady=2)
+                ctk.CTkFrame(row, width=26, height=26, corner_radius=6,
+                             fg_color=theme.get("accent_color") or ACCENT).pack(side="left")
+                make_label(row, "  Theme: {}".format(theme["name"]), bold=True).pack(side="left")
+                bits = [
+                    "Font: {}".format(theme["font"] or "unchanged"),
+                    "Recolors {} source(s)".format(len(theme.get("accent_sources", []))),
+                    "Font on {} source(s)".format(len(theme.get("font_sources", []))),
+                    "{} overlay link(s)".format(len(theme.get("overlays", []))),
+                ]
+                make_label(self.detail, "   |   ".join(bits), color=MUTED).pack(anchor="w", padx=16, pady=(4, 0))
+                make_label(self.detail, "Title: {}".format(theme["title"] or "-"), color=MUTED).pack(
+                    anchor="w", padx=16, pady=(2, 0))
+            else:
+                make_label(self.detail, "No theme for this scene yet.", color=MUTED).pack(
+                    anchor="w", padx=16, pady=(4, 0))
+            buttons = ctk.CTkFrame(self.detail, fg_color="transparent")
+            buttons.pack(fill="x", padx=16, pady=14)
+            make_button(buttons, "Switch to scene" + (" + apply theme" if theme else ""),
+                        lambda: app.switch_to_scene(scene, True), kind="primary", width=210).pack(side="left")
+            if theme:
+                make_button(buttons, "Apply theme only", lambda: app.apply_theme_only(scene),
+                            width=140).pack(side="left", padx=8)
+            make_button(buttons, "Edit theme" if theme else "Create theme",
+                        lambda: app.edit_theme_for_scene(scene), width=120).pack(side="left")
+
+        # bulk tools for the selected scenes
+        count = len(self.selected)
+        make_label(self.bulk, "Selection tools", size=15, bold=True).pack(anchor="w", padx=16, pady=(14, 0))
+        make_label(self.bulk, "{} scene(s) selected".format(count), color=MUTED).pack(anchor="w", padx=16, pady=(0, 8))
+        grid = ctk.CTkFrame(self.bulk, fg_color="transparent")
+        grid.pack(fill="x", padx=16, pady=(0, 14))
+        state = "normal" if count else "disabled"
+        b1 = make_button(grid, "Create themes for selected", self.bulk_create, width=210)
+        b1.grid(row=0, column=0, padx=(0, 8), pady=4)
+        b2 = make_button(grid, "Copy look from this scene", self.bulk_copy_look, width=210)
+        b2.grid(row=0, column=1, padx=(0, 8), pady=4)
+        b3 = make_button(grid, "Remove themes from selected", self.bulk_remove, kind="danger", width=210)
+        b3.grid(row=1, column=0, padx=(0, 8), pady=4)
+        for button in (b1, b2, b3):
+            button.configure(state=state)
+        make_label(self.bulk, "Copy look = accent color and font only. Sources and overlays stay per scene.",
+                   color=MUTED, size=12).pack(anchor="w", padx=16, pady=(0, 14))
+
+    # -- bulk actions ----------------------------------------------------------
+
+    def bulk_create(self):
+        created = 0
+        for scene in sorted(self.selected):
+            if theme_for_scene(self.app.cfg, scene) is None:
+                self.app.cfg["themes"].append(new_theme(scene))
+                created += 1
+        if created and not self.app.save_cfg():
+            return
+        self.app.flash("Created {} theme(s)".format(created), GREEN)
+        self.app.refresh_pages()
+
+    def bulk_copy_look(self):
+        source = theme_for_scene(self.app.cfg, self.focus_scene)
+        if source is None:
+            messagebox.showinfo("No theme to copy", "Give '{}' a theme first, then copy its look.".format(self.focus_scene))
+            return
+        targets = [s for s in self.selected if s != self.focus_scene]
+        if not targets:
+            messagebox.showinfo("Pick other scenes", "Select the scenes that should get this look.")
+            return
+        for scene in targets:
+            theme = theme_for_scene(self.app.cfg, scene)
+            if theme is None:
+                theme = new_theme(scene)
+                self.app.cfg["themes"].append(theme)
+            theme["accent_color"] = source["accent_color"]
+            theme["font"] = source["font"]
+        if self.app.save_cfg():
+            self.app.flash("Copied look to {} scene(s)".format(len(targets)), GREEN)
+        self.app.refresh_pages()
+
+    def bulk_remove(self):
+        victims = [t for t in self.app.cfg["themes"] if t.get("scene") in self.selected]
+        if not victims:
+            messagebox.showinfo("Nothing to remove", "None of the selected scenes have a theme.")
+            return
+        if not messagebox.askyesno(
+            "Remove themes",
+            "Remove the themes for {} scene(s)?\n\nThis only removes them from this app. "
+            "Your OBS scenes and sources are not touched.".format(len(victims)),
+            icon="warning",
+        ):
+            return
+        backup = list(self.app.cfg["themes"])
+        for theme in victims:
+            self.app.cfg["themes"].remove(theme)
+        if not self.app.save_cfg():
+            self.app.cfg["themes"][:] = backup
+        self.app.refresh_pages()
+
+
+class ThemesPage(ctk.CTkFrame):
+    """Create, edit and delete the theme for each scene."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.editing = None
+        self.color = ACCENT
+        self.accent_vars = {}
+        self.font_vars = {}
+        self.extra_overlays = []
+        self.overrides = []
+
+        self.name_var = tk.StringVar()
+        self.scene_var = tk.StringVar()
+        self.hex_var = tk.StringVar(value=ACCENT)
+        self.font_var = tk.StringVar()
+        self.title_var = tk.StringVar()
+        self.category_var = tk.StringVar()
+        self.overlay_src_var = tk.StringVar()
+        self.overlay_url_var = tk.StringVar()
+
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        page_header(self, "Themes", "One theme per scene: colors, font, overlays and stream title.").grid(
+            row=0, column=0, columnspan=2, sticky="ew", padx=24, pady=(20, 10))
+
+        left = make_card(self, width=300)
+        left.grid(row=1, column=0, sticky="nsw", padx=(24, 8), pady=(0, 20))
+        left.grid_propagate(False)
+        top = ctk.CTkFrame(left, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(14, 6))
+        make_label(top, "Your themes", size=15, bold=True).pack(side="left")
+        make_button(top, "+ New", self.new_blank, kind="primary", width=70, height=28).pack(side="right")
+        self.list_frame = ctk.CTkScrollableFrame(left, fg_color="transparent")
+        self.list_frame.pack(fill="both", expand=True, padx=8, pady=(0, 12))
+
+        self.editor = ctk.CTkScrollableFrame(self, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER)
+        self.editor.grid(row=1, column=1, sticky="nsew", padx=(8, 24), pady=(0, 20))
+        self.build_editor()
+
+    # -- editor ----------------------------------------------------------------
+
+    def field(self, label, widget_factory):
+        row = ctk.CTkFrame(self.editor, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=5)
+        make_label(row, label, color=MUTED, width=130).pack(side="left", anchor="n", pady=6)
+        holder = ctk.CTkFrame(row, fg_color="transparent")
+        holder.pack(side="left", fill="x", expand=True)
+        widget_factory(holder)
+        return row
+
+    def build_editor(self):
+        make_label(self.editor, "Preview", size=16, bold=True).pack(anchor="w", padx=16, pady=(14, 6))
+        self.preview = ThemePreview(self.editor)
+        self.preview.pack(fill="x", padx=16, pady=(0, 6))
+        self.preset_var = tk.StringVar(value="Chill Time")
+        quick = ctk.CTkFrame(self.editor, fg_color="transparent")
+        quick.pack(fill="x", padx=16, pady=(4, 0))
+        make_label(quick, "Preset", color=MUTED, width=60).pack(side="left")
+        make_combo(quick, self.preset_var, list(PRESETS), width=190).pack(side="left", padx=(0, 8))
+        make_button(quick, "Set up in one click", self.one_click_setup, kind="primary", width=170).pack(side="left")
+        make_button(quick, "Fill form only", lambda: self.fill_from_preset(self.preset_var.get()), width=120).pack(
+            side="left", padx=8)
+        make_label(self.editor,
+                   "One click picks the matching look, builds the link, adds the OBS source (asks first) and saves.",
+                   color=MUTED, size=12).pack(anchor="w", padx=16, pady=(2, 0))
+        make_label(self.editor, "Theme settings", size=16, bold=True).pack(anchor="w", padx=16, pady=(14, 6))
+        self.field("Theme name", lambda h: make_entry(h, self.name_var, width=360).pack(anchor="w"))
+        self.scene_combo = None
+
+        def scene_widget(holder):
+            self.scene_combo = make_combo(holder, self.scene_var, self.app.session.scenes, width=360)
+            self.scene_combo.pack(anchor="w")
+        self.field("OBS scene", scene_widget)
+
+        def color_widget(holder):
+            self.swatch = ctk.CTkFrame(holder, width=34, height=34, corner_radius=8, fg_color=self.color)
+            self.swatch.pack(side="left")
+            make_entry(holder, self.hex_var, width=110).pack(side="left", padx=8)
+            make_button(holder, "Pick color...", self.pick_color, width=110).pack(side="left")
+            self.hex_var.trace_add("write", lambda *_: self.sync_swatch())
+        self.field("Accent color", color_widget)
+
+        def font_widget(holder):
+            families = [""] + sorted(set(tkfont.families(root=self.app)), key=str.lower)
+            make_combo(holder, self.font_var, families, width=360).pack(anchor="w")
+            make_label(holder, "Leave empty to keep each source's own font.", color=MUTED, size=12).pack(anchor="w")
+        self.field("Font", font_widget)
+
+        self.field("Stream title", lambda h: make_entry(h, self.title_var, width=360).pack(anchor="w"))
+        self.field("Category", lambda h: make_entry(h, self.category_var, width=360).pack(anchor="w"))
+
+        make_label(self.editor, "Attach OBS sources", size=14, bold=True).pack(anchor="w", padx=16, pady=(14, 0))
+        make_label(self.editor, "Only the sources you tick get restyled when this theme is applied.",
+                   color=MUTED, size=12).pack(anchor="w", padx=16)
+        lists = ctk.CTkFrame(self.editor, fg_color="transparent")
+        lists.pack(fill="x", padx=16, pady=6)
+        lists.grid_columnconfigure((0, 1), weight=1)
+        make_label(lists, "Recolor these", bold=True).grid(row=0, column=0, sticky="w")
+        make_label(lists, "Change font on these", bold=True).grid(row=0, column=1, sticky="w")
+        self.accent_frame = ctk.CTkScrollableFrame(lists, fg_color=CARD2, height=150)
+        self.accent_frame.grid(row=1, column=0, sticky="ew", padx=(0, 6))
+        self.font_frame = ctk.CTkScrollableFrame(lists, fg_color=CARD2, height=150)
+        self.font_frame.grid(row=1, column=1, sticky="ew", padx=(6, 0))
+
+        def overlay_widget(holder):
+            self.overlay_combo = make_combo(holder, self.overlay_src_var, [], width=360)
+            self.overlay_combo.pack(anchor="w", pady=(0, 4))
+            make_entry(holder, self.overlay_url_var, width=360, placeholder="https://... overlay URL").pack(anchor="w")
+        self.field("Overlay link", overlay_widget)
+
+        self.page_var = tk.StringVar(value="(none)")
+        self.minutes_var = tk.StringVar(value="10")
+
+        def page_widget(holder):
+            make_combo(holder, self.page_var, ["(none)"] + list(PAGES), width=170).pack(side="left")
+            make_label(holder, "  Minutes", color=MUTED, size=12).pack(side="left")
+            make_entry(holder, self.minutes_var, width=60).pack(side="left", padx=(4, 8))
+            make_button(holder, "Fill link", self.fill_animated_link, width=90).pack(side="left")
+            make_button(holder, "Create in OBS", self.create_obs_source, kind="primary", width=120).pack(
+                side="left", padx=(8, 0))
+        self.field("Animated page", page_widget)
+        make_label(self.editor,
+                   "Starting Soon: pick a style, click Fill link, then choose the OBS browser source above "
+                   "and Save. The page uses this theme's title, color and font.",
+                   color=MUTED, size=12, wraplength=620, justify="left").pack(anchor="w", padx=16)
+
+        make_label(self.editor, "Animate your sources", size=14, bold=True).pack(anchor="w", padx=16, pady=(14, 0))
+        make_label(self.editor,
+                   "Pick a motion for any source in this scene. It animates while the app is open and the "
+                   "scene is active, and snaps back when you leave.",
+                   color=MUTED, size=12, wraplength=620, justify="left").pack(anchor="w", padx=16)
+        self.speed_var = tk.StringVar(value="1")
+        self.amount_var = tk.StringVar(value="10")
+        arow = ctk.CTkFrame(self.editor, fg_color="transparent")
+        arow.pack(fill="x", padx=16, pady=(6, 2))
+        make_label(arow, "Speed", color=MUTED, size=12).pack(side="left")
+        make_entry(arow, self.speed_var, width=60).pack(side="left", padx=(4, 12))
+        make_label(arow, "Amount", color=MUTED, size=12).pack(side="left")
+        make_entry(arow, self.amount_var, width=60).pack(side="left", padx=(4, 12))
+        make_button(arow, "Load scene sources", lambda: self.fill_anim_list(self.current_anims()), width=150).pack(
+            side="left")
+        self.anim_frame = ctk.CTkScrollableFrame(self.editor, fg_color=CARD2, height=170)
+        self.anim_frame.pack(fill="x", padx=16, pady=(4, 6))
+        self.anim_vars = {}
+
+        actions = ctk.CTkFrame(self.editor, fg_color="transparent")
+        actions.pack(fill="x", padx=16, pady=16)
+        make_button(actions, "Save theme", self.save, kind="primary", width=130).pack(side="left")
+        make_button(actions, "Save + apply now", self.save_and_apply, width=150).pack(side="left", padx=8)
+        make_button(actions, "Delete theme", self.delete, kind="danger", width=130).pack(side="right")
+        for var in (self.name_var, self.scene_var, self.hex_var, self.font_var, self.title_var,
+                    self.category_var, self.overlay_src_var, self.overlay_url_var):
+            var.trace_add("write", lambda *_: self.update_preview())
+
+    def fill_animated_link(self):
+        page = self.page_var.get()
+        if page not in PAGES:
+            messagebox.showinfo("Pick a style", "Choose Fox embers, Neon den or Night sky first.")
+            return
+        if not os.path.exists(os.path.join(PAGES_DIR, PAGES[page])):
+            messagebox.showwarning(
+                "Page file missing",
+                "Could not find {} next to the app (starting_soon or overlays folder).".format(PAGES[page]))
+            return
+        try:
+            minutes = max(0.0, float(self.minutes_var.get().strip() or "0"))
+        except ValueError:
+            messagebox.showwarning("Minutes problem", "Minutes must be a number, like 10 (or 0 for no countdown).")
+            return
+        color = self.hex_var.get().strip()
+        try:
+            hex_to_obs_color(color)
+        except ValueError:
+            color = ""
+        minutes_text = str(int(minutes)) if minutes == int(minutes) else str(minutes)
+        self.overlay_url_var.set(build_page_url(
+            self.app.cfg["settings"], page, self.title_var.get().strip(), self.name_var.get().strip(),
+            color, self.font_var.get().strip(), minutes_text))
+        if page in BACKGROUND_PAGES:
+            scene_name = self.scene_var.get().strip()
+            if self.overlay_src_var.get().strip() in ("", "{} Page".format(scene_name)):
+                self.overlay_src_var.set("{} Background".format(scene_name))
+        if not self.overlay_src_var.get().strip():
+            self.app.flash("Link filled. Now pick the OBS browser source above.", AMBER, 8000)
+        else:
+            self.app.flash("Animated page link filled. Click Save theme.", GREEN)
+
+    # -- presets and animation list ---------------------------------------------
+
+    def fill_from_preset(self, name):
+        preset = PRESETS[name]
+        existing = theme_for_scene(self.app.cfg, preset["scene"])
+        self.load(existing, scene=preset["scene"])
+        self.name_var.set(existing["name"] if existing else name)
+        self.scene_var.set(preset["scene"])
+        self.hex_var.set(preset["accent"])
+        self.title_var.set(preset["title"])
+        self.category_var.set(preset["category"])
+        self.page_var.set(preset["page"] or "(none)")
+        self.minutes_var.set(preset["minutes"])
+        if preset["page"]:
+            self.overlay_url_var.set("")
+
+    def current_anims(self):
+        return {n: v.get() for n, v in self.anim_vars.items() if v.get() != "None"}
+
+    def scene_source_names(self, scene):
+        client = self.app.session.client
+        if client is None or not scene:
+            return []
+        try:
+            return [i["sourceName"] for i in client.get_scene_item_list(scene).scene_items]
+        except Exception:
+            return []
+
+    def fill_anim_list(self, current):
+        for widget in self.anim_frame.winfo_children():
+            widget.destroy()
+        self.anim_vars = {}
+        names = self.scene_source_names(self.scene_var.get().strip())
+        names += [n for n in current if n not in names]
+        if not names:
+            make_label(self.anim_frame, "Connect to OBS and pick a scene, then click Load scene sources.",
+                       color=MUTED, size=12).pack(anchor="w", padx=6, pady=6)
+        for name in names:
+            row = ctk.CTkFrame(self.anim_frame, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+            var = tk.StringVar(value=(current.get(name, "None") or "None").capitalize())
+            make_label(row, name, size=13).pack(side="left", padx=(6, 0))
+            make_combo(row, var, ANIM_KINDS, width=110).pack(side="right", padx=6)
+            self.anim_vars[name] = var
+
+    def one_click_setup(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        name = self.preset_var.get()
+        preset = PRESETS[name]
+        if preset["scene"] not in app.session.scenes:
+            messagebox.showwarning("Scene not found", "OBS has no scene named '{}'. Create it in OBS first.".format(preset["scene"]))
+            return
+        self.fill_from_preset(name)
+        if preset["page"]:
+            self.fill_animated_link()
+            if not self.overlay_url_var.get().strip():
+                return
+            if not self.create_obs_source():
+                return
+        saved = self.save()
+        if saved is None:
+            return
+        if preset["page"]:
+            app.flash("'{}' is set up. Switch to the scene to see it.".format(name), GREEN)
+        else:
+            app.flash("'{}' saved. Pick a motion for your sources below, then Save theme.".format(name), GREEN)
+
+    def create_obs_source(self):
+        """Add a Browser source with the animated page to this theme's scene (asks first)."""
+        app = self.app
+        if not app.need_connection():
+            return False
+        scene = self.scene_var.get().strip()
+        if not scene:
+            messagebox.showinfo("Pick a scene", "Choose the OBS scene for this theme first (for example Starting Soon).")
+            return False
+        if not self.overlay_url_var.get().strip():
+            self.fill_animated_link()
+            if not self.overlay_url_var.get().strip():
+                return False
+        name = self.overlay_src_var.get().strip() or "{} Page".format(scene)
+        url = self.overlay_url_var.get().strip()
+        client = app.session.client
+        is_bg = any(Path(PAGES[b]).name in url for b in BACKGROUND_PAGES)
+        try:
+            existing = {i["inputName"]: i["inputKind"] for i in client.get_input_list().inputs}
+            if name in existing:
+                if "browser" not in existing[name]:
+                    messagebox.showwarning("Name in use", "'{}' already exists in OBS and is not a browser source.".format(name))
+                    return False
+                self.overlay_src_var.set(name)
+                app.flash("'{}' already exists in OBS. Click Save theme.".format(name), AMBER)
+                return True
+            if not messagebox.askyesno(
+                "Add to OBS",
+                "Add a Browser source named '{}' to the OBS scene '{}'?\n\n"
+                "It will sit {} of that scene's other sources. Nothing else in OBS is changed.".format(
+                    name, scene, "underneath all" if is_bg else "on top")):
+                return False
+            made = client.create_input(scene, name, "browser_source",
+                                       {"url": url, "width": 1920, "height": 1080, "is_local_file": False}, True)
+            if is_bg:
+                client.set_scene_item_index(scene, made.scene_item_id, 0)
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return False
+        app.session.refresh()
+        browsers = sorted((n for n, k in app.session.kinds.items() if "browser" in k), key=str.lower)
+        self.overlay_combo.configure(values=browsers or [""])
+        self.overlay_src_var.set(name)
+        app.flash("Added '{}' to '{}'.".format(name, scene), GREEN)
+        return True
+
+    def update_preview(self):
+        color = self.hex_var.get().strip()
+        try:
+            hex_to_obs_color(color)
+        except ValueError:
+            color = ""
+        draft = {
+            "accent_color": color,
+            "font": self.font_var.get().strip(),
+            "accent_sources": [n for n, v in self.accent_vars.items() if v.get()],
+            "font_sources": [n for n, v in self.font_vars.items() if v.get()],
+            "overlays": [{"source": self.overlay_src_var.get().strip(), "url": self.overlay_url_var.get().strip()}],
+        }
+        self.preview.show(
+            self.name_var.get().strip(), self.scene_var.get().strip(), color, draft["font"],
+            self.title_var.get().strip(), self.category_var.get().strip(), describe_theme(draft))
+
+    def sync_swatch(self):
+        value = self.hex_var.get().strip()
+        if len(value) == 7 and value.startswith("#"):
+            try:
+                int(value[1:], 16)
+            except ValueError:
+                return
+            self.color = value
+            self.swatch.configure(fg_color=value)
+
+    def pick_color(self):
+        _, chosen = colorchooser.askcolor(color=self.color, parent=self.app, title="Accent color")
+        if chosen:
+            self.hex_var.set(chosen)
+
+    def fill_checklist(self, frame, items, selected):
+        for widget in frame.winfo_children():
+            widget.destroy()
+        names = sorted(set(items) | set(selected), key=str.lower)
+        variables = {}
+        if not names:
+            make_label(frame, "Connect to OBS to list sources.", color=MUTED, size=12).pack(anchor="w", padx=6, pady=6)
+        for name in names:
+            var = tk.BooleanVar(value=name in selected)
+            ctk.CTkCheckBox(frame, text=name, variable=var, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                            checkbox_width=18, checkbox_height=18, text_color=TEXT,
+                            command=self.update_preview).pack(anchor="w", padx=6, pady=2)
+            variables[name] = var
+        return variables
+
+    def load(self, theme, scene=None):
+        """Load a theme into the editor. theme=None starts a new one (optionally for a scene)."""
+        session = self.app.session
+        self.editing = theme
+        t = theme if theme is not None else new_theme(scene or "")
+        if theme is None:
+            t["name"] = scene or ""
+        self.name_var.set(t["name"])
+        self.scene_var.set(t["scene"])
+        self.hex_var.set(t.get("accent_color") or ACCENT)
+        self.font_var.set(t.get("font", ""))
+        self.title_var.set(t.get("title", ""))
+        self.category_var.set(t.get("category", ""))
+        overlays = list(t.get("overlays", []))
+        first = overlays[0] if overlays else {}
+        self.extra_overlays = overlays[1:]
+        self.overlay_src_var.set(first.get("source", ""))
+        self.overlay_url_var.set(first.get("url", ""))
+        self.overrides = list(t.get("overrides", []))
+        if self.scene_combo is not None:
+            self.scene_combo.configure(values=list(session.scenes) or [""])
+        browsers = sorted((n for n, k in session.kinds.items() if "browser" in k), key=str.lower)
+        self.overlay_combo.configure(values=browsers or [""])
+        inputs = list(session.kinds)
+        self.accent_vars = self.fill_checklist(self.accent_frame, inputs, set(t.get("accent_sources", [])))
+        self.font_vars = self.fill_checklist(self.font_frame, inputs, set(t.get("font_sources", [])))
+        self.speed_var.set(str(t.get("anim_speed", 1.0)))
+        self.amount_var.set(str(t.get("anim_amount", 10.0)))
+        self.fill_anim_list({a["source"]: a.get("type", "none") for a in t.get("animations", []) if a.get("source")})
+        self.update_preview()
+        self.render_list()
+
+    def new_blank(self):
+        self.load(None)
+
+    # -- list ------------------------------------------------------------------
+
+    def refresh(self):
+        self.load(self.editing if self.editing in self.app.cfg["themes"] else None,
+                  scene=self.scene_var.get() if self.editing is None else None)
+
+    def render_list(self):
+        for widget in self.list_frame.winfo_children():
+            widget.destroy()
+        themes = self.app.cfg["themes"]
+        if not themes:
+            make_label(self.list_frame, "No themes yet. Click + New.", color=MUTED).pack(pady=16)
+        for theme in themes:
+            selected = theme is self.editing
+            row = ctk.CTkFrame(self.list_frame, corner_radius=8, fg_color=ACCENT_SOFT if selected else "transparent")
+            row.pack(fill="x", pady=2)
+            ctk.CTkFrame(row, width=8, height=30, corner_radius=4,
+                         fg_color=theme.get("accent_color") or ACCENT).pack(side="left", padx=(8, 6), pady=6)
+            text = ctk.CTkFrame(row, fg_color="transparent")
+            text.pack(side="left", fill="x", expand=True)
+            ctk.CTkButton(text, text=theme["name"], anchor="w", fg_color="transparent", hover_color=CARD2,
+                          text_color=TEXT, height=22, corner_radius=6,
+                          command=lambda t=theme: self.load(t)).pack(fill="x")
+            make_label(text, theme["scene"], color=MUTED, size=11).pack(anchor="w", padx=10)
+
+    # -- save / delete ---------------------------------------------------------
+
+    def collect(self):
+        name = self.name_var.get().strip()
+        scene = self.scene_var.get().strip()
+        if not name:
+            messagebox.showwarning("Name needed", "Give the theme a name.")
+            return None
+        if not scene:
+            messagebox.showwarning("Scene needed", "Pick the OBS scene for this theme.")
+            return None
+        color = self.hex_var.get().strip()
+        try:
+            hex_to_obs_color(color)
+        except ValueError:
+            messagebox.showwarning("Color problem", "The accent color must look like #FF8C00.")
+            return None
+        for other in self.app.cfg["themes"]:
+            if other is self.editing:
+                continue
+            if other["name"].lower() == name.lower():
+                messagebox.showwarning("Name in use", "A theme called '{}' already exists.".format(name))
+                return None
+            if other.get("scene") == scene:
+                messagebox.showwarning(
+                    "Scene already has a theme",
+                    "'{}' already has the theme '{}'. Edit that one instead.".format(scene, other["name"]))
+                return None
+        new = dict(self.editing) if self.editing else {}
+        new.update({
+            "name": name,
+            "scene": scene,
+            "accent_color": color,
+            "font": self.font_var.get().strip(),
+            "title": self.title_var.get().strip(),
+            "category": self.category_var.get().strip(),
+            "accent_sources": [n for n, v in self.accent_vars.items() if v.get()],
+            "font_sources": [n for n, v in self.font_vars.items() if v.get()],
+        })
+        overlays = []
+        src, url = self.overlay_src_var.get().strip(), self.overlay_url_var.get().strip()
+        if src and url:
+            url = refresh_page_url(self.app.cfg["settings"], url, self.title_var.get().strip(),
+                                   self.name_var.get().strip(), self.hex_var.get().strip(), self.font_var.get().strip())
+            self.overlay_url_var.set(url)
+            overlays.append({"source": src, "url": url})
+        overlays.extend(self.extra_overlays)
+        new["overlays"] = overlays
+        new["overrides"] = list(self.overrides)
+        new["animations"] = [{"source": n, "type": v.get().lower()} for n, v in self.anim_vars.items()
+                             if v.get() != "None"]
+        try:
+            new["anim_speed"] = max(0.1, float(self.speed_var.get().strip() or "1"))
+            new["anim_amount"] = max(0.0, float(self.amount_var.get().strip() or "10"))
+        except ValueError:
+            messagebox.showwarning("Animation numbers", "Speed and Amount must be numbers, like 1 and 10.")
+            return None
+        return new
+
+    def save(self):
+        new = self.collect()
+        if new is None:
+            return None
+        themes = self.app.cfg["themes"]
+        if self.editing is not None and self.editing in themes:
+            index = themes.index(self.editing)
+            old = themes[index]
+            themes[index] = new
+        else:
+            index, old = None, None
+            themes.append(new)
+        if not self.app.save_cfg():
+            if index is None:
+                themes.remove(new)
+            else:
+                themes[index] = old
+            return None
+        self.editing = new
+        self.app.flash("Saved theme '{}'".format(new["name"]), GREEN)
+        self.app.refresh_pages()
+        self.app.sync_animation(force=True)
+        # If this theme's scene is the one on screen, show the change in OBS right away
+        if self.app.session.connected and self.app.session.active_scene == new["scene"]:
+            self.app.apply_theme_only(new["scene"])
+        return new
+
+    def save_and_apply(self):
+        new = self.save()
+        if new is not None:
+            self.app.switch_to_scene(new["scene"], True)
+
+    def delete(self):
+        theme = self.editing
+        if theme is None or theme not in self.app.cfg["themes"]:
+            messagebox.showinfo("Nothing to delete", "Pick a saved theme from the list first.")
+            return
+        if not messagebox.askyesno(
+            "Delete theme",
+            "Delete the theme '{}'?\n\nThis only removes it from this app. "
+            "Your OBS scenes and sources are not touched.".format(theme["name"]),
+            icon="warning",
+        ):
+            return
+        themes = self.app.cfg["themes"]
+        index = themes.index(theme)
+        themes.remove(theme)
+        if not self.app.save_cfg():
+            themes.insert(index, theme)
+            return
+        self.editing = None
+        self.app.flash("Deleted theme '{}'".format(theme["name"]), AMBER)
+        self.app.refresh_pages()
+
+
+# ------------------------------------------------------------ scene builder ----
+
+def item_rect(tr):
+    """Top-left x, y and size, in OBS canvas pixels, of a scene item from its OBS transform."""
+    if str(tr.get("boundsType", "OBS_BOUNDS_NONE")) != "OBS_BOUNDS_NONE" and tr.get("boundsWidth"):
+        w, h = float(tr["boundsWidth"]), float(tr["boundsHeight"])
+    else:
+        w, h = float(tr.get("width", 0)), float(tr.get("height", 0))
+    align = int(tr.get("alignment", 5))
+    fx = 0.0 if align & 1 else (1.0 if align & 2 else 0.5)
+    fy = 0.0 if align & 4 else (1.0 if align & 8 else 0.5)
+    return float(tr.get("positionX", 0)) - w * fx, float(tr.get("positionY", 0)) - h * fy, w, h
+
+
+def rect_transform(x, y, w, h):
+    """OBS transform that places a source inside the box x, y, w, h (keeps its proportions)."""
+    return {"positionX": float(x), "positionY": float(y), "alignment": 5,
+            "boundsType": "OBS_BOUNDS_SCALE_INNER", "boundsAlignment": 0,
+            "boundsWidth": max(1.0, float(w)), "boundsHeight": max(1.0, float(h))}
+
+
+def snap_value(value, targets, limit):
+    for target in targets:
+        if abs(value - target) <= limit:
+            return target
+    return value
+
+
+class BuilderPage(ctk.CTkFrame):
+    """Scene Builder: arrange a scene's layers on a canvas, save the layout, build it in OBS."""
+
+    CW, CH = 576, 324
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.base = (1920.0, 1080.0)
+        self.layers = []          # bottom -> top, like OBS
+        self.sel = None           # index into self.layers
+        self.drag = None
+        self.photo = None
+        self.scene_var = tk.StringVar()
+        self.layout_var = tk.StringVar()
+        self.name_var = tk.StringVar()
+        self.src_var = tk.StringVar()
+        self.page_var = tk.StringVar(value=list(PAGES)[0])
+        self.readout = tk.StringVar(value="Click a layer to select it")
+
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)
+        host.pack(fill="both", expand=True)
+        page_header(host, "Scene Builder", "Arrange your layers on the canvas, then build the scene in OBS.").pack(
+            fill="x", padx=24, pady=(20, 10))
+
+        top = make_card(host)
+        top.pack(fill="x", padx=24, pady=6)
+        row = ctk.CTkFrame(top, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(12, 6))
+        make_label(row, "Scene", color=MUTED).pack(side="left", padx=(0, 8))
+        self.scene_combo = make_combo(row, self.scene_var, [], width=220)
+        self.scene_combo.pack(side="left")
+        make_button(row, "Load from OBS", self.load_from_obs, kind="primary", width=130).pack(side="left", padx=8)
+        make_button(row, "Refresh preview", self.refresh_preview, width=130).pack(side="left")
+        make_button(row, "New scene", self.new_scene, width=100).pack(side="left", padx=8)
+        row2 = ctk.CTkFrame(top, fg_color="transparent")
+        row2.pack(fill="x", padx=14, pady=(0, 12))
+        make_label(row2, "Layout", color=MUTED).pack(side="left", padx=(0, 8))
+        self.layout_combo = make_combo(row2, self.layout_var, [], width=220)
+        self.layout_combo.pack(side="left")
+        make_button(row2, "Open", self.open_layout, width=70).pack(side="left", padx=(8, 4))
+        make_entry(row2, self.name_var, width=170, placeholder="layout name").pack(side="left", padx=(12, 4))
+        make_button(row2, "Save layout", self.save_layout, width=110).pack(side="left", padx=4)
+        make_button(row2, "Delete", self.delete_layout, kind="danger", width=70).pack(side="left", padx=4)
+
+        mid = ctk.CTkFrame(host, fg_color="transparent")
+        mid.pack(fill="x", padx=24, pady=6)
+        left = make_card(mid)
+        left.pack(anchor="w")
+        self.canvas = tk.Canvas(left, width=self.CW, height=self.CH, bg="#050507", highlightthickness=0)
+        self.canvas.pack(padx=12, pady=(12, 6))
+        self.canvas.bind("<ButtonPress-1>", self.on_press)
+        self.canvas.bind("<B1-Motion>", self.on_motion)
+        self.canvas.bind("<ButtonRelease-1>", self.on_release)
+        bar = ctk.CTkFrame(left, fg_color="transparent")
+        bar.pack(fill="x", padx=12, pady=(0, 12))
+        make_label(bar, "", textvariable=self.readout, color=MUTED, size=12).pack(side="left")
+        make_button(bar, "Full screen", self.fill_selected, width=90, height=28).pack(side="right")
+        make_button(bar, "Center", self.center_selected, width=70, height=28).pack(side="right", padx=6)
+
+        right = make_card(mid)
+        right.pack(fill="x", pady=(10, 0))
+        make_label(right, "Layers (top of screen first)", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        self.list_frame = ctk.CTkScrollableFrame(right, fg_color="transparent", height=190)
+        self.list_frame.pack(fill="x", padx=6, pady=(0, 10))
+
+        add = make_card(host)
+        add.pack(fill="x", padx=24, pady=6)
+        arow = ctk.CTkFrame(add, fg_color="transparent")
+        arow.pack(fill="x", padx=14, pady=(12, 6))
+        make_label(arow, "Add OBS source", color=MUTED).pack(side="left", padx=(0, 8))
+        self.src_combo = make_combo(arow, self.src_var, [], width=240)
+        self.src_combo.pack(side="left")
+        make_button(arow, "Add", self.add_source, width=70).pack(side="left", padx=8)
+        arow2 = ctk.CTkFrame(add, fg_color="transparent")
+        arow2.pack(fill="x", padx=14, pady=(0, 12))
+        make_label(arow2, "Add animated page", color=MUTED).pack(side="left", padx=(0, 8))
+        make_combo(arow2, self.page_var, list(PAGES), width=240).pack(side="left")
+        make_button(arow2, "Add", self.add_page, width=70).pack(side="left", padx=8)
+
+        go = ctk.CTkFrame(host, fg_color="transparent")
+        go.pack(fill="x", padx=24, pady=(6, 24))
+        make_button(go, "Build in OBS", self.build, kind="primary", width=180, height=40).pack(side="left")
+        make_button(go, "Reload pages", self.reload_pages, width=130, height=40).pack(side="left", padx=(12, 0))
+        make_label(go, "Sets the position, size, order and visibility of every layer. Other OBS settings are untouched.",
+                   color=MUTED, size=12).pack(side="left", padx=12)
+
+    # -- helpers ---------------------------------------------------------------
+
+    @property
+    def scale(self):
+        return self.CW / self.base[0]
+
+    def refresh(self):
+        session = self.app.session
+        scenes = list(session.scenes) or [""]
+        self.scene_combo.configure(values=scenes)
+        if not self.scene_var.get().strip():
+            self.scene_var.set(session.active_scene or scenes[0])
+        names = [l["name"] for l in self.app.cfg.get("layouts", [])]
+        self.layout_combo.configure(values=names or [""])
+        used = {l["source"] for l in self.layers}
+        self.src_combo.configure(values=sorted((n for n in session.kinds if n not in used), key=str.lower) or [""])
+        self.render_list()
+        self.redraw()
+
+    def scene(self):
+        return self.scene_var.get().strip()
+
+    # -- loading from OBS ------------------------------------------------------
+
+    def load_from_obs(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        scene = self.scene()
+        if not scene:
+            return
+        client = app.session.client
+        try:
+            video = client.get_video_settings()
+            self.base = (float(video.base_width), float(video.base_height))
+            items = sorted(client.get_scene_item_list(scene).scene_items, key=lambda i: i["sceneItemIndex"])
+            layers = []
+            for item in items:
+                x, y, w, h = item_rect(item["sceneItemTransform"])
+                layers.append({"source": item["sourceName"], "x": x, "y": y, "w": w, "h": h,
+                               "visible": bool(item["sceneItemEnabled"]), "kind": item.get("inputKind") or "",
+                               "orig": (x, y, w, h)})
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return
+        self.layers, self.sel = layers, None
+        self.name_var.set(scene)
+        self.grab_preview()
+        self.refresh()
+        app.flash("Loaded {} layers from '{}'".format(len(layers), scene), GREEN)
+
+    def grab_preview(self):
+        self.photo = None
+        client = self.app.session.client
+        if client is None or not self.scene():
+            return
+        try:
+            shot = client.get_source_screenshot(self.scene(), "png", self.CW, self.CH, -1)
+            data = shot.image_data.split(",", 1)[-1]
+            self.photo = tk.PhotoImage(master=self.canvas, data=data)
+        except Exception:
+            self.photo = None
+
+    def refresh_preview(self):
+        if not self.app.need_connection():
+            return
+        self.grab_preview()
+        self.redraw()
+
+    # -- drawing and mouse -----------------------------------------------------
+
+    def redraw(self):
+        c = self.canvas
+        c.delete("all")
+        if self.photo is not None:
+            c.create_image(0, 0, image=self.photo, anchor="nw")
+        s = self.scale
+        for i, layer in enumerate(self.layers):
+            if layer["w"] <= 0 or layer["h"] <= 0:
+                continue   # audio-only or empty sources have nothing to draw
+            x0, y0 = layer["x"] * s, layer["y"] * s
+            x1, y1 = x0 + layer["w"] * s, y0 + layer["h"] * s
+            chosen = i == self.sel
+            color = ACCENT if chosen else (GREEN if layer.get("page") else "#6c6cff")
+            c.create_rectangle(x0, y0, x1, y1, outline=color, width=3 if chosen else 1,
+                               dash=() if layer.get("visible", True) else (4, 4),
+                               fill=color if chosen else "", stipple="gray12" if chosen else "")
+            c.create_text(x0 + 6, y0 + 4, text=layer["source"], anchor="nw", fill=color, font=("Segoe UI", 8, "bold"))
+            if chosen:
+                c.create_rectangle(x1 - 9, y1 - 9, x1, y1, fill=ACCENT, outline="")
+        self.update_readout()
+
+    def update_readout(self):
+        if self.sel is None or self.sel >= len(self.layers):
+            self.readout.set("Click a layer to select it")
+            return
+        l = self.layers[self.sel]
+        self.readout.set("{}   x {}  y {}   {} x {}".format(
+            l["source"], int(l["x"]), int(l["y"]), int(l["w"]), int(l["h"])))
+
+    def hit(self, px, py):
+        """Pick the smallest visible layer under the cursor so small items are reachable under a big page."""
+        s = self.scale
+        best, best_area = None, None
+        for i in range(len(self.layers) - 1, -1, -1):
+            l = self.layers[i]
+            if not l.get("visible", True) or l["w"] <= 0 or l["h"] <= 0:
+                continue
+            if l["x"] * s <= px <= (l["x"] + l["w"]) * s and l["y"] * s <= py <= (l["y"] + l["h"]) * s:
+                area = l["w"] * l["h"]
+                if best is None or area < best_area:
+                    best, best_area = i, area
+        return best
+
+    def on_press(self, event):
+        s = self.scale
+        if self.sel is not None and self.sel < len(self.layers):
+            l = self.layers[self.sel]
+            if abs(event.x - (l["x"] + l["w"]) * s) <= 12 and abs(event.y - (l["y"] + l["h"]) * s) <= 12:
+                self.drag = ("resize", event.x, event.y, dict(l))
+                return
+        self.sel = self.hit(event.x, event.y)
+        if self.sel is not None:
+            self.drag = ("move", event.x, event.y, dict(self.layers[self.sel]))
+        else:
+            self.drag = None
+        self.render_list()
+        self.redraw()
+
+    def on_motion(self, event):
+        if not self.drag or self.sel is None:
+            return
+        mode, sx, sy, start = self.drag
+        s = self.scale
+        dx, dy = (event.x - sx) / s, (event.y - sy) / s
+        bw, bh = self.base
+        l = self.layers[self.sel]
+        limit = 8 / s
+        if mode == "move":
+            x = snap_value(start["x"] + dx, (0.0, (bw - start["w"]) / 2, bw - start["w"]), limit)
+            y = snap_value(start["y"] + dy, (0.0, (bh - start["h"]) / 2, bh - start["h"]), limit)
+            l["x"], l["y"] = x, y
+        else:
+            w = max(20.0, start["w"] + dx)
+            h = max(20.0, start["h"] + dy)
+            w = snap_value(start["x"] + w, (bw,), limit) - start["x"]
+            h = snap_value(start["y"] + h, (bh,), limit) - start["y"]
+            l["w"], l["h"] = w, h
+        self.redraw()
+
+    def on_release(self, _event):
+        self.drag = None
+
+    def fill_selected(self):
+        if self.sel is not None:
+            l = self.layers[self.sel]
+            l["x"], l["y"], l["w"], l["h"] = 0.0, 0.0, self.base[0], self.base[1]
+            self.redraw()
+
+    def center_selected(self):
+        if self.sel is not None:
+            l = self.layers[self.sel]
+            l["x"] = (self.base[0] - l["w"]) / 2
+            l["y"] = (self.base[1] - l["h"]) / 2
+            self.redraw()
+
+    # -- layer list ------------------------------------------------------------
+
+    def render_list(self):
+        for widget in self.list_frame.winfo_children():
+            widget.destroy()
+        if not self.layers:
+            make_label(self.list_frame, "Pick a scene and click Load from OBS.", color=MUTED).pack(pady=16)
+            return
+        for i in range(len(self.layers) - 1, -1, -1):
+            layer = self.layers[i]
+            chosen = i == self.sel
+            row = ctk.CTkFrame(self.list_frame, corner_radius=8, fg_color=ACCENT_SOFT if chosen else "transparent")
+            row.pack(fill="x", pady=1)
+            var = tk.BooleanVar(value=layer.get("visible", True))
+            ctk.CTkCheckBox(row, text="", variable=var, width=20, checkbox_width=18, checkbox_height=18,
+                            fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                            command=lambda i=i, v=var: self.set_visible(i, v.get())).pack(side="left", padx=(8, 0))
+            label = make_label(row, layer["source"] + ("   (new)" if layer.get("page") else ""),
+                               color=ACCENT if chosen else TEXT, size=12)
+            label.pack(side="left", padx=6, pady=6)
+            label.bind("<Button-1>", lambda _e, i=i: self.select(i))
+            make_button(row, "x", lambda i=i: self.remove_layer(i), kind="ghost", width=26, height=24).pack(side="right", padx=2)
+            make_button(row, "v", lambda i=i: self.move_layer(i, -1), kind="ghost", width=26, height=24).pack(side="right")
+            make_button(row, "^", lambda i=i: self.move_layer(i, 1), kind="ghost", width=26, height=24).pack(side="right")
+
+    def select(self, index):
+        self.sel = index
+        self.render_list()
+        self.redraw()
+
+    def set_visible(self, index, value):
+        self.layers[index]["visible"] = bool(value)
+        self.redraw()
+
+    def move_layer(self, index, delta):
+        j = index + delta
+        if 0 <= j < len(self.layers):
+            self.layers[index], self.layers[j] = self.layers[j], self.layers[index]
+            self.sel = j
+            self.render_list()
+            self.redraw()
+
+    def remove_layer(self, index):
+        del self.layers[index]
+        self.sel = None
+        self.refresh()
+
+    # -- adding layers ---------------------------------------------------------
+
+    def add_source(self):
+        name = self.src_var.get().strip()
+        if not name or any(l["source"] == name for l in self.layers):
+            return
+        w, h = self.base[0] * 0.25, self.base[1] * 0.25
+        self.layers.append({"source": name, "x": (self.base[0] - w) / 2, "y": (self.base[1] - h) / 2,
+                            "w": w, "h": h, "visible": True, "kind": ""})
+        self.sel = len(self.layers) - 1
+        self.src_var.set("")
+        self.refresh()
+
+    def add_page(self):
+        page = self.page_var.get().strip()
+        if page not in PAGES:
+            return
+        scene = self.scene()
+        name, n = "{} {}".format(scene, page), 2
+        while any(l["source"] == name for l in self.layers) or name in self.app.session.kinds:
+            name = "{} {} {}".format(scene, page, n)
+            n += 1
+        theme = theme_for_scene(self.app.cfg, scene)
+        title = theme.get("title", "") if theme else ""
+        accent = theme.get("accent_color", "") if theme else ""
+        font = theme.get("font", "") if theme else ""
+        url = build_page_url(self.app.cfg["settings"], page, title, theme["name"] if theme else scene, accent, font, "0")
+        layer = {"source": name, "page": page, "url": url, "x": 0.0, "y": 0.0,
+                 "w": self.base[0], "h": self.base[1], "visible": True, "kind": "browser_source"}
+        if page == "Face border":
+            # Wrap the facecam layer: same position/size plus a 12 px margin for the glow
+            cam = next((l for l in self.layers if l["source"].strip().lower() in ("face", "facecam", "face cam", "webcam")), None)
+            if cam is None:
+                cam = next((l for l in self.layers if "face" in l["source"].lower() or "cam" in l["source"].lower()), None)
+            if cam is not None:
+                pad = 12
+                layer.update(x=cam["x"] - pad, y=cam["y"] - pad, w=cam["w"] + 2 * pad, h=cam["h"] + 2 * pad)
+                layer["url"] = layer["url"] + ("&" if "?" in layer["url"] else "?") + "pad=%d" % pad
+        if page in BACKGROUND_PAGES:
+            self.layers.insert(0, layer)
+            self.sel = 0
+        else:
+            self.layers.append(layer)
+            self.sel = len(self.layers) - 1
+        self.refresh()
+
+    # -- saved layouts ---------------------------------------------------------
+
+    def save_layout(self):
+        name = self.name_var.get().strip()
+        if not name or not self.layers:
+            messagebox.showinfo("Nothing to save", "Load a scene and give the layout a name first.")
+            return
+        layout = {"name": name, "scene": self.scene(), "base": list(self.base), "layers": [
+            {k: l[k] for k in ("source", "x", "y", "w", "h", "visible", "page", "url") if k in l}
+            for l in self.layers]}
+        layouts = self.app.cfg.setdefault("layouts", [])
+        layouts[:] = [x for x in layouts if x["name"] != name] + [layout]
+        if self.app.save_cfg():
+            self.app.flash("Saved layout '{}'".format(name), GREEN)
+            self.refresh()
+
+    def open_layout(self):
+        name = self.layout_var.get().strip()
+        layout = next((x for x in self.app.cfg.get("layouts", []) if x["name"] == name), None)
+        if layout is None:
+            return
+        self.base = tuple(layout.get("base", self.base))
+        self.layers = [dict(l, kind=l.get("kind", "")) for l in layout["layers"]]
+        self.scene_var.set(layout.get("scene", self.scene()))
+        self.name_var.set(layout["name"])
+        self.sel = None
+        self.grab_preview()
+        self.refresh()
+        self.app.flash("Opened layout '{}'".format(name), GREEN)
+
+    def delete_layout(self):
+        name = self.layout_var.get().strip()
+        layouts = self.app.cfg.get("layouts", [])
+        if not any(x["name"] == name for x in layouts):
+            return
+        if not messagebox.askyesno("Delete layout", "Delete the saved layout '{}'?\n\nYour OBS scene is not changed.".format(name)):
+            return
+        layouts[:] = [x for x in layouts if x["name"] != name]
+        self.layout_var.set("")
+        if self.app.save_cfg():
+            self.refresh()
+
+    # -- build -----------------------------------------------------------------
+
+    def new_scene(self):
+        """Create an empty OBS scene named in the Scene box (never switches scenes, never touches existing ones)."""
+        app = self.app
+        if not app.need_connection():
+            return
+        name = self.scene()
+        if not name:
+            messagebox.showinfo("New scene", "Type the new scene's name in the Scene box first.")
+            return
+        if name in app.session.scenes:
+            messagebox.showinfo("New scene", "'{}' already exists in OBS. Use Load from OBS to open it.".format(name))
+            return
+        if not messagebox.askyesno("New scene", "Create a new, empty OBS scene named '{}'?\n\nNothing else in OBS is "
+                                   "changed and no scene is switched.".format(name)):
+            return
+        try:
+            app.session.client.create_scene(name)
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return
+        app.session.refresh()
+        self.layers, self.sel = [], None
+        self.refresh()
+        app.flash("Created scene '{}'".format(name), GREEN)
+
+    def reload_pages(self):
+        """Refresh every animated page (browser source) in the loaded scene so edited HTML shows up."""
+        app = self.app
+        if not app.need_connection():
+            return
+        done = 0
+        for layer in self.layers:
+            name = layer["source"]
+            if "browser" in app.session.kinds.get(name, "") or layer.get("kind") == "browser_source":
+                try:
+                    if name.endswith("Face border"):   # render at its real size so the glow isn't squashed
+                        app.session.client.set_input_settings(
+                            name, {"width": int(round(layer["w"])), "height": int(round(layer["h"]))}, True)
+                    app.session.client.press_input_properties_button(name, "refreshnocache")
+                    done += 1
+                except Exception:
+                    pass
+        app.flash("Reloaded {} page(s)".format(done), GREEN)
+
+    def build(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        scene = self.scene()
+        if not scene or not self.layers:
+            messagebox.showinfo("Nothing to build", "Pick a scene and load or add some layers first.")
+            return
+        new_pages = [l for l in self.layers if l.get("page") and l["source"] not in app.session.kinds]
+        if not messagebox.askyesno(
+                "Build in OBS",
+                "Apply this layout to the OBS scene '{}'?\n\n{} layers will be placed, sized and ordered"
+                "{}. Nothing is deleted.".format(
+                    scene, len(self.layers),
+                    " and {} new animated page(s) added".format(len(new_pages)) if new_pages else "")):
+            return
+        client = app.session.client
+        problems = []
+        try:
+            ids = {i["sourceName"]: i["sceneItemId"] for i in client.get_scene_item_list(scene).scene_items}
+            for index, layer in enumerate(self.layers):
+                name = layer["source"]
+                if name not in ids:
+                    if layer.get("page") and name not in app.session.kinds:
+                        made = client.create_input(scene, name, "browser_source", {
+                            "url": layer.get("url", ""),
+                            "width": int(layer["w"]) if layer.get("page") == "Face border" else 1920,
+                            "height": int(layer["h"]) if layer.get("page") == "Face border" else 1080,
+                            "is_local_file": False}, True)
+                        ids[name] = made.scene_item_id
+                    elif name in app.session.kinds or name in app.session.scenes:
+                        ids[name] = client.create_scene_item(scene, name, True).scene_item_id
+                    else:
+                        problems.append("'{}' was not found in OBS".format(name))
+                        continue
+                item = ids[name]
+                rect = (layer["x"], layer["y"], layer["w"], layer["h"])
+                if rect != layer.get("orig") and rect[2] > 0 and rect[3] > 0:   # only layers you moved, resized or added
+                    client.set_scene_item_transform(scene, item, rect_transform(*rect))
+                client.set_scene_item_enabled(scene, item, bool(layer.get("visible", True)))
+                client.set_scene_item_index(scene, item, index)
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return
+        # a page layer becomes the theme's live-title overlay if the theme has none yet
+        theme = theme_for_scene(app.cfg, scene)
+        if theme is not None and not theme.get("overlays"):
+            page_layer = next((l for l in self.layers if l.get("page")), None)
+            if page_layer:
+                theme["overlays"] = [{"source": page_layer["source"], "url": page_layer["url"]}]
+                app.save_cfg()
+        app.session.refresh()
+        for layer in self.layers:
+            layer.pop("page", None)
+            layer["orig"] = (layer["x"], layer["y"], layer["w"], layer["h"])
+        app.sync_animation(force=True)
+        self.refresh_preview()
+        self.refresh()
+        app.flash("Built '{}' in OBS".format(scene) + (" ({} problem(s))".format(len(problems)) if problems else ""),
+                  AMBER if problems else GREEN)
+        if problems:
+            messagebox.showwarning("Built with problems", "- " + "\n- ".join(problems))
+
+
+class LooksPage(ctk.CTkFrame):
+    """Starting Soon: pick a look, type a title, click Apply. That's the whole page."""
+
+    BLURBS = {
+        "Starting Soon": "Fox embers: drifting orange embers.",
+        "Starting Soon: Neon den": "Neon den: neon-lit den.",
+        "Starting Soon: Night sky": "Night sky: a night sky.",
+    }
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        theme = theme_for_scene(app.cfg, "Starting Soon") or {}
+        self.look_var = tk.StringVar(value=LOOK_NAMES[0])
+        self.title_var = tk.StringVar(value=theme.get("title") or PRESETS[LOOK_NAMES[0]]["title"])
+        self.minutes_var = tk.StringVar(value=PRESETS[LOOK_NAMES[0]]["minutes"])
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)
+        host.pack(fill="both", expand=True)
+        page_header(host, "Starting Soon", "Change your Starting Soon screen in 3 steps.").pack(
+            fill="x", padx=24, pady=(20, 10))
+
+        c1 = make_card(host)
+        c1.pack(fill="x", padx=24, pady=6)
+        make_label(c1, "1. Pick a look", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        for name in LOOK_NAMES:
+            row = ctk.CTkFrame(c1, fg_color="transparent")
+            row.pack(fill="x", padx=14, pady=3)
+            ctk.CTkRadioButton(row, text=self.BLURBS[name], variable=self.look_var, value=name,
+                               fg_color=PRESETS[name]["accent"], text_color=TEXT).pack(side="left")
+        ctk.CTkFrame(c1, fg_color="transparent", height=8).pack()
+
+        c2 = make_card(host)
+        c2.pack(fill="x", padx=24, pady=6)
+        make_label(c2, "2. Type the title", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        make_entry(c2, self.title_var, width=420, placeholder="FOX HUNT").pack(anchor="w", padx=14, pady=(0, 12))
+
+        c3 = make_card(host)
+        c3.pack(fill="x", padx=24, pady=6)
+        make_label(c3, "3. Countdown minutes (0 = no countdown)", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        make_entry(c3, self.minutes_var, width=100).pack(anchor="w", padx=14, pady=(0, 12))
+
+        make_button(host, "Apply to OBS", self.apply, kind="primary", width=200, height=42).pack(
+            anchor="w", padx=24, pady=(10, 4))
+        make_label(host, "This sets up the 'Starting Soon' scene in OBS. It does not switch scenes: pick it in "
+                         "OBS when you want to show it.", color=MUTED, size=12).pack(anchor="w", padx=24, pady=(0, 24))
+
+    def refresh(self):
+        pass
+
+    def apply(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        name = self.look_var.get()
+        preset = PRESETS[name]
+        preset["title"] = self.title_var.get().strip() or preset["title"]
+        minutes = self.minutes_var.get().strip()
+        preset["minutes"] = minutes if minutes.isdigit() else preset["minutes"]
+        themes = app.pages["Themes"]
+        themes.preset_var.set(name)
+        themes.one_click_setup()
+        app.show_page("Starting Soon")
+
+
+class ReactionsPage(ctk.CTkFrame):
+    """Fox reactions: pick an event, type a name, click Play. One browser source does it all."""
+
+    BRB_SCENE = "BRB"
+    EVENTS = {"Raid": "raid", "New follow": "follow", "Game win (GG)": "win", "BRB (swipe to black, switch scene)": "brb"}
+    SOURCE = "Fox Reaction"
+    PAGE = "overlays/reactions.html"
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.event_var = tk.StringVar(value="Raid")
+        self.name_var = tk.StringVar(value="")
+        self.count_var = tk.StringVar(value="")
+        self.game_var = tk.StringVar(value="")
+        self.scene_var = tk.StringVar(value="Reactions")
+        self.auto_var = tk.BooleanVar(value=False)
+        self.sound_var = tk.StringVar(value=app.cfg.get("settings", {}).get("raid_sound", r"D:\Finished\Soundbits\Mask-off-raid.MP3"))
+        self.raid_queue = queue.Queue()
+        self.raid_stop = None
+        self.prev_scene = ""
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)
+        host.pack(fill="both", expand=True)
+        page_header(host, "Fox Reactions", "Your fox pops up for raids, follows, wins and BRB.").pack(
+            fill="x", padx=24, pady=(20, 10))
+
+        c0 = make_card(host)
+        c0.pack(fill="x", padx=24, pady=6)
+        make_label(c0, "1. Set up once", bold=True).pack(anchor="w", padx=14, pady=(12, 2))
+        make_label(c0, "Adds a 'Fox Reaction' source to the OBS scene below (a scene called 'Reactions' is made "
+                       "if it does not exist). Put that scene inside any scene you stream from, as a source.",
+                   color=MUTED, size=12, wraplength=720, justify="left").pack(anchor="w", padx=14)
+        row = ctk.CTkFrame(c0, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(8, 12))
+        self.scene_combo = make_combo(row, self.scene_var, ["Reactions"], width=240)
+        self.scene_combo.pack(side="left")
+        make_button(row, "Add to OBS", self.setup, width=120).pack(side="left", padx=10)
+
+        c1 = make_card(host)
+        c1.pack(fill="x", padx=24, pady=6)
+        make_label(c1, "2. Pick the moment", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        for label in self.EVENTS:
+            ctk.CTkRadioButton(c1, text=label, variable=self.event_var, value=label, fg_color=ACCENT,
+                               text_color=TEXT).pack(anchor="w", padx=14, pady=3)
+        ctk.CTkFrame(c1, fg_color="transparent", height=8).pack()
+
+        c2 = make_card(host)
+        c2.pack(fill="x", padx=24, pady=6)
+        make_label(c2, "3. Details (all optional)", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        grid = ctk.CTkFrame(c2, fg_color="transparent")
+        grid.pack(fill="x", padx=14, pady=(0, 12))
+        for r, (label, var, hint) in enumerate((("Name", self.name_var, "who raided / followed"),
+                                                ("Raid size", self.count_var, "25"),
+                                                ("Game", self.game_var, "shown on GG"))):
+            make_label(grid, label, color=MUTED, size=12).grid(row=r, column=0, sticky="w", pady=3)
+            make_entry(grid, var, width=260, placeholder=hint).grid(row=r, column=1, padx=10, pady=3)
+
+        c3 = make_card(host)
+        c3.pack(fill="x", padx=24, pady=6)
+        make_label(c3, "Raid sound", bold=True).pack(anchor="w", padx=14, pady=(12, 2))
+        make_label(c3, "A sound file on this computer that plays with the raid reaction (button or automatic). "
+                       "Leave empty for no sound. It plays through OBS as its own audio source.",
+                   color=MUTED, size=12, wraplength=740, justify="left").pack(anchor="w", padx=14)
+        srow = ctk.CTkFrame(c3, fg_color="transparent")
+        srow.pack(fill="x", padx=14, pady=(8, 12))
+        make_entry(srow, self.sound_var, width=520, placeholder="D:\\folder\\sound.mp3").pack(side="left")
+        make_button(srow, "Save", self.save_sound, width=80).pack(side="left", padx=10)
+        make_button(srow, "Preview on PC", self.test_sound, width=120).pack(side="left")
+        vrow = ctk.CTkFrame(c3, fg_color="transparent")
+        vrow.pack(fill="x", padx=14, pady=(0, 6))
+        make_label(vrow, "Volume", color=MUTED).pack(side="left")
+        self.vol_var = tk.IntVar(value=int(app.cfg.get("settings", {}).get("raid_volume", 80)))
+        self.vol_label = make_label(vrow, "{}%".format(self.vol_var.get()), bold=True)
+        ctk.CTkSlider(vrow, from_=0, to=100, number_of_steps=100, variable=self.vol_var, width=300,
+                      progress_color=ACCENT, button_color=ACCENT, button_hover_color=ACCENT_HOVER,
+                      command=self.vol_changed).pack(side="left", padx=10)
+        self.vol_label.pack(side="left")
+        arow = ctk.CTkFrame(c3, fg_color="transparent")
+        arow.pack(fill="x", padx=14, pady=(0, 12))
+        make_button(arow, "Add raid sound to OBS", self.add_sound_source, width=190).pack(side="left")
+        make_label(arow, "Creates an audio source called '{}' (shows in your Audio Mixer) in every scene that has "
+                         "the Fox Reaction. Nothing is deleted.".format(self.SOUND_SOURCE),
+                   color=MUTED, size=12, wraplength=520, justify="left").pack(side="left", padx=10)
+
+        bar = ctk.CTkFrame(host, fg_color="transparent")
+        bar.pack(fill="x", padx=24, pady=(10, 4))
+        make_button(bar, "Play it", self.play, kind="primary", width=140, height=42).pack(side="left")
+        make_button(bar, "Hide / I am back", self.clear, width=150, height=42).pack(side="left", padx=10)
+        c4 = make_card(host)
+        c4.pack(fill="x", padx=24, pady=6)
+        make_label(c4, "Automatic raids", bold=True).pack(anchor="w", padx=14, pady=(12, 2))
+        ctk.CTkCheckBox(c4, text="Play the raid fox when my Twitch channel gets raided", variable=self.auto_var,
+                        fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=TEXT,
+                        command=self.auto_toggle).pack(anchor="w", padx=14, pady=4)
+        self.auto_note = make_label(
+            c4, "Off. Listens to your Twitch chat (read only, no login) using the Twitch name in Settings. "
+                "Follows and wins cannot be detected this way, so those stay on the buttons.",
+            color=MUTED, size=12, wraplength=740, justify="left")
+        self.auto_note.pack(anchor="w", padx=14, pady=(0, 12))
+
+        make_label(host, "Raid, follow and win play once, then the fox leaves. BRB swipes to black and switches OBS to your BRB scene by itself; \"Hide / I am back\" "
+                         "swipes back to the scene you came from. Raid, follow and win never switch scenes.",
+                   color=MUTED, size=12, wraplength=760, justify="left").pack(anchor="w", padx=24, pady=(0, 24))
+
+    def refresh(self):
+        scenes = list(self.app.session.scenes)
+        if "Reactions" not in scenes:
+            scenes = ["Reactions"] + scenes
+        self.scene_combo.configure(values=scenes)
+
+    SOUND_SOURCE = "Raid Sound"
+
+    def play_file(self):
+        """Preview the file on this PC (Windows MCI, handles mp3). Returns an error text or ''."""
+        path = self.sound_var.get().strip().strip('"')
+        if not path or not Path(path).exists():
+            return "Sound file not found: {}".format(path or "(empty)")
+        try:
+            import ctypes
+            mci = ctypes.windll.winmm
+            buf = ctypes.create_unicode_buffer(256)
+            mci.mciSendStringW("close raidsound", None, 0, 0)
+            code = mci.mciSendStringW('open "{}" type mpegvideo alias raidsound'.format(path), buf, 255, 0)
+            if code == 0:
+                mci.mciSendStringW("setaudio raidsound volume to {}".format(int(self.vol_var.get()) * 10), buf, 255, 0)
+                code = mci.mciSendStringW("play raidsound", buf, 255, 0)
+            if code != 0:
+                mci.mciGetErrorStringW(code, buf, 255)
+                return "Windows could not play it: {}".format(buf.value)
+        except Exception as exc:
+            return "Could not play: {}".format(exc)
+        return ""
+
+    def test_sound(self):
+        err = self.play_file()
+        if err:
+            messagebox.showwarning("Preview", err)
+        else:
+            self.app.flash("Previewing on this PC (the real raid plays through OBS)", GREEN)
+
+    def vol_changed(self, _value=None):
+        vol = int(self.vol_var.get())
+        self.vol_label.configure(text="{}%".format(vol))
+        self.app.cfg.setdefault("settings", {})["raid_volume"] = vol
+        if getattr(self, "_vol_job", None):
+            self.after_cancel(self._vol_job)
+        self._vol_job = self.after(300, self.apply_volume)
+
+    def apply_volume(self):
+        self.app.save_cfg()
+        client = self.app.session.client
+        if client is None:
+            return
+        try:
+            client.set_input_volume(self.SOUND_SOURCE, vol_mul=(int(self.vol_var.get()) / 100.0) ** 2)
+        except Exception:
+            pass
+
+    def add_sound_source(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        path = self.sound_var.get().strip().strip('"')
+        if not path or not Path(path).exists():
+            messagebox.showinfo("Raid sound", "Type the sound file's path above first (the file must exist).")
+            return
+        client = app.session.client
+        try:
+            targets = []
+            for scene in app.session.scenes:
+                names = {i["sourceName"] for i in client.get_scene_item_list(scene).scene_items}
+                if self.SOURCE in names:
+                    targets.append((scene, self.SOUND_SOURCE in names))
+            if not targets:
+                messagebox.showinfo("Raid sound", "No scene has the Fox Reaction yet. Use 'Add to OBS' in step 1 first.")
+                return
+            todo = [sc for sc, has in targets if not has]
+            if not messagebox.askyesno(
+                    "Add raid sound",
+                    "Add an audio source '{}' to {} scene(s) that have the Fox Reaction?\n\nNothing is deleted "
+                    "and no scene is switched.".format(self.SOUND_SOURCE, len(todo))):
+                return
+            settings = {"local_file": path, "looping": False, "restart_on_activate": False,
+                        "close_when_inactive": False}
+            existing = {i["inputName"] for i in client.get_input_list().inputs}
+            for scene in todo:
+                if self.SOUND_SOURCE not in existing:
+                    client.create_input(scene, self.SOUND_SOURCE, "ffmpeg_source", settings, True)
+                    existing.add(self.SOUND_SOURCE)
+                else:
+                    client.create_scene_item(scene, self.SOUND_SOURCE, True)
+            client.set_input_settings(self.SOUND_SOURCE, settings, True)
+            client.set_input_volume(self.SOUND_SOURCE, vol_mul=(int(self.vol_var.get()) / 100.0) ** 2)
+            app.session.refresh()
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return
+        app.flash("Raid sound added to {} scene(s)".format(len(todo)), GREEN)
+
+    def play_raid_sound(self):
+        """Play the raid sound through OBS (the 'Raid Sound' media source). Returns False if it isn't set up."""
+        client = self.app.session.client
+        path = self.sound_var.get().strip().strip('"')
+        if client is None or not path:
+            return False
+        try:
+            existing = {i["inputName"] for i in client.get_input_list().inputs}
+            if self.SOUND_SOURCE not in existing:
+                self.app.flash("Click 'Add raid sound to OBS' once so the raid can play a sound", AMBER, 8000)
+                return False
+            client.set_input_settings(self.SOUND_SOURCE, {"local_file": path}, True)
+            client.set_input_mute(self.SOUND_SOURCE, False)
+            client.set_input_volume(self.SOUND_SOURCE, vol_mul=(int(self.vol_var.get()) / 100.0) ** 2)
+            client.trigger_media_input_action(self.SOUND_SOURCE, "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART")
+            return True
+        except Exception:
+            return False
+
+    def save_sound(self):
+        self.app.cfg.setdefault("settings", {})["raid_sound"] = self.sound_var.get().strip().strip('"')
+        if self.app.save_cfg():
+            self.app.flash("Raid sound saved", GREEN)
+
+    def url(self, event=None, name=None, count=None):
+        params = {"event": event or self.EVENTS[self.event_var.get()],
+                  "name": self.name_var.get().strip() if name is None else name,
+                  "count": self.count_var.get().strip() if count is None else count,
+                  "game": self.game_var.get().strip(), "t": str(int(time.time()))}
+        params = {k: v for k, v in params.items() if v}
+        return (Path(PAGES_DIR) / self.PAGE).as_uri() + "?" + urlencode(params)
+
+    def setup(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        scene = self.scene_var.get().strip()
+        if not scene:
+            return
+        client = app.session.client
+        try:
+            if not (Path(PAGES_DIR) / self.PAGE).exists():
+                messagebox.showwarning("Missing file", "overlays/reactions.html was not found next to the app.")
+                return
+            existing = {i["inputName"] for i in client.get_input_list().inputs}
+            if self.SOURCE in existing:
+                app.flash("'{}' already exists in OBS. You can click Play.".format(self.SOURCE), AMBER)
+                return
+            have = scene in [s["sceneName"] for s in client.get_scene_list().scenes]
+            if not messagebox.askyesno(
+                    "Add to OBS",
+                    "Add a Browser source named '{}' to the OBS scene '{}'{}?\n\nNothing else in OBS is "
+                    "changed and no scene is switched.".format(
+                        self.SOURCE, scene, "" if have else " (this new scene will be created)")):
+                return
+            if not have:
+                client.create_scene(scene)
+            client.create_input(scene, self.SOURCE, "browser_source",
+                                {"url": self.url("hide"), "width": 1920, "height": 1080,
+                                 "is_local_file": False}, True)
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return
+        app.session.refresh()
+        self.refresh()
+        app.flash("Added '{}' to '{}'.".format(self.SOURCE, scene), GREEN)
+
+    def push(self, url, done, quiet=False):
+        app = self.app
+        if quiet and not app.session.connected:
+            return
+        if not quiet and not app.need_connection():
+            return
+        try:
+            existing = {i["inputName"] for i in app.session.client.get_input_list().inputs}
+            if self.SOURCE not in existing:
+                messagebox.showinfo("Set up first", "Click 'Add to OBS' in step 1 first.")
+                return
+            app.session.client.set_input_settings(self.SOURCE, {"url": url, "is_local_file": False}, True)
+            if "event=raid" in url:
+                self.play_raid_sound()
+        except Exception as exc:
+            if quiet:        # automatic reactions never pop up a dialog; just note it and carry on
+                app.session.connection_lost()
+                app.update_status_chip()
+                app.flash("Could not reach OBS for the reaction. Reconnecting...", AMBER, 8000)
+            else:
+                app.on_obs_error(exc)
+            return
+        app.flash(done, GREEN)
+
+    def play(self):
+        if self.EVENTS[self.event_var.get()] == "brb":
+            return self.start_brb()
+        self.push(self.url(), "Playing '{}'.".format(self.event_var.get()))
+
+    def go_scene(self, scene):
+        try:
+            self.app.session.client.set_current_program_scene(scene)
+            self.app.session.active_scene = scene
+        except Exception as exc:
+            self.app.on_obs_error(exc)
+
+    def start_brb(self):
+        """Swipe to black, switch OBS to the BRB scene, then the sleeping fox arrives."""
+        app = self.app
+        if not app.need_connection():
+            return
+        if self.BRB_SCENE not in app.session.scenes:
+            messagebox.showinfo("No BRB scene", "There is no OBS scene called '{}'.".format(self.BRB_SCENE))
+            return
+        if app.session.active_scene != self.BRB_SCENE:
+            self.prev_scene = app.session.active_scene
+        self.push(self.url("brb"), "BRB: swiping to black, then switching to '{}'.".format(self.BRB_SCENE))
+        self.after(1100, lambda: self.go_scene(self.BRB_SCENE))
+
+    # -- automatic raids (anonymous, read-only Twitch chat connection) ---------
+
+    def auto_toggle(self):
+        if self.auto_var.get():
+            channel = str(self.app.cfg["settings"].get("twitch_name", "")).strip().lstrip("#").lower()
+            if not channel:
+                self.auto_var.set(False)
+                messagebox.showinfo("Twitch name needed", "Type your Twitch name in Settings first.")
+                return
+            self.raid_stop = threading.Event()
+            threading.Thread(target=self.raid_listen, args=(channel, self.raid_stop), daemon=True).start()
+            self.auto_note.configure(text="On. Waiting for raids on #{}.".format(channel))
+            self.after(500, self.raid_poll)
+        else:
+            if self.raid_stop is not None:
+                self.raid_stop.set()
+            self.auto_note.configure(text="Off. Listens to your Twitch chat (read only, no login) using the Twitch "
+                                          "name in Settings. Follows and wins cannot be detected this way.")
+
+    def raid_listen(self, channel, stop):
+        while not stop.is_set():
+            try:
+                sock = socket.create_connection(("irc.chat.twitch.tv", 6667), timeout=30)
+                sock.settimeout(30)
+                for line in ("CAP REQ :twitch.tv/tags twitch.tv/commands", "NICK justinfan{}".format(
+                        int(time.time()) % 90000 + 10000), "JOIN #" + channel):
+                    sock.sendall((line + "\r\n").encode())
+                buf = ""
+                while not stop.is_set():
+                    try:
+                        data = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    buf += data.decode("utf-8", "ignore")
+                    while "\r\n" in buf:
+                        line, buf = buf.split("\r\n", 1)
+                        if line.startswith("PING"):
+                            sock.sendall(("PONG" + line[4:] + "\r\n").encode())
+                        elif " USERNOTICE " in line and "msg-id=raid" in line:
+                            tags = dict(t.split("=", 1) for t in line[1:].split(" ", 1)[0].split(";") if "=" in t)
+                            name = tags.get("msg-param-displayName") or tags.get("msg-param-login") or ""
+                            self.raid_queue.put((name.replace("\\s", " ")[:30], tags.get("msg-param-viewerCount", "")))
+                sock.close()
+            except Exception:
+                pass
+            stop.wait(5)
+
+    def raid_poll(self):
+        if not self.auto_var.get():
+            return
+        try:
+            while True:
+                name, count = self.raid_queue.get_nowait()
+                if self.app.session.connected:
+                    self.push(self.url("raid", name, count), "Raid from {}!".format(name or "someone"), quiet=True)
+        except queue.Empty:
+            pass
+        except Exception:
+            pass        # never let one bad raid stop automatic raids
+        finally:
+            if self.auto_var.get():
+                self.after(1000, self.raid_poll)
+
+    def clear(self):
+        app = self.app
+        if app.session.connected and app.session.active_scene == self.BRB_SCENE and self.prev_scene:
+            back = self.prev_scene
+            self.push(self.url("back"), "Back: swiping to black, then returning to '{}'.".format(back))
+            self.after(900, lambda: self.go_scene(back))
+            self.prev_scene = ""
+            return
+        self.push(self.url("hide"), "Reaction hidden.")
+
+
+class SettingsPage(ctk.CTkFrame):
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.apply_var = tk.BooleanVar(value=app.cfg["settings"]["apply_on_switch"])
+        self.follow_var = tk.BooleanVar(value=app.cfg["settings"]["follow_obs"])
+        self.host_var = tk.StringVar(value=str(app.cfg["obs"]["host"]))
+        self.port_var = tk.StringVar(value=str(app.cfg["obs"]["port"]))
+
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)   # scrolls when the window is small
+        host.pack(fill="both", expand=True)
+        host.grid_columnconfigure(0, weight=1)
+        page_header(host, "Settings", "How themes are applied, and where OBS lives.").grid(
+            row=0, column=0, sticky="ew", padx=24, pady=(20, 10))
+
+        behaviour = make_card(host)
+        behaviour.grid(row=1, column=0, sticky="ew", padx=24, pady=8)
+        make_label(behaviour, "Theme behavior", size=15, bold=True).pack(anchor="w", padx=16, pady=(14, 8))
+        ctk.CTkSwitch(
+            behaviour, text="Apply a scene's theme when I switch to it from this app",
+            variable=self.apply_var, command=self.save_settings, progress_color=ACCENT,
+            text_color=TEXT).pack(anchor="w", padx=16, pady=4)
+        ctk.CTkSwitch(
+            behaviour, text="Follow OBS: apply a scene's theme whenever OBS changes to that scene",
+            variable=self.follow_var, command=self.save_settings, progress_color=ACCENT,
+            text_color=TEXT).pack(anchor="w", padx=16, pady=4)
+        make_label(
+            behaviour,
+            "Follow OBS also reacts to switches you make inside OBS itself or from Stream Deck.\n"
+            "It restyles sources automatically, so leave it off while you are live unless you want that.",
+            color=MUTED, size=12, justify="left").pack(anchor="w", padx=16, pady=(4, 14))
+
+        conn = make_card(host)
+        conn.grid(row=2, column=0, sticky="ew", padx=24, pady=8)
+        make_label(conn, "OBS connection", size=15, bold=True).pack(anchor="w", padx=16, pady=(14, 8))
+        row = ctk.CTkFrame(conn, fg_color="transparent")
+        row.pack(fill="x", padx=16)
+        make_label(row, "Address", color=MUTED, width=70).pack(side="left")
+        make_entry(row, self.host_var, width=160).pack(side="left", padx=(0, 12))
+        make_label(row, "Port", color=MUTED, width=40).pack(side="left")
+        make_entry(row, self.port_var, width=90).pack(side="left", padx=(0, 12))
+        make_button(row, "Save", self.save_connection, width=80).pack(side="left")
+        make_label(conn, "Changes apply the next time you click Connect. The password is only kept if you tick Remember (top bar).",
+                   color=MUTED, size=12).pack(anchor="w", padx=16, pady=(8, 14))
+
+        handles = make_card(host)
+        handles.grid(row=3, column=0, sticky="ew", padx=24, pady=8)
+        make_label(handles, "Names shown on Starting Soon pages", size=15, bold=True).pack(
+            anchor="w", padx=16, pady=(14, 8))
+        self.twitch_var = tk.StringVar(value=app.cfg["settings"].get("twitch_name", ""))
+        self.tiktok_var = tk.StringVar(value=app.cfg["settings"].get("tiktok_name", ""))
+        hrow = ctk.CTkFrame(handles, fg_color="transparent")
+        hrow.pack(fill="x", padx=16, pady=(0, 6))
+        make_label(hrow, "Twitch", color=MUTED, width=60).pack(side="left")
+        make_entry(hrow, self.twitch_var, width=170).pack(side="left", padx=(0, 12))
+        make_label(hrow, "TikTok", color=MUTED, width=60).pack(side="left")
+        make_entry(hrow, self.tiktok_var, width=170).pack(side="left", padx=(0, 12))
+        make_button(hrow, "Save", self.save_handles, width=80).pack(side="left")
+        make_label(handles, "Leave one empty to hide it. Links are built when you click Fill link on the Themes page.",
+                   color=MUTED, size=12).pack(anchor="w", padx=16, pady=(0, 14))
+
+        upd = make_card(host)
+        upd.grid(row=4, column=0, sticky="ew", padx=24, pady=8)
+        make_label(upd, "Updates", size=15, bold=True).pack(anchor="w", padx=16, pady=(14, 4))
+        make_label(upd, "Installed version: v{}".format(VERSION), color=MUTED).pack(anchor="w", padx=16)
+        self.upd_url_var = tk.StringVar(value=app.cfg["settings"].get("update_url", "") or DEFAULT_UPDATE_URL)
+        self.upd_auto_var = tk.BooleanVar(value=bool(app.cfg["settings"].get("auto_update_check", True)))
+        urow = ctk.CTkFrame(upd, fg_color="transparent")
+        urow.pack(fill="x", padx=16, pady=(8, 4))
+        make_label(urow, "Update link", color=MUTED, width=80).pack(side="left")
+        make_entry(urow, self.upd_url_var, width=470, placeholder="https://.../foxden-update.json").pack(side="left")
+        make_button(urow, "Save", self.save_updates, width=80).pack(side="left", padx=10)
+        ctk.CTkSwitch(upd, text="Check for updates automatically when the app starts (it only tells you, never installs by itself)",
+                      variable=self.upd_auto_var, command=self.save_updates, progress_color=ACCENT,
+                      text_color=TEXT).pack(anchor="w", padx=16, pady=(4, 4))
+        brow = ctk.CTkFrame(upd, fg_color="transparent")
+        brow.pack(fill="x", padx=16, pady=(4, 4))
+        self.check_btn = make_button(brow, "Check for updates", self.check_updates, kind="primary", width=170)
+        self.check_btn.pack(side="left")
+        self.install_btn = make_button(brow, "Install update", self.install_update, width=140)
+        make_button(brow, "Restore previous version", self.restore_backup, width=190).pack(side="right")
+        self.upd_status = make_label(upd, "", color=MUTED, wraplength=720, justify="left")
+        self.upd_status.pack(anchor="w", padx=16, pady=(2, 2))
+        # changelog box: only shown while an update is available
+        self.cl_frame = ctk.CTkFrame(upd, fg_color=ACCENT_SOFT, corner_radius=10, border_width=1, border_color=ACCENT)
+        self.cl_title = make_label(self.cl_frame, "", size=14, bold=True, color=ACCENT)
+        self.cl_title.pack(anchor="w", padx=14, pady=(10, 2))
+        self.cl_body = make_label(self.cl_frame, "", color=TEXT, wraplength=680, justify="left")
+        self.cl_body.pack(anchor="w", padx=14, pady=(0, 10))
+        self.upd_last = make_label(upd, "", color=MUTED, size=12)
+        self.upd_last.pack(anchor="w", padx=16, pady=(0, 4))
+        make_label(upd, "Installing keeps your config.json and themes, saves a copy of every file it replaces in a "
+                        "'backups' folder next to the app, and checks each download against its fingerprint. "
+                        "Restart the app afterwards. Only use an update link you control: an update can replace the app's code. "
+                        "If a new version misbehaves, 'Restore previous version' puts the last backup back.",
+                   color=MUTED, size=12, wraplength=720,
+                   justify="left").pack(anchor="w", padx=16, pady=(0, 14))
+        self.update_info = None
+        self._upd_result = None
+        self.show_last_checked()
+
+        about = make_card(host)
+        about.grid(row=5, column=0, sticky="ew", padx=24, pady=8)
+        make_label(about, "About", size=15, bold=True).pack(anchor="w", padx=16, pady=(14, 4))
+        tray = ("Closing the window keeps the app running in the system tray."
+                if pystray is not None else
+                "Tip: pip install pystray pillow lets the app hide in the system tray when you close it.")
+        make_label(about, "FoxDen Switcher v{}   |   {}".format(VERSION, tray), color=MUTED).pack(
+            anchor="w", padx=16, pady=(0, 6))
+        make_button(about, "Disconnect & Quit", app.quit_app, kind="danger", width=170).pack(
+            anchor="w", padx=16, pady=(4, 14))
+
+    def refresh(self):
+        pass
+
+    def save_settings(self):
+        self.app.cfg["settings"]["apply_on_switch"] = bool(self.apply_var.get())
+        self.app.cfg["settings"]["follow_obs"] = bool(self.follow_var.get())
+        self.app.save_cfg()
+
+    # ---- updates ------------------------------------------------------
+    ALLOWED_EXT = {".pyw", ".py", ".html", ".png", ".txt", ".css", ".js", ".jpg", ".webp", ".gif", ".svg"}
+
+    @staticmethod
+    def ver_tuple(text):
+        parts = []
+        for piece in str(text).strip().lstrip("vV").split("."):
+            digits = "".join(ch for ch in piece if ch.isdigit())
+            parts.append(int(digits) if digits else 0)
+        return tuple(parts)
+
+    def show_last_checked(self):
+        last = self.app.cfg["settings"].get("last_update_check", "")
+        self.upd_last.configure(text="Last checked: {}".format(last) if last else "Not checked yet.")
+
+    def save_updates(self):
+        url = self.upd_url_var.get().strip()
+        self.app.cfg["settings"]["update_url"] = "" if url == DEFAULT_UPDATE_URL else url
+        self.app.cfg["settings"]["auto_update_check"] = bool(self.upd_auto_var.get())
+        if self.app.save_cfg():
+            self.app.flash("Saved update settings", GREEN)
+
+    def check_updates(self, silent=False):
+        url = self.upd_url_var.get().strip() or DEFAULT_UPDATE_URL
+        if not url:
+            if not silent:
+                self.upd_status.configure(text="Paste your update link above first.", text_color=AMBER)
+            return
+        if not url.lower().startswith("https://"):
+            if not silent:
+                self.upd_status.configure(text="The update link must start with https://", text_color=RED)
+            return
+        self.save_updates() if not silent else None
+        self.install_btn.pack_forget()
+        self.cl_frame.pack_forget()
+        self.check_btn.configure(state="disabled", text="Checking...")
+        self.upd_status.configure(text="Checking...", text_color=MUTED)
+        self._upd_result = None
+        self._upd_silent = silent
+
+        def work():
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "FoxDenSwitcher/" + VERSION})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read(1_000_000).decode("utf-8"))
+                if "version" not in data:
+                    raise ValueError("The update link did not contain a version.")
+                self._upd_result = ("ok", data)
+            except Exception as exc:
+                self._upd_result = ("err", str(exc))
+        threading.Thread(target=work, daemon=True).start()
+        self.after(300, self.poll_update_check)
+
+    def poll_update_check(self):
+        if self._upd_result is None:
+            self.after(300, self.poll_update_check)
+            return
+        kind, payload = self._upd_result
+        self.check_btn.configure(state="normal", text="Check for updates")
+        silent = getattr(self, "_upd_silent", False)
+        if kind == "err":
+            if not silent:
+                self.upd_status.configure(text="Could not check: {}".format(payload), text_color=RED)
+            return
+        self.app.cfg["settings"]["last_update_check"] = time.strftime("%Y-%m-%d %H:%M")
+        self.app.save_cfg()
+        self.show_last_checked()
+        newer = self.ver_tuple(payload["version"]) > self.ver_tuple(VERSION)
+        if newer:
+            self.update_info = payload
+            notes = payload.get("notes", "")
+            if isinstance(notes, (list, tuple)):
+                notes = "\n".join("\u2022 " + str(n).strip() for n in notes if str(n).strip())
+            notes = str(notes).strip()[:1500]
+            self.upd_status.configure(
+                text="Update available: v{} (you have v{}).".format(payload["version"], VERSION), text_color=GREEN)
+            self.cl_title.configure(text="What's new in v{}".format(payload["version"]))
+            self.cl_body.configure(text=notes or "No changelog was provided for this update.")
+            self.cl_frame.pack(anchor="w", padx=16, pady=(4, 6), fill="x", before=self.upd_last)
+            self.install_btn.pack(side="left", padx=10)
+            if silent:
+                self.app.flash("Update available: v{} (Settings > Updates)".format(payload["version"]), AMBER, 12000)
+        elif not silent:
+            self.upd_status.configure(text="You're up to date (v{}).".format(VERSION), text_color=GREEN)
+
+    def install_update(self):
+        info = self.update_info
+        if not info:
+            return
+        files = info.get("files") or []
+        if not files:
+            messagebox.showinfo("Update", "This update has no files listed.")
+            return
+        base = Path(HERE).resolve()
+        plan = []
+        for f in files:
+            rel = str(f.get("path", "")).replace("\\", "/")
+            target = (base / rel).resolve()
+            ok = (rel and not rel.startswith("/") and ".." not in Path(rel).parts and
+                  base in target.parents and target.suffix.lower() in self.ALLOWED_EXT and
+                  target.name.lower() != "config.json" and
+                  str(f.get("url", "")).lower().startswith("https://") and len(str(f.get("sha256", ""))) == 64)
+            if not ok:
+                messagebox.showerror("Update refused", "The update lists a file this app won't install:\n{}".format(rel or "(empty)"))
+                return
+            plan.append((rel, target, f["url"], str(f["sha256"]).lower()))
+        names = "\n".join("  " + p[0] for p in plan[:15]) + ("\n  ..." if len(plan) > 15 else "")
+        if not messagebox.askyesno(
+                "Install update",
+                "Install v{}?\n\nThese files on this computer will be replaced (a copy of each is saved in "
+                "backups\\v{} next to the app):\n{}\n\nYour config.json is not touched.".format(
+                    info["version"], VERSION, names)):
+            return
+        self.install_btn.configure(state="disabled")
+        self.upd_status.configure(text="Downloading... (you can keep using the app)", text_color=MUTED)
+        self._dl_result = None
+
+        def work():
+            try:
+                blobs = []
+                for rel, target, url, digest in plan:
+                    req = urllib.request.Request(url, headers={"User-Agent": "FoxDenSwitcher/" + VERSION})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        data = resp.read(50_000_000)
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        raise ValueError("{} did not match its fingerprint, nothing was changed.".format(rel))
+                    blobs.append((rel, target, data))
+                self._dl_result = ("ok", blobs)
+            except Exception as exc:
+                self._dl_result = ("err", str(exc))
+        threading.Thread(target=work, daemon=True).start()
+        self.after(300, lambda: self.poll_install(info))
+
+    def poll_install(self, info):
+        if self._dl_result is None:
+            self.after(300, lambda: self.poll_install(info))
+            return
+        kind, payload = self._dl_result
+        if kind == "err":
+            self.install_btn.configure(state="normal")
+            self.upd_status.configure(text="Update failed: {}".format(payload), text_color=RED)
+            return
+        base = Path(HERE).resolve()
+        try:
+            backup = base / "backups" / ("v" + VERSION)
+            for rel, target, data in payload:
+                if target.exists():
+                    dest = backup / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, dest)
+            backup.mkdir(parents=True, exist_ok=True)   # the folder may not exist yet if every file in the update is new
+            # marker: if the PC dies before this finishes, the next start puts the backup back
+            atomic_write_text(UPDATE_PENDING_PATH, json.dumps({"from": VERSION, "to": info["version"], "backup": str(backup)}))
+            for rel, target, data in payload:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(target.name + ".new")
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, target)
+            os.remove(UPDATE_PENDING_PATH)
+        except Exception as exc:
+            self.install_btn.configure(state="normal")
+            self.upd_status.configure(text="Update failed: {}. Use 'Restore previous version' if the app misbehaves.".format(exc),
+                                      text_color=RED)
+            return
+        self.install_btn.pack_forget()
+        self.cl_frame.pack_forget()
+        self.install_btn.configure(state="normal")
+        self.update_info = None
+        self.auto_close_after_update(info["version"], 5)
+
+    def auto_close_after_update(self, version, seconds):
+        """The new code only loads on a fresh start, so close the app by itself and let the user reopen it."""
+        if seconds <= 0:
+            self.app.quit_app()
+            return
+        self.upd_status.configure(
+            text="Updated to v{}. Closing in {}... then open the app again.".format(version, seconds),
+            text_color=GREEN)
+        self.after(1000, lambda: self.auto_close_after_update(version, seconds - 1))
+
+    def restore_backup(self):
+        base = Path(HERE).resolve()
+        root = base / "backups"
+        versions = [d for d in root.iterdir() if d.is_dir() and d.name.startswith("v")] if root.is_dir() else []
+        if not versions:
+            messagebox.showinfo("Restore", "There are no backups yet. A backup is made each time you install an update.")
+            return
+        latest = max(versions, key=lambda d: d.stat().st_mtime)   # newest backup by date (version numbers are not a safe order)
+        files = [f for f in latest.rglob("*") if f.is_file() and f.suffix.lower() in self.ALLOWED_EXT]
+        if not files:
+            messagebox.showinfo("Restore", "The backup {} has no files in it.".format(latest.name))
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        if not messagebox.askyesno(
+                "Restore previous version",
+                "Put the files from backups\\{} back ({} files)?\n\nThe versions that are there now are first "
+                "saved in backups\\before_restore_{}. Your config.json is not touched.".format(
+                    latest.name, len(files), stamp)):
+            return
+        try:
+            safe = root / ("before_restore_" + stamp)
+            for f in files:
+                rel = f.relative_to(latest)
+                target = (base / rel).resolve()
+                if base not in target.parents:
+                    raise ValueError("unsafe path in backup: {}".format(rel))
+                if target.exists():
+                    (safe / rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(target, safe / rel)
+            for f in files:
+                rel = f.relative_to(latest)
+                target = base / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                tmp = target.with_name(target.name + ".new")
+                shutil.copy2(f, tmp)
+                os.replace(tmp, target)
+        except Exception as exc:
+            messagebox.showerror("Restore failed", str(exc))
+            return
+        self.upd_status.configure(text="Restored {}. Close the app fully and open it again.".format(latest.name),
+                                  text_color=GREEN)
+        messagebox.showinfo("Restored", "Restored the files from {}.\n\nClose the app fully (Disconnect & Quit) "
+                            "and open it again.".format(latest.name))
+
+    def save_handles(self):
+        self.app.cfg["settings"]["twitch_name"] = self.twitch_var.get().strip()
+        self.app.cfg["settings"]["tiktok_name"] = self.tiktok_var.get().strip()
+        if self.app.save_cfg():
+            self.app.flash("Saved names", GREEN)
+
+    def save_connection(self):
+        host = self.host_var.get().strip() or "localhost"
+        try:
+            port = int(self.port_var.get().strip())
+        except ValueError:
+            messagebox.showwarning("Port problem", "The port must be a number, like 4455.")
+            return
+        self.app.cfg["obs"]["host"] = host
+        self.app.cfg["obs"]["port"] = port
+        if self.app.save_cfg():
+            self.app.flash("Saved OBS address", GREEN)
+
+
+# ------------------------------------------------------------------- app ----
+
+class App(ctk.CTk):
+    def __init__(self, cfg):
+        super().__init__()
+        ctk.set_appearance_mode("dark")
+        self.cfg = cfg
+        self.session = Session(cfg)
+        self.events = queue.Queue()   # "show" / "quit" from the tray or a second launch
+        self.tray = None
+        self.animator = None
+        self.anim_theme = None
+        self.anim_job = None
+        self.title("FoxDen Switcher")
+        self.geometry("1120x740")
+        self.minsize(1000, 660)
+        self.configure(fg_color=BG)
+
+        self.title_var = tk.StringVar(value="")
+        self._title_job = None   # pending live title update (see live_title_soon)
+        self.category_var = tk.StringVar(value="")
+        self.flash_job = None
+        self.password_var = tk.StringVar(value="")
+
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.build_topbar()
+        self.build_sidebar()
+
+        self.container = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        self.container.grid(row=1, column=1, sticky="nsew")
+        self.container.grid_columnconfigure(0, weight=1)
+        self.container.grid_rowconfigure(0, weight=1)
+        self.pages = {
+            "Starting Soon": LooksPage(self.container, self),
+            "Dashboard": DashboardPage(self.container, self),
+            "Scene Switcher": ScenesPage(self.container, self),
+            "Scene Builder": BuilderPage(self.container, self),
+            "Themes": ThemesPage(self.container, self),
+            "Reactions": ReactionsPage(self.container, self),
+            "Settings": SettingsPage(self.container, self),
+        }
+        for page in self.pages.values():
+            page.grid(row=0, column=0, sticky="nsew")
+        self.current_page = "Starting Soon"
+        self.show_page("Starting Soon")
+
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.start_tray()
+        self.after(TICK_MS, self.tick)
+        self.after(200, self.poll_events)
+        if self.cfg["settings"].get("auto_update_check", True):
+            self.after(6000, lambda: self.pages["Settings"].check_updates(silent=True))
+        if self.remember_var.get():
+            saved = cred_load()
+            if saved:
+                self.password_var.set(saved)
+                self.after(600, lambda: self.connect_clicked(quiet=True))
+
+    # -- chrome ----------------------------------------------------------------
+
+    def build_topbar(self):
+        bar = ctk.CTkFrame(self, fg_color=SIDEBAR, height=60, corner_radius=0)
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        bar.grid_propagate(False)
+        make_label(bar, "FoxDen", size=20, bold=True, color=ACCENT).pack(side="left", padx=(20, 4))
+        make_label(bar, "Switcher", size=20, bold=True).pack(side="left")
+        self.status_chip = ctk.CTkLabel(
+            bar, text="Not connected", text_color=MUTED, fg_color=CARD2, corner_radius=14,
+            font=ctk.CTkFont(size=12, weight="bold"), width=150, height=28)
+        self.status_chip.pack(side="left", padx=24)
+        self.flash_label = make_label(bar, "", size=12, color=GREEN)
+        self.flash_label.pack(side="left")
+
+        self.connect_button = make_button(bar, "Connect", self.connect_clicked, kind="primary", width=100)
+        self.connect_button.pack(side="right", padx=(8, 20))
+        self.remember_var = tk.BooleanVar(value=bool(self.cfg["settings"].get("remember_password")))
+        ctk.CTkCheckBox(bar, text="Remember", variable=self.remember_var, width=20, checkbox_width=18,
+                        checkbox_height=18, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                        text_color=MUTED, command=self.remember_toggled).pack(side="right", padx=(0, 10))
+        make_entry(bar, self.password_var, width=190, show="*").pack(side="right")
+        make_label(bar, "OBS password", size=12, color=MUTED).pack(side="right", padx=(0, 8))
+
+    def build_sidebar(self):
+        side = ctk.CTkFrame(self, fg_color=SIDEBAR, width=170, corner_radius=0)
+        side.grid(row=1, column=0, sticky="ns")
+        side.grid_propagate(False)
+        self.nav_buttons = {}
+        for name in ("Starting Soon", "Dashboard", "Scene Switcher", "Scene Builder", "Themes", "Reactions", "Settings"):
+            button = ctk.CTkButton(
+                side, text=name, anchor="w", height=42, corner_radius=8, fg_color="transparent",
+                hover_color=CARD2, text_color=TEXT, font=ctk.CTkFont(size=14),
+                command=lambda n=name: self.show_page(n))
+            button.pack(fill="x", padx=12, pady=(14 if name == "Dashboard" else 2, 2))
+            self.nav_buttons[name] = button
+        make_label(side, "v{}".format(VERSION), size=11, color=MUTED).pack(side="bottom", pady=(0, 12), padx=16)
+        make_button(side, "Disconnect & Quit", self.quit_app, kind="danger", height=34).pack(
+            side="bottom", fill="x", padx=12, pady=(0, 6))
+
+    def show_page(self, name):
+        self.current_page = name
+        for key, button in self.nav_buttons.items():
+            active = key == name
+            button.configure(fg_color=ACCENT_SOFT if active else "transparent",
+                             text_color=ACCENT if active else TEXT)
+        page = self.pages[name]
+        page.tkraise()
+        page.refresh()
+
+    def refresh_pages(self):
+        self.pages[self.current_page].refresh()
+
+    def flash(self, text, color=GREEN, ms=5000):
+        self.flash_label.configure(text=text, text_color=color)
+        if self.flash_job is not None:
+            try:
+                self.after_cancel(self.flash_job)
+            except Exception:
+                pass
+        self.flash_job = self.after(ms, lambda: self.flash_label.configure(text=""))
+
+    def update_status_chip(self):
+        session = self.session
+        if session.connected:
+            text = "Connected  |  {}".format(session.active_scene or "-")
+            self.status_chip.configure(text=text[:28], text_color=GREEN)
+            self.connect_button.configure(text="Reconnect")
+        elif session.reconnecting:
+            self.status_chip.configure(text="Reconnecting...", text_color=AMBER)
+        else:
+            self.status_chip.configure(text="Not connected", text_color=MUTED)
+            self.connect_button.configure(text="Connect")
+        if self.tray is not None:
+            try:
+                self.tray.title = "FoxDen Switcher: {}".format(self.status_chip.cget("text"))[:120]
+            except Exception:
+                pass
+
+    # -- connection ------------------------------------------------------------
+
+    def remember_toggled(self):
+        self.cfg["settings"]["remember_password"] = bool(self.remember_var.get())
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+        if not self.remember_var.get():
+            cred_clear()
+            self.flash("Password forgotten", GREEN)
+
+    def connect_clicked(self, quiet=False):
+        if obs is None:
+            messagebox.showerror(
+                "Missing package",
+                "The obsws-python package is not installed.\n\nOpen a terminal and run:\npip install obsws-python")
+            return
+        try:
+            self.session.connect(self.password_var.get())
+        except Exception as exc:
+            self.session.client = None
+            self.session.reconnecting = False
+            self.session.password = None
+            self.update_status_chip()
+            if quiet:
+                return
+            messagebox.showerror(
+                "Connection failed",
+                "Could not connect to OBS.\n\nCheck that:\n"
+                "- OBS is open\n"
+                "- Tools > WebSocket Server Settings > Enable is ticked\n"
+                "- The password matches\n\n"
+                "Details: {}".format(exc))
+            return
+        self.update_status_chip()
+        self.flash("Connected to OBS", GREEN)
+        if self.remember_var.get():
+            cred_save(self.password_var.get())
+        self.restore_animation_state()
+        self.refresh_pages()
+
+    def restore_animation_state(self):
+        """After a crash or power-off while sources were animating, put them back where they belong."""
+        if not os.path.exists(ANIM_STATE_PATH):
+            return
+        try:
+            with open(ANIM_STATE_PATH, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            for item in state.get("items", []):
+                self.session.client.set_scene_item_transform(state["scene"], item["id"], item["base"])
+            os.remove(ANIM_STATE_PATH)
+            self.flash("Put animated sources back where they were before the last shutdown", AMBER, 9000)
+        except Exception:
+            pass
+
+    def need_connection(self):
+        if not self.session.connected:
+            messagebox.showinfo("Connect first", "Connect to OBS first (top right), then try again.")
+            return False
+        return True
+
+    def refresh_scenes(self):
+        if self.session.connected:
+            self.session.refresh()
+        self.refresh_pages()
+
+    def on_obs_error(self, exc):
+        self.session.connection_lost()
+        self.update_status_chip()
+        self.refresh_pages()
+        if self.session.reconnecting:
+            messagebox.showwarning(
+                "OBS connection lost",
+                "Lost the connection to OBS. The app will keep trying to reconnect on its own.\n\n"
+                "Details: {}".format(exc))
+        else:
+            messagebox.showerror("OBS error", str(exc))
+
+    def tick(self):
+        try:
+            events = self.session.tick()
+            for event in events:
+                if event == "lost":
+                    self.animator = None
+                    self.anim_theme = None
+                    self.anim_job = None
+                    self.update_status_chip()
+                    self.flash("OBS connection lost. Reconnecting...", AMBER, 8000)
+                elif event == "reconnected":
+                    self.update_status_chip()
+                    self.flash("Reconnected to OBS", GREEN)
+                elif event == "gave_up":
+                    self.update_status_chip()
+                    self.flash("Could not reconnect. Click Connect to try again.", RED, 12000)
+                elif event == "scene":
+                    self.update_status_chip()
+                    self.on_scene_changed()
+                    self.sync_animation()
+            # Only redraw when something changed; redrawing every tick wiped the UI.
+            if events and self.current_page in ("Dashboard", "Scene Switcher"):
+                self.refresh_pages()
+        finally:
+            self.after(TICK_MS, self.tick)
+
+    def on_scene_changed(self):
+        """OBS changed scene. Optionally apply that scene's theme (Follow OBS)."""
+        scene = self.session.active_scene
+        theme = theme_for_scene(self.cfg, scene)
+        if theme is None:
+            return
+        self.title_var.set(theme.get("title", ""))
+        self.category_var.set(theme.get("category", ""))
+        if self.cfg["settings"]["follow_obs"] and self.session.connected:
+            try:
+                problems = apply_theme(self.session.client, theme, False, self.cfg["settings"])
+            except Exception as exc:
+                self.flash("Theme not applied: {}".format(exc), RED, 8000)
+                return
+            self.flash("Applied theme '{}'".format(theme["name"]) + (
+                " (with {} problem(s))".format(len(problems)) if problems else ""),
+                AMBER if problems else GREEN)
+
+    # -- scene / theme actions -------------------------------------------------
+
+    def switch_to_scene(self, scene, apply_theme_now=None):
+        if not self.need_connection():
+            return
+        theme = theme_for_scene(self.cfg, scene)
+        do_apply = self.cfg["settings"]["apply_on_switch"] if apply_theme_now is None else apply_theme_now
+        problems = []
+        try:
+            if theme is not None and do_apply:
+                problems = apply_theme(self.session.client, theme, True, self.cfg["settings"])
+            else:
+                available = [s["sceneName"] for s in self.session.client.get_scene_list().scenes]
+                if scene not in available:
+                    raise SceneMissing(scene)
+                self.session.client.set_current_program_scene(scene)
+        except SceneMissing as missing:
+            messagebox.showwarning(
+                "Scene not found",
+                "OBS has no scene named '{}'.\n\nEdit the theme and pick an existing scene.".format(missing))
+            return
+        except Exception as exc:
+            self.on_obs_error(exc)
+            return
+        self.session.active_scene = scene
+        self.sync_animation()
+        if theme is not None:
+            self.title_var.set(theme.get("title", ""))
+            self.category_var.set(theme.get("category", ""))
+        self.update_status_chip()
+        self.flash("Switched to '{}'".format(scene) + (" + theme" if theme is not None and do_apply else ""))
+        self.refresh_pages()
+        if problems:
+            messagebox.showwarning(
+                "Theme applied with problems",
+                "The scene switched, but:\n\n- " + "\n- ".join(problems))
+
+    def apply_theme_only(self, scene):
+        if not self.need_connection():
+            return
+        theme = theme_for_scene(self.cfg, scene)
+        if theme is None:
+            return
+        try:
+            problems = apply_theme(self.session.client, theme, False, self.cfg["settings"])
+        except SceneMissing as missing:
+            messagebox.showwarning("Scene not found", "OBS has no scene named '{}'.".format(missing))
+            return
+        except Exception as exc:
+            self.on_obs_error(exc)
+            return
+        self.flash("Applied theme '{}'".format(theme["name"]))
+        if problems:
+            messagebox.showwarning("Theme applied with problems", "- " + "\n- ".join(problems))
+
+    def edit_theme_for_scene(self, scene):
+        theme = theme_for_scene(self.cfg, scene)
+        self.show_page("Themes")
+        self.pages["Themes"].load(theme, scene=scene)
+
+    def live_title_soon(self):
+        """Called as you type in the Dashboard title box: waits for a short pause, then updates OBS."""
+        if self._title_job is not None:
+            self.after_cancel(self._title_job)
+        self._title_job = self.after(700, self.apply_live_title)
+
+    def apply_live_title(self):
+        self._title_job = None
+        scene = self.session.active_scene
+        theme = theme_for_scene(self.cfg, scene) if scene else None
+        if theme is None:
+            return
+        title = self.title_var.get().strip()
+        theme["title"] = title
+        for overlay in theme.get("overlays", []):
+            overlay["url"] = refresh_page_url(
+                self.cfg["settings"], overlay.get("url", ""), title, theme["name"],
+                theme.get("accent_color", ""), theme.get("font", ""))
+        if not self.save_cfg():
+            return
+        themes_page = self.pages.get("Themes")
+        if themes_page is not None and themes_page.editing is theme:
+            themes_page.title_var.set(title)
+        if not self.session.connected:
+            self.flash("Title saved. Connect to OBS to show it on screen.", AMBER)
+            return
+        try:
+            for overlay in theme.get("overlays", []):
+                name, url = overlay.get("source", ""), overlay.get("url", "")
+                if name and url:
+                    self.session.client.set_input_settings(name, {"url": url, "is_local_file": False}, True)
+        except Exception as exc:
+            self.on_obs_error(exc)
+            return
+        self.flash("Title updated on screen", GREEN)
+
+    def copy_title(self):
+        title = self.title_var.get()
+        if title:
+            self.clipboard_clear()
+            self.clipboard_append(title)
+            self.flash("Title copied", GREEN)
+
+    # -- animation of existing sources -------------------------------------------
+
+    def stop_animation(self):
+        if self.anim_job is not None:
+            try:
+                self.after_cancel(self.anim_job)
+            except Exception:
+                pass
+            self.anim_job = None
+        if self.animator is not None:
+            self.animator.stop()
+            self.animator = None
+            self.anim_theme = None
+
+    def sync_animation(self, force=False):
+        """Animate the active scene's theme sources, and stop when the scene changes."""
+        theme = theme_for_scene(self.cfg, self.session.active_scene) if self.session.connected else None
+        wanted = theme if theme is not None and [a for a in theme.get("animations", []) if a.get("type") not in (None, "", "none")] else None
+        if not force and wanted is self.anim_theme:
+            return
+        self.stop_animation()
+        if wanted is None:
+            return
+        try:
+            animator = Animator(self.session.client, theme["scene"], wanted.get("animations", []),
+                                float(wanted.get("anim_speed", 1.0)), float(wanted.get("anim_amount", 10.0)))
+        except Exception as exc:
+            self.flash("Could not start animation: {}".format(exc), RED, 8000)
+            return
+        if not animator.items:
+            return
+        self.animator, self.anim_theme = animator, wanted
+        self.anim_tick()
+
+    def anim_tick(self):
+        if self.animator is None:
+            return
+        started = time.monotonic()
+        try:
+            self.animator.frame(started)
+        except Exception:
+            try:
+                self.animator.stop()
+            except Exception:
+                pass
+            self.animator = None
+            self.anim_theme = None
+            self.anim_job = None
+            return
+        # If OBS is slow to answer, every frame freezes this window. Two slow frames in a row: stop animating.
+        self.anim_slow = (getattr(self, "anim_slow", 0) + 1) if time.monotonic() - started > 1.0 else 0
+        if self.anim_slow >= 2:
+            self.anim_slow = 0
+            self.stop_animation()
+            self.flash("Source animation stopped because OBS was slow to respond", AMBER, 9000)
+            return
+        self.anim_job = self.after(70, self.anim_tick)
+
+    def save_cfg(self):
+        try:
+            save_config(self.cfg)
+        except Exception as exc:
+            messagebox.showerror("Could not save", "config.json could not be saved:\n\n{}".format(exc))
+            return False
+        return True
+
+    # -- tray ------------------------------------------------------------------
+
+    def start_tray(self):
+        if pystray is None:
+            return
+        menu = pystray.Menu(
+            pystray.MenuItem("Show Switcher", lambda icon, item: self.events.put("show"), default=True),
+            pystray.MenuItem("Disconnect & Quit", lambda icon, item: self.events.put("quit")),
+        )
+        try:
+            self.tray = pystray.Icon("foxden_switcher_v2", make_tray_image(), "FoxDen Switcher", menu)
+            self.tray.run_detached()
+        except Exception:
+            self.tray = None
+
+    def poll_events(self):
+        try:
+            while True:
+                event = self.events.get_nowait()
+                if event == "show":
+                    self.show_window()
+                elif event == "quit":
+                    self.quit_app()
+                    return
+        except queue.Empty:
+            pass
+        self.after(200, self.poll_events)
+
+    def show_window(self):
+        self.deiconify()
+        self.lift()
+        self.focus_force()
+
+    def on_close(self):
+        if self.tray is not None:
+            self.withdraw()           # hide to the tray, keep running
+        elif self.session.connected or self.session.reconnecting:
+            self.iconify()            # no tray add-on: minimize instead of quitting
+        else:
+            self.destroy()
+
+    def quit_app(self):
+        self.stop_animation()
+        self.session.disconnect()
+        if self.tray is not None:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+            self.tray = None
+        self.destroy()
+
+
+def report_crash():
+    """Show the error in a dialog and save it to crash_log.txt next to the app."""
+    text = traceback.format_exc()
+    try:
+        with open(os.path.join(HERE, "crash_log.txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
+    try:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("FoxDen Switcher crashed", text[-1500:] + "\n\n(Also saved to crash_log.txt)")
+    except Exception:
+        pass
+
+
+def main():
+    if ctk is None:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror(
+            "Missing package",
+            "FoxDen Switcher needs the customtkinter package.\n\n"
+            "Open a command window and run:\npip install customtkinter")
+        return
+    try:
+        recover_interrupted_update()
+        cfg = load_config()
+        sock = claim_single_instance()
+        if sock is None:
+            return  # a copy is already running; it was asked to show its window
+        app = App(cfg)
+        threading.Thread(target=listen_for_second_launch, args=(sock, app.events), daemon=True).start()
+        app.report_callback_exception = lambda *exc: report_crash_exc(*exc)
+        if RECOVERY_NOTE:
+            app.after(1500, lambda: messagebox.showwarning("Update recovered", RECOVERY_NOTE))
+        app.mainloop()
+    except Exception:
+        report_crash()
+
+
+def report_crash_exc(exc_type, exc, tb):
+    """Errors inside button clicks: show them instead of failing silently."""
+    text = "".join(traceback.format_exception(exc_type, exc, tb))
+    try:
+        with open(os.path.join(HERE, "crash_log.txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
+    try:
+        messagebox.showerror("FoxDen Switcher error", text[-1500:] + "\n\n(Also saved to crash_log.txt)")
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()
