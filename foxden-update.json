@@ -1,0 +1,16 @@
+{
+  "version": "0.2.12.9",
+  "notes": [
+    "Updates now come from the new foxden-updates repository, so future updates need no manual steps",
+    "Version numbering is now 0.x.x.x",
+    "The app closes itself after installing an update; reopen it to use the new version",
+    "Restore previous version now picks the newest backup by date"
+  ],
+  "files": [
+    {
+      "path": "switcher.pyw",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/5ed23d7a32da62bc47d5e012e842b6db3cf47edb/switcher.pyw",
+      "sha256": "3778f689f199a401a5481c2d3d94d4aa016e19801a04ac0a51a2c1b6c19c9f40"
+    }
+  ]
+}
