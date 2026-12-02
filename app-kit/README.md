@@ -9,14 +9,15 @@ It runs by itself, or from the **Stream Apps** page in FoxDen Switcher.
 
 ## Run it from FoxDen Switcher (easiest)
 
-1. Open **Stream Apps** in the sidebar.
-2. Click **Install / update kit** once. It downloads the kit next to the Switcher
-   (`app-kit` folder) and checks every file.
-3. Put your Twitch name in **Settings** so the apps can read chat.
-4. Click **Start apps**, switch OBS to the scene you want, then click
-   **Add to current OBS scene** on an app.
+1. Put your Twitch name in **Settings** so the apps can see chat.
+2. Open **Stream Apps** in the sidebar and click **Turn on**. The first time,
+   it downloads the apps next to the Switcher (`app-kit` folder) and checks
+   every file.
+3. Switch OBS to the scene you want, then click **Show on stream** on an app.
 
-The apps stop when you click **Disconnect & Quit**.
+**More** holds the rarely needed buttons: Update apps, Make a new app, the
+Test page, and the apps folder. The apps turn off when you click
+**Disconnect & Quit**.
 
 ## Run it on its own
 
@@ -28,9 +29,9 @@ pip install -r requirements.txt     # only needed for TikTok events
 python foxkit.py --channel zeddobaby
 ```
 
-Then open the dashboard at http://127.0.0.1:8765/ . It lists every app, the
-link to paste into an OBS browser source, buttons for each app, and a **Test**
-box so you can try commands without going live.
+Then open the test page at http://127.0.0.1:8765/ . It has a **Try it** box
+for typing commands like a viewer, each app's buttons and a **Copy OBS link**
+button for adding it to OBS by hand.
 
 `config.json` (made on first run) holds your channel, the port, extra mod names
 and any apps you want switched off.
@@ -48,7 +49,7 @@ Sometimes the fox gets away.
 | `!hunt` | everyone | go hunting (60 s cooldown each) |
 | `!foxes` | everyone | your points and how many fox types you've found |
 | `!top` | everyone | flashes the leaderboard on screen |
-| `!foxstorm` | mods | 60 s with no cooldowns and double points |
+| `!foxstorm` | mods | 60 s of double points with no cooldowns |
 | `!givefox name 50` | mods | give someone points |
 
 TikTok: every gift gives that viewer a **gift hunt** (always a rare fox or
@@ -68,7 +69,8 @@ python new_app.py tank-vote "Tank Vote"
 
 Each app is one folder in `apps/`:
 
-- `app.json`: name, chat commands, dashboard buttons, overlay size, settings
+- `app.json`: name, chat commands (add `"mod": true` to keep a command out of
+  the viewer list), buttons, overlay size, settings
 - `logic.py`: what happens when chat, TikTok or a button does something
 - `overlay.html`: what shows in OBS
 

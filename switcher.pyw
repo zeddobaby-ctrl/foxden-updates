@@ -2851,31 +2851,53 @@ class AppsPage(ctk.CTkFrame):
 
         host = ctk.CTkScrollableFrame(self, fg_color=BG)
         host.pack(fill="both", expand=True)
-        page_header(host, "Stream Apps", "Chat games and overlays from the FoxDen App Kit.").pack(
+        page_header(host, "Stream Apps", "Games and fun stuff your chat can play with.").pack(
             fill="x", padx=24, pady=(20, 10))
 
-        kit = make_card(host)
-        kit.pack(fill="x", padx=24, pady=6)
-        make_label(kit, "App Kit", size=15, bold=True).pack(anchor="w", padx=16, pady=(14, 6))
-        row = ctk.CTkFrame(kit, fg_color="transparent")
-        row.pack(fill="x", padx=16)
-        make_label(row, "Folder", color=MUTED, width=60).pack(side="left")
-        make_entry(row, self.dir_var, width=420).pack(side="left", padx=(0, 10))
-        make_button(row, "Save", self.save_dir, width=70).pack(side="left")
-        brow = ctk.CTkFrame(kit, fg_color="transparent")
-        brow.pack(fill="x", padx=16, pady=(10, 4))
-        self.start_btn = make_button(brow, "Start apps", self.toggle_kit, kind="primary", width=130)
-        self.start_btn.pack(side="left")
-        self.install_btn = make_button(brow, "Install / update kit", self.install_kit, width=160)
-        self.install_btn.pack(side="left", padx=8)
-        make_button(brow, "Open dashboard", self.open_dashboard, width=140).pack(side="left")
-        make_button(brow, "New app", self.new_app, width=100).pack(side="left", padx=8)
-        self.kit_status = make_label(kit, "", size=12, color=MUTED, justify="left")
-        self.kit_status.pack(anchor="w", padx=16, pady=(6, 14))
+        top = make_card(host)
+        top.pack(fill="x", padx=24, pady=6)
+        row = ctk.CTkFrame(top, fg_color="transparent")
+        row.pack(fill="x", padx=16, pady=16)
+        self.power_btn = make_button(row, "Turn on", self.power, kind="primary", width=150, height=42)
+        self.power_btn.pack(side="left")
+        self.kit_status = make_label(row, "", size=14)
+        self.kit_status.pack(side="left", padx=16)
+        self.more_btn = make_button(row, "More", self.toggle_more, kind="ghost", width=70)
+        self.more_btn.pack(side="right")
+
+        # Rarely needed things live behind "More" so the page stays simple.
+        self.more = ctk.CTkFrame(top, fg_color="transparent")
+        mrow = ctk.CTkFrame(self.more, fg_color="transparent")
+        mrow.pack(fill="x", padx=16, pady=(0, 8))
+        self.install_btn = make_button(mrow, "Update apps", self.install_kit, width=120)
+        self.install_btn.pack(side="left")
+        make_button(mrow, "Make a new app", self.new_app, width=130).pack(side="left", padx=8)
+        make_button(mrow, "Test page", self.open_dashboard, width=100).pack(side="left")
+        frow = ctk.CTkFrame(self.more, fg_color="transparent")
+        frow.pack(fill="x", padx=16, pady=(0, 14))
+        make_label(frow, "Apps folder", color=MUTED, size=12, width=80).pack(side="left")
+        make_entry(frow, self.dir_var, width=380).pack(side="left", padx=(0, 8))
+        make_button(frow, "Save", self.save_dir, width=60).pack(side="left")
 
         self.apps_box = ctk.CTkFrame(host, fg_color="transparent")
         self.apps_box.pack(fill="x", padx=24, pady=(6, 24))
         self.after(self.POLL_MS, self.poll)
+
+    def toggle_more(self):
+        if self.more.winfo_ismapped():
+            self.more.pack_forget()
+            self.more_btn.configure(text="More")
+        else:
+            self.more.pack(fill="x", padx=4, pady=(0, 6))
+            self.more_btn.configure(text="Less")
+
+    def power(self):
+        """The one big button: set up (first time), turn on, or turn off."""
+        if not (self.kit_dir() / "foxkit.py").exists():
+            self._start_after_install = True
+            self.install_kit(ask=False)
+        else:
+            self.toggle_kit()
 
     # -- paths -------------------------------------------------------------
 
@@ -2913,11 +2935,10 @@ class AppsPage(ctk.CTkFrame):
     def start_kit(self):
         script = self.kit_dir() / "foxkit.py"
         if not script.exists():
-            messagebox.showinfo("Install the kit first", "The App Kit isn't in that folder yet. Click "
-                                "'Install / update kit' first, or point the folder at where you put it.")
+            messagebox.showinfo("Not set up yet", "Click 'Turn on' to set up the stream apps first.")
             return
         if self.status is not None:
-            self.app.flash("The App Kit is already running (started outside this app).", AMBER)
+            self.app.flash("The stream apps are already on.", AMBER)
             return
         args = [sys.executable, str(script)]
         channel = (self.app.cfg["settings"].get("twitch_name") or "").strip().lstrip("@#")
@@ -2934,9 +2955,7 @@ class AppsPage(ctk.CTkFrame):
         except Exception as exc:
             messagebox.showerror("Could not start", "The App Kit didn't start:\n{}".format(exc))
             return
-        self.app.flash("Starting stream apps...", GREEN)
-        if not channel:
-            self.app.flash("Apps started. Add your Twitch name in Settings so they can read chat.", AMBER, 8000)
+        self.app.flash("Turning on stream apps...", GREEN)
 
     def stop_kit(self):
         if self.running():
@@ -2985,13 +3004,13 @@ class AppsPage(ctk.CTkFrame):
 
     # -- install / update --------------------------------------------------
 
-    def install_kit(self):
+    def install_kit(self, ask=True):
         dest = self.kit_dir()
-        if not messagebox.askyesno("Install / update App Kit",
-                                   "Download the latest App Kit into:\n{}\n\nYour settings, points and any apps "
-                                   "you already have are kept. Only the kit's own files are replaced.".format(dest)):
+        if ask and not messagebox.askyesno("Update apps", "Download the newest version of the stream apps?\n\n"
+                                           "Your points, settings and your own apps are kept."):
             return
         self.install_btn.configure(state="disabled", text="Downloading...")
+        self.power_btn.configure(state="disabled", text="Setting up...")
         self._install = None
 
         def work():
@@ -3007,25 +3026,32 @@ class AppsPage(ctk.CTkFrame):
             self.after(300, self.install_done)
             return
         kind, info = self._install
-        self.install_btn.configure(state="normal", text="Install / update kit")
+        self.install_btn.configure(state="normal", text="Update apps")
+        self.power_btn.configure(state="normal")
+        start = getattr(self, "_start_after_install", False)
+        self._start_after_install = False
         if kind == "err":
-            messagebox.showerror("Install failed", "Nothing was changed.\n\n{}".format(info))
+            messagebox.showerror("Couldn't download", "Nothing was changed. Check your internet and try again.\n\n{}".format(info))
+            self.refresh()
             return
-        self.app.flash("App Kit v{} installed ({} new app(s)).".format(info["version"], info["new_apps"]), GREEN, 8000)
-        self.restart_kit()
+        self.app.flash("Stream apps are up to date.", GREEN, 6000)
+        if start:
+            self.start_kit()
+        else:
+            self.restart_kit()
         self.refresh()
 
     # -- other buttons -----------------------------------------------------
 
     def open_dashboard(self):
         if self.status is None:
-            messagebox.showinfo("Not running", "Click 'Start apps' first.")
+            messagebox.showinfo("Turn on first", "Click 'Turn on' first.")
             return
         webbrowser.open(self.base_url() + "/")
 
     def new_app(self):
         if not (self.kit_dir() / "new_app.py").exists():
-            messagebox.showinfo("Install the kit first", "Click 'Install / update kit' first.")
+            messagebox.showinfo("Not set up yet", "Click 'Turn on' first.")
             return
         dialog = ctk.CTkInputDialog(text="Name for the new app (for example: Tank Vote)", title="New app")
         name = (dialog.get_input() or "").strip()
@@ -3045,7 +3071,7 @@ class AppsPage(ctk.CTkFrame):
         if out.returncode != 0:
             messagebox.showerror("New app", (out.stderr or out.stdout).strip())
             return
-        self.app.flash("Made apps/{}. Edit it there, then restart the apps.".format(app_id), GREEN, 8000)
+        self.app.flash("Made '{}'. Ask Claude to fill it in, then turn the apps off and on.".format(name), GREEN, 8000)
         self.restart_kit()
 
     def add_to_obs(self, item):
@@ -3054,7 +3080,7 @@ class AppsPage(ctk.CTkFrame):
             return
         scene = app.session.active_scene
         if not scene:
-            messagebox.showinfo("Pick a scene", "Switch OBS to the scene you want the overlay in, then try again.")
+            messagebox.showinfo("Pick a scene", "Switch OBS to the scene you want it on, then try again.")
             return
         source = "App: {}".format(item["name"])
         overlay = item.get("overlay") or {}
@@ -3064,10 +3090,10 @@ class AppsPage(ctk.CTkFrame):
             existing = {i["inputName"] for i in client.get_input_list().inputs}
             if source in existing:
                 client.set_input_settings(source, {"url": url, "is_local_file": False}, True)
-                app.flash("'{}' is already in OBS. Its link is up to date.".format(source), AMBER)
+                app.flash("{} is already on that scene.".format(item["name"]), AMBER)
                 return
-            if not messagebox.askyesno("Add to OBS", "Add a Browser source named '{}' to the OBS scene '{}'?\n\n"
-                                       "Nothing else in OBS is changed.".format(source, scene)):
+            if not messagebox.askyesno("Show on stream", "Add {} to your '{}' scene in OBS?\n\n"
+                                       "Nothing else in OBS is changed.".format(item["name"], scene)):
                 return
             client.create_input(scene, source, "browser_source",
                                 {"url": url, "width": int(overlay.get("width", 1920)),
@@ -3076,13 +3102,7 @@ class AppsPage(ctk.CTkFrame):
             app.on_obs_error(exc)
             return
         app.session.refresh()
-        app.flash("Added '{}' to '{}'.".format(source, scene), GREEN)
-
-    def copy_link(self, item):
-        url = self.base_url() + (item.get("overlay") or {}).get("url", "/apps/{}/".format(item["id"]))
-        self.clipboard_clear()
-        self.clipboard_append(url)
-        self.app.flash("Copied {}".format(url), GREEN)
+        app.flash("{} is now on '{}'.".format(item["name"], scene), GREEN)
 
     def run_action(self, item, action):
         label = action.get("label") or action["name"]
@@ -3098,28 +3118,35 @@ class AppsPage(ctk.CTkFrame):
             except Exception:
                 pass
         threading.Thread(target=work, daemon=True).start()
-        self.app.flash("{}: sent".format(label), GREEN)
+        self.app.flash("{}: done".format(label), GREEN)
 
     # -- drawing -----------------------------------------------------------
 
     def refresh(self):
         installed = (self.kit_dir() / "foxkit.py").exists()
         if self.status is not None:
-            st = self.status.get("status", {})
-            self.start_btn.configure(text="Stop apps" if self.running() else "Running (outside)",
-                                     state="normal" if self.running() else "disabled")
-            self.kit_status.configure(
-                text="Running v{}   |   Twitch: {}   |   TikTok: {}".format(
-                    self.status.get("version", "?"), st.get("twitch", "?"), st.get("tiktok", "?")),
-                text_color=GREEN)
+            twitch = self.status.get("status", {}).get("twitch", "")
+            tiktok = self.status.get("status", {}).get("tiktok", "")
+            if "reading" in twitch:
+                text, color = "On. Watching your chat.", GREEN
+            elif twitch.startswith("off"):
+                text, color = "On, but add your Twitch name in Settings so it can see chat.", AMBER
+            else:
+                text, color = "On. Connecting to chat...", AMBER
+            if "connected" in tiktok:
+                text = text.replace("your chat", "Twitch and TikTok")
+            self.power_btn.configure(text="Turn off" if self.running() else "On",
+                                     state="normal" if self.running() else "disabled",
+                                     fg_color=CARD2, hover_color=BORDER, text_color=TEXT)
+            self.kit_status.configure(text=text, text_color=color)
         elif self.running():
-            self.start_btn.configure(text="Stop apps", state="normal")
-            self.kit_status.configure(text="Starting... (if this stays, see data/kit.log in the kit folder)", text_color=AMBER)
+            self.power_btn.configure(text="Turn off", state="normal", fg_color=CARD2, hover_color=BORDER, text_color=TEXT)
+            self.kit_status.configure(text="Turning on...", text_color=AMBER)
         else:
-            self.start_btn.configure(text="Start apps", state="normal")
+            self.power_btn.configure(text="Turn on", state="normal", fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                                     text_color="#0b0b0d")
             self.kit_status.configure(
-                text="Stopped." if installed else "Not installed yet. Click 'Install / update kit'.",
-                text_color=MUTED)
+                text="Off" if installed else "Off. Click Turn on to set up your stream apps.", text_color=MUTED)
 
         apps = (self.status or {}).get("apps", [])
         sig = json.dumps(apps, sort_keys=True)
@@ -3129,31 +3156,32 @@ class AppsPage(ctk.CTkFrame):
         for child in self.apps_box.winfo_children():
             child.destroy()
         if not apps:
-            if self.status is not None:
-                make_label(self.apps_box, "No apps yet. Click 'New app' or ask Claude to build one.",
-                           color=MUTED).pack(anchor="w")
             return
         for item in apps:
             card = make_card(self.apps_box)
             card.pack(fill="x", pady=6)
-            make_label(card, item.get("name", item["id"]), size=15, bold=True).pack(anchor="w", padx=16, pady=(12, 2))
+            head = ctk.CTkFrame(card, fg_color="transparent")
+            head.pack(fill="x", padx=16, pady=(14, 0))
+            make_label(head, item.get("name", item["id"]), size=16, bold=True).pack(side="left")
+            make_button(head, "Show on stream", lambda i=item: self.add_to_obs(i), kind="primary",
+                        width=150).pack(side="right")
             if item.get("description"):
-                make_label(card, item["description"], color=MUTED, size=12, wraplength=720,
-                           justify="left").pack(anchor="w", padx=16)
-            cmds = "   ".join(c.get("cmd", "") for c in item.get("commands", []))
-            if cmds:
-                make_label(card, "Chat: " + cmds, size=12).pack(anchor="w", padx=16, pady=(4, 0))
-            row = ctk.CTkFrame(card, fg_color="transparent")
-            row.pack(fill="x", padx=16, pady=(8, 12))
-            make_button(row, "Add to current OBS scene", lambda i=item: self.add_to_obs(i), kind="primary",
-                        width=190).pack(side="left")
-            make_button(row, "Copy link", lambda i=item: self.copy_link(i), width=90).pack(side="left", padx=8)
-            for action in item.get("actions", []):
-                make_button(row, action.get("label") or action["name"],
-                            lambda i=item, a=action: self.run_action(i, a)).pack(side="left", padx=(0, 8))
+                make_label(card, item["description"], color=MUTED, size=13, wraplength=640,
+                           justify="left").pack(anchor="w", padx=16, pady=(2, 0))
+            viewer_cmds = [c.get("cmd", "").split()[0] for c in item.get("commands", []) if not c.get("mod")]
+            if viewer_cmds:
+                make_label(card, "Viewers type " + "  ".join(viewer_cmds), size=13).pack(anchor="w", padx=16, pady=(6, 0))
+            actions = [a for a in item.get("actions", []) if not a["name"].startswith("reset")]
+            if actions:
+                row = ctk.CTkFrame(card, fg_color="transparent")
+                row.pack(fill="x", padx=16, pady=(10, 0))
+                for action in actions:
+                    make_button(row, action.get("label") or action["name"],
+                                lambda i=item, a=action: self.run_action(i, a)).pack(side="left", padx=(0, 8))
             if item.get("error"):
-                make_label(card, "This app hit an error. Details are on the kit dashboard.", color=RED,
-                           size=12).pack(anchor="w", padx=16, pady=(0, 10))
+                make_label(card, "Something went wrong in this app. Ask Claude to take a look.", color=RED,
+                           size=12).pack(anchor="w", padx=16, pady=(8, 0))
+            ctk.CTkFrame(card, fg_color="transparent", height=12, width=1).pack()
 
 
 def download_app_kit(dest):

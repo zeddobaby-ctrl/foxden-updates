@@ -3,11 +3,11 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "309aebed11023d5234689b471384e10aab5413cce288dc05d98305650d8cde1f"
+      "sha256": "ee53e7ff0b503df1872d679e255de160970869ee1c202c1f123b2a9f2a2ac0d7"
     },
     {
       "path": "apps/fox-hunt/app.json",
-      "sha256": "cbc85ae4ace5cb4183195cba0e797e40951b419fee05e0a330a434c71b25f882"
+      "sha256": "f64df9122f07511353b8274967aeefba5ac2ef487356bd6c92490c5290062a5e"
     },
     {
       "path": "apps/fox-hunt/logic.py",
@@ -15,7 +15,7 @@
     },
     {
       "path": "apps/fox-hunt/overlay.html",
-      "sha256": "ece0d126b261413b80640b10a2852871e64aadebff820bbb3461f08e4d18747c"
+      "sha256": "51107cef5bb61a17ac4656888986dc10a74ed687261ef6583d5a9f567434cca2"
     },
     {
       "path": "foxkit.py",
@@ -23,7 +23,7 @@
     },
     {
       "path": "kit/dashboard.html",
-      "sha256": "4a69058669cc09c516a3a264c383ccebedf4b6f8f33c0fcf8a272dfebd1148a9"
+      "sha256": "da9bf3520a6b3b93f5173d337d6c716194a55cded351a9cc4d082c4370825551"
     },
     {
       "path": "kit/fox.css",

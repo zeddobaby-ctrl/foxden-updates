@@ -3,57 +3,47 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>FoxDen App Kit</title>
+<title>FoxDen Stream Apps</title>
 <style>
-  :root { --bg:#17110d; --card:#231a14; --line:#3a2b20; --text:#f6eadc; --muted:#b9a593; --fox:#ff8c00; --ok:#5ad17a; --bad:#ff6b6b; }
+  :root { --bg:#17110d; --card:#231a14; --line:#3a2b20; --text:#f6eadc; --muted:#b9a593; --fox:#ff8c00; --ok:#5ad17a; --warn:#f5a623; --bad:#ff6b6b; }
   * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.45 "Segoe UI", system-ui, sans-serif; }
-  header { display:flex; align-items:center; gap:12px; padding:16px 22px; border-bottom:1px solid var(--line); }
-  header h1 { margin:0; font-size:20px; color:var(--fox); }
-  header .ver { color:var(--muted); font-size:12px; }
-  .pill { padding:3px 10px; border-radius:99px; background:var(--card); border:1px solid var(--line); font-size:12px; }
-  .pill.ok { border-color:var(--ok); color:var(--ok); }
-  main { display:grid; grid-template-columns: 1fr 340px; gap:18px; padding:18px 22px; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:14px; }
-  .card h2 { margin:0 0 4px; font-size:17px; }
-  .card h3 { margin:0 0 10px; font-size:14px; color:var(--muted); text-transform:uppercase; letter-spacing:.06em; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 "Segoe UI", system-ui, sans-serif; }
+  .wrap { max-width: 760px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { margin:0; font-size:24px; color:var(--fox); }
+  #state { margin:4px 0 20px; color:var(--muted); }
+  #state.ok { color:var(--ok); } #state.warn { color:var(--warn); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:14px; }
+  .card h2 { margin:0 0 2px; font-size:18px; }
   .muted { color:var(--muted); }
-  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:8px; }
-  code { background:#0f0b08; padding:3px 7px; border-radius:6px; font-size:13px; }
-  button { background:#3a2b20; color:var(--text); border:1px solid #4a3828; border-radius:8px; padding:6px 12px; cursor:pointer; font:inherit; font-size:13px; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+  button { background:#3a2b20; color:var(--text); border:1px solid #4a3828; border-radius:10px; padding:8px 14px; cursor:pointer; font:inherit; font-size:14px; }
   button:hover { border-color:var(--fox); }
   button.primary { background:var(--fox); border-color:var(--fox); color:#1b1410; font-weight:700; }
-  input[type=text] { background:#0f0b08; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:7px 10px; font:inherit; }
-  .cmds span { display:inline-block; margin:2px 6px 2px 0; }
-  .err { color:var(--bad); white-space:pre-wrap; font-size:12px; max-height:140px; overflow:auto; }
-  #feed { max-height:320px; overflow:auto; font-size:13px; }
-  #feed div { padding:3px 0; border-bottom:1px solid #2c211a; }
-  ol { margin:0; padding-left:20px; }
+  input { background:#0f0b08; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:9px 12px; font:inherit; flex:1; min-width:0; }
+  .err { color:var(--bad); font-size:14px; margin-top:8px; }
+  #feed div { padding:4px 0; border-bottom:1px solid #2c211a; font-size:14px; }
+  #feed:empty::before { content:"Nothing yet. Try typing !hunt above."; color:var(--muted); font-size:14px; }
+  ol { margin:0; padding-left:22px; }
+  details summary { cursor:pointer; color:var(--muted); font-size:14px; margin-top:10px; }
 </style>
 </head>
 <body>
-<header>
-  <h1>🦊 FoxDen App Kit</h1><span class="ver" id="ver"></span>
-  <span class="pill" id="twitch">Twitch: …</span>
-  <span class="pill" id="tiktok">TikTok: …</span>
-</header>
-<main>
-  <section>
-    <div id="apps"></div>
-    <div id="loadErrors"></div>
-  </section>
-  <aside>
-    <div class="card">
-      <h3>Test without going live</h3>
-      <div class="row"><input type="text" id="tuser" value="testfox" size="10"><label class="muted"><input type="checkbox" id="tmod"> mod</label></div>
-      <div class="row"><input type="text" id="ttext" placeholder="!hunt" style="flex:1"><button class="primary" id="tsend">Send chat</button></div>
-      <div class="row"><button id="tgift">Fake TikTok gift</button><button id="tfollow">Fake follow</button></div>
-    </div>
-    <div class="card"><h3>Fox points</h3><ol id="points"></ol></div>
-    <div class="card"><h3>Activity</h3><div id="feed"></div></div>
-  </aside>
-</main>
+<div class="wrap">
+  <h1>🦊 FoxDen Stream Apps</h1>
+  <div id="state">Checking...</div>
+
+  <div class="card">
+    <h2>Try it</h2>
+    <div class="muted">Type like a viewer. Nothing goes to your real chat.</div>
+    <div class="row"><input id="ttext" placeholder="!hunt"><button class="primary" id="tsend">Send</button></div>
+    <div class="row"><button id="tgift">Pretend TikTok gift</button><button id="tfollow">Pretend follow</button></div>
+  </div>
+
+  <div id="apps"></div>
+
+  <div class="card"><h2>Top fans</h2><ol id="points" class="row" style="display:block"></ol></div>
+  <div class="card"><h2>What just happened</h2><div id="feed"></div></div>
+</div>
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -62,60 +52,63 @@ let lastApps = "";
 
 async function refresh() {
   let s;
-  try { s = await (await fetch("/api/status")).json(); } catch { $("twitch").textContent = "Kit not running"; return; }
-  $("ver").textContent = "v" + s.version;
-  for (const k of ["twitch", "tiktok"]) {
-    const v = s.status[k];
-    $(k).textContent = `${k === "twitch" ? "Twitch" : "TikTok"}: ${v}`;
-    $(k).classList.toggle("ok", /reading|connected/.test(v));
-  }
-  $("points").innerHTML = s.points_top.map(p => `<li>${esc(p.display)} <span class="muted">${p.points}</span></li>`).join("") || "<span class='muted'>No points yet</span>";
+  try { s = await (await fetch("/api/status")).json(); }
+  catch { $("state").textContent = "Off. Turn the apps on in FoxDen Switcher."; $("state").className = "warn"; return; }
+  const tw = s.status.twitch, tt = s.status.tiktok;
+  if (/reading/.test(tw)) { $("state").textContent = /connected/.test(tt) ? "On. Watching Twitch and TikTok chat." : "On. Watching your Twitch chat."; $("state").className = "ok"; }
+  else if (/^off/.test(tw)) { $("state").textContent = "On, but add your Twitch name in Switcher Settings so it can see chat."; $("state").className = "warn"; }
+  else { $("state").textContent = "On. Connecting to chat..."; $("state").className = "warn"; }
+
+  $("points").innerHTML = s.points_top.slice(0, 5).map(p => `<li>${esc(p.display)} <span class="muted">${p.points}</span></li>`).join("") || "<span class='muted'>No points yet</span>";
+
   const key = JSON.stringify(s.apps);
-  if (key !== lastApps) {
-    lastApps = key;
-    $("apps").innerHTML = s.apps.map(a => {
-      const full = location.origin + a.overlay.url;
-      const size = a.overlay.width ? `${a.overlay.width}×${a.overlay.height}` : "1920×1080";
-      return `<div class="card">
-        <h2>${esc(a.name)}</h2><div class="muted">${esc(a.description)}</div>
-        <div class="cmds row">${a.commands.map(c => `<span><code>${esc(c.cmd)}</code> <span class="muted">${esc(c.help || "")}</span></span>`).join("")}</div>
-        <div class="row"><span class="muted">OBS browser source (${size}):</span><code>${esc(full)}</code>
-          <button data-copy="${esc(full)}">Copy</button><a href="${esc(a.overlay.url)}" target="_blank"><button>Preview</button></a></div>
-        ${a.actions.length ? `<div class="row">${a.actions.map(x => `<button data-app="${esc(a.id)}" data-action="${esc(x.name)}">${esc(x.label || x.name)}</button>`).join("")}</div>` : ""}
-        ${a.error ? `<div class="err">Last error:\n${esc(a.error)}</div>` : ""}
-      </div>`;
-    }).join("") || "<div class='card muted'>No apps found in the apps folder.</div>";
-    $("loadErrors").innerHTML = Object.entries(s.load_errors).map(([k, v]) => `<div class="card"><h2>${esc(k)} didn't load</h2><div class="err">${esc(v)}</div></div>`).join("");
-  }
+  if (key === lastApps) return;
+  lastApps = key;
+  $("apps").innerHTML = s.apps.map(a => {
+    const viewer = a.commands.filter(c => !c.mod), mods = a.commands.filter(c => c.mod);
+    const list = cs => cs.map(c => `<div><b>${esc(c.cmd)}</b> <span class="muted">${esc(c.help || "")}</span></div>`).join("");
+    const link = location.origin + a.overlay.url;
+    return `<div class="card">
+      <h2>${esc(a.name)}</h2><div class="muted">${esc(a.description)}</div>
+      ${viewer.length ? `<div class="row" style="display:block">${list(viewer)}</div>` : ""}
+      ${mods.length ? `<details><summary>Mod commands</summary>${list(mods)}</details>` : ""}
+      <div class="row">${a.actions.map(x => `<button data-app="${esc(a.id)}" data-action="${esc(x.name)}">${esc(x.label || x.name)}</button>`).join("")}
+        <button data-copy="${esc(link)}">Copy OBS link</button></div>
+      ${a.error ? `<div class="err">Something went wrong in this app. Ask Claude to take a look.</div>` : ""}
+    </div>`;
+  }).join("");
 }
 
 document.addEventListener("click", async e => {
   const b = e.target.closest("button");
   if (!b) return;
-  if (b.dataset.copy) { navigator.clipboard.writeText(b.dataset.copy); b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1200); }
+  if (b.dataset.copy) { navigator.clipboard.writeText(b.dataset.copy); b.textContent = "Copied!"; setTimeout(() => b.textContent = "Copy OBS link", 1200); }
   if (b.dataset.action) {
-    if (b.dataset.action.startsWith("reset") && !confirm(`Run "${b.textContent}"? This can't be undone.`)) return;
+    if (b.dataset.action.startsWith("reset") && !confirm(`${b.textContent}? This can't be undone.`)) return;
     await post(`/api/apps/${b.dataset.app}/action`, {name: b.dataset.action}); refresh();
   }
 });
 $("tsend").onclick = async () => {
-  await post("/api/test-chat", {user: $("tuser").value, text: $("ttext").value, mod: $("tmod").checked});
+  if (!$("ttext").value.trim()) return;
+  await post("/api/test-chat", {user: "you", text: $("ttext").value, mod: true});
+  $("ttext").value = "";
   setTimeout(refresh, 300);
 };
 $("ttext").addEventListener("keydown", e => { if (e.key === "Enter") $("tsend").click(); });
-$("tgift").onclick = () => post("/api/test-tiktok", {kind:"gift", user:$("tuser").value, gift:"Rose", count:5, diamonds:5});
-$("tfollow").onclick = () => post("/api/test-tiktok", {kind:"follow", user:$("tuser").value});
+$("tgift").onclick = () => post("/api/test-tiktok", {kind:"gift", user:"tiktokfan", gift:"Rose", count:1, diamonds:1});
+$("tfollow").onclick = () => post("/api/test-tiktok", {kind:"follow", user:"newfollower"});
 
 const feed = new EventSource("/api/feed");
 feed.onmessage = e => {
   const m = JSON.parse(e.data);
   const items = m.event === "state" ? m.data.recent : [m.data];
   for (const it of items) {
+    if (it.source === "test") continue;
     const d = document.createElement("div");
-    d.innerHTML = `<span class="muted">${esc(it.t)} ${esc(it.source)}</span> ${esc(it.text)}`;
+    d.innerHTML = `<span class="muted">${esc(it.t.slice(0, 5))}</span> ${esc(it.text)}`;
     $("feed").prepend(d);
   }
-  while ($("feed").children.length > 80) $("feed").lastChild.remove();
+  while ($("feed").children.length > 30) $("feed").lastChild.remove();
 };
 refresh(); setInterval(refresh, 3000);
 </script>

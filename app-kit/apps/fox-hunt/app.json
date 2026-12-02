@@ -1,20 +1,49 @@
 {
   "name": "Fox Hunt",
-  "description": "Viewers hunt foxes in chat for fox points. Rare foxes, a leaderboard, Fox Storms and TikTok gift bonuses.",
+  "description": "Viewers catch foxes in chat to earn points. Rare foxes are worth more.",
   "version": "1.0.0",
   "commands": [
-    {"cmd": "!hunt", "help": "go hunting (cooldown per viewer)"},
-    {"cmd": "!foxes", "help": "your points and fox collection"},
-    {"cmd": "!top", "help": "show the leaderboard on screen"},
-    {"cmd": "!foxstorm", "help": "mods: 60s of no cooldowns and double points"},
-    {"cmd": "!givefox name 50", "help": "mods: give points"}
+    {
+      "cmd": "!hunt",
+      "help": "catch a fox"
+    },
+    {
+      "cmd": "!foxes",
+      "help": "see your points"
+    },
+    {
+      "cmd": "!top",
+      "help": "show the top hunters"
+    },
+    {
+      "cmd": "!foxstorm",
+      "help": "double points for 60 seconds",
+      "mod": true
+    },
+    {
+      "cmd": "!givefox name 50",
+      "help": "give someone points",
+      "mod": true
+    }
   ],
   "actions": [
-    {"name": "storm", "label": "Start Fox Storm"},
-    {"name": "show_top", "label": "Show leaderboard"},
-    {"name": "reset_hunt", "label": "Reset hunt stats"}
+    {
+      "name": "storm",
+      "label": "Fox Storm (2x points)"
+    },
+    {
+      "name": "show_top",
+      "label": "Show top hunters"
+    },
+    {
+      "name": "reset_hunt",
+      "label": "Reset hunt stats"
+    }
   ],
-  "overlay": {"width": 1920, "height": 1080},
+  "overlay": {
+    "width": 1920,
+    "height": 1080
+  },
   "settings": {
     "cooldown_seconds": 60,
     "escape_chance": 0.15,
