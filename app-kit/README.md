@@ -47,7 +47,7 @@ Sometimes the fox gets away.
 | Command | Who | What it does |
 | --- | --- | --- |
 | `!hunt` | everyone | go hunting (60 s cooldown each) |
-| `!foxes` | everyone | your points and how many fox types you've found |
+| `!foxes` | everyone | shows your points |
 | `!top` | everyone | flashes the leaderboard on screen |
 | `!foxstorm` | mods | 60 s of double points with no cooldowns |
 | `!givefox name 50` | mods | give someone points |
