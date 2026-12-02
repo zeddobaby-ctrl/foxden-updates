@@ -1,16 +1,16 @@
 {
-  "version": "0.2.12.9",
+  "version": "0.2.13.0",
   "notes": [
-    "Updates now come from the new foxden-updates repository, so future updates need no manual steps",
-    "Version numbering is now 0.x.x.x",
-    "The app closes itself after installing an update; reopen it to use the new version",
-    "Restore previous version now picks the newest backup by date"
+    "New AI Overlays page: describe an overlay and add your own art, and Claude builds it",
+    "Revise an overlay with a one-line change, undo, preview it, and add it to OBS in one click",
+    "AI overlays also show up in Themes and Scene Builder",
+    "Needs a Claude API key and a one-time 'pip install anthropic' (the rest of the app works without it)"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/5ed23d7a32da62bc47d5e012e842b6db3cf47edb/switcher.pyw",
-      "sha256": "3778f689f199a401a5481c2d3d94d4aa016e19801a04ac0a51a2c1b6c19c9f40"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/915fd4341c1277593dc116a93215c9903a3ef735/switcher.pyw",
+      "sha256": "b7f3e1fe1c20c291cb2aa33e9f47c366e9785f32dda79b93f73b386100f2b702"
     }
   ]
 }

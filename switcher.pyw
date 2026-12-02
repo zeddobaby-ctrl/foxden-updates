@@ -2,7 +2,7 @@
 
 Pages: Dashboard, Scene Switcher (filter + multi-select), Scene Builder (canvas layout
 designer, v2.1), Themes (one theme per
-scene), Stream Apps (FoxDen App Kit chat games and overlays), Settings. Reads and writes the same config.json as switcher.py.
+scene), AI Overlays, Stream Apps (FoxDen App Kit chat games and overlays), Settings. Reads and writes the same config.json as switcher.py.
 
 - Talks to OBS over its built-in WebSocket server (OBS 28 or newer).
 - Does not run at startup and does not schedule anything; it only runs while open.
@@ -30,10 +30,12 @@ import subprocess
 import sys
 import threading
 import time
+import base64
+import re
+import webbrowser
 import tkinter as tk
 import tkinter.font as tkfont
-import webbrowser
-from tkinter import colorchooser, messagebox
+from tkinter import colorchooser, filedialog, messagebox
 
 try:
     import customtkinter as ctk
@@ -50,6 +52,11 @@ try:  # optional: hide in the system tray instead of the taskbar
     from PIL import Image, ImageDraw
 except ImportError:
     pystray = None
+
+try:  # optional: AI overlay generator (pip install anthropic)
+    import anthropic
+except ImportError:
+    anthropic = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "config.json")
@@ -186,28 +193,28 @@ def _cred_api():
     return ctypes, CREDENTIAL, ctypes.windll.advapi32
 
 
-def cred_save(password):
+def cred_save(password, target=CRED_TARGET, user="obs"):
     try:
         ctypes, CREDENTIAL, adv = _cred_api()
         blob = password.encode("utf-16-le")
         buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
         cred = CREDENTIAL()
         cred.Type = 1                      # generic
-        cred.TargetName = CRED_TARGET
+        cred.TargetName = target
         cred.CredentialBlobSize = len(blob)
         cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
         cred.Persist = 2                   # this PC, this Windows user
-        cred.UserName = "obs"
+        cred.UserName = user
         return bool(adv.CredWriteW(ctypes.byref(cred), 0))
     except Exception:
         return False
 
 
-def cred_load():
+def cred_load(target=CRED_TARGET):
     try:
         ctypes, CREDENTIAL, adv = _cred_api()
         ptr = ctypes.POINTER(CREDENTIAL)()
-        if not adv.CredReadW(CRED_TARGET, 1, 0, ctypes.byref(ptr)):
+        if not adv.CredReadW(target, 1, 0, ctypes.byref(ptr)):
             return None
         try:
             c = ptr.contents
@@ -219,10 +226,10 @@ def cred_load():
         return None
 
 
-def cred_clear():
+def cred_clear(target=CRED_TARGET):
     try:
         ctypes, CREDENTIAL, adv = _cred_api()
-        adv.CredDeleteW(CRED_TARGET, 1, 0)
+        adv.CredDeleteW(target, 1, 0)
     except Exception:
         pass
 
@@ -323,6 +330,189 @@ def refresh_page_url(settings, url, title, up_next, accent, font):
         return url
     minutes = parse_qs(urlsplit(url).query).get("minutes", ["0"])[0]
     return build_page_url(settings, page_name, title, up_next, accent, font, minutes)
+
+
+# -- AI overlay generator: a prompt (and optionally your art) in, an OBS-ready HTML page out -----------
+
+AI_CRED_TARGET = "FoxDenSwitcher/Claude"
+AI_MODEL = "claude-opus-5-5"
+CUSTOM_DIR = "overlays/custom"          # generated pages live here, next to the app
+MAX_ART_FILES = 4
+MAX_ART_BYTES = 5 * 1024 * 1024         # per image; the API takes up to 5 MB each
+ART_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".gif": "image/gif", ".webp": "image/webp"}
+
+# What the page is for. "background" pages go under everything else in the scene.
+OVERLAY_KINDS = {
+    "Transparent overlay (sits on top of the game)": {
+        "background": False,
+        "brief": "A transparent 1920x1080 overlay that sits on top of gameplay. The page background must be "
+                 "fully transparent. Keep the centre of the screen clear; decorate edges and corners only.",
+    },
+    "Full-screen background": {
+        "background": True,
+        "brief": "An opaque, animated 1920x1080 background for a talking or chill scene. It sits under the "
+                 "webcam and other sources, so keep it calm and leave room for a camera in the middle.",
+    },
+    "Starting Soon / BRB screen": {
+        "background": True,
+        "brief": "An opaque 1920x1080 Starting Soon or Be Right Back screen with the title large, the "
+                 "'next' line under it, an optional countdown and the social handles.",
+    },
+    "Webcam frame": {
+        "background": False,
+        "brief": "A transparent 1920x1080 page with a decorative frame around a webcam area. Put the frame "
+                 "in the bottom-right corner, about 480x270 inside, and keep everything else transparent.",
+    },
+    "Lower third / name banner": {
+        "background": False,
+        "brief": "A transparent 1920x1080 page with an animated lower-third banner near the bottom-left "
+                 "showing the title and the social handles. Everything else transparent.",
+    },
+}
+
+AI_SYSTEM_PROMPT = """You design animated stream overlays for FoxDen, a Twitch and TikTok streaming brand.
+Each overlay is one self-contained HTML file that OBS loads as a 1920x1080 Browser source.
+
+Brand: the wordmark is "FoxDen" (one word). Default accent FoxDen Orange #FF8C00 on Den Black #0B0B0D.
+Mood accents: Chill Violet #7B68EE, Neon Pink #FF3CAC, Night Blue #6C8CFF. The voice is relaxed and cheeky.
+
+Technical rules for every page:
+- One HTML document: inline <style> and <script> only. No external scripts, images or network requests,
+  except fonts from fonts.googleapis.com / fonts.gstatic.com. Draw with CSS, SVG and canvas.
+- Size the page to exactly 1920x1080 with no scrollbars (html, body: margin 0, overflow hidden).
+- Read the theme from the URL query string with URLSearchParams and fall back to sensible defaults:
+  title (main text), next (secondary line), accent (hex without '#', default FF8C00), font (font family
+  name; load it from Google Fonts if given), minutes (countdown length, 0 or missing = no countdown),
+  twitch and tiktok (handles; show them only when present). Use the accent everywhere the main colour goes,
+  as a CSS variable.
+- Animations loop smoothly forever, run at 60fps with transforms/opacity, and stay subtle enough to watch
+  for hours. Respect the layout brief so the overlay never covers what the viewer needs to see.
+- Text must be readable on stream: bold, high contrast, never smaller than 28px for the title.
+- If the user's reference art is attached, match its palette, shapes, line style and mood. If asset files
+  are listed, show them with <img src="assets/FILENAME"> (relative path, exactly as given).
+
+Reply with the finished HTML document only, starting with <!DOCTYPE html>. No explanation, no markdown fences."""
+
+_ALLOWED_URL = re.compile(r"https?://(fonts\.googleapis\.com|fonts\.gstatic\.com)(/|$)", re.I)
+
+
+def load_custom_overlays(cfg):
+    """Make saved AI overlays show up everywhere built-in pages do (Themes, Scene Builder, Create in OBS)."""
+    for item in cfg.get("custom_overlays", []):
+        name, rel = item.get("name"), item.get("file")
+        if not name or not rel:
+            continue
+        PAGES[name] = rel
+        if item.get("background"):
+            BACKGROUND_PAGES.add(name)
+        else:
+            BACKGROUND_PAGES.discard(name)
+
+
+def overlay_slug(name):
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+    return (slug or "overlay")[:48]
+
+
+def extract_html(text):
+    """Pull the HTML document out of the model's reply, even if it wrapped it in a code fence."""
+    text = text.strip()
+    fence = re.search(r"```(?:html)?\s*(.*?)```", text, re.S | re.I)
+    if fence and "<html" in fence.group(1).lower():
+        text = fence.group(1).strip()
+    start = text.lower().find("<!doctype html")
+    if start < 0:
+        start = text.lower().find("<html")
+    end = text.lower().rfind("</html>")
+    if start < 0 or end < 0:
+        raise ValueError("The reply did not contain a complete HTML page. Try again.")
+    return text[start:end + len("</html>")] + "\n"
+
+
+def external_urls(html):
+    """Any http(s) link in the page that is not Google Fonts. Overlays should not phone home."""
+    found = set(re.findall(r"https?://[^\s\"'<>)]+", html))
+    return sorted(u for u in found if not _ALLOWED_URL.match(u) and not u.startswith("http://www.w3.org/"))
+
+
+def read_art(paths):
+    """Check and load reference images. Returns [(filename, media_type, base64 text)]."""
+    if len(paths) > MAX_ART_FILES:
+        raise ValueError("Pick up to {} images.".format(MAX_ART_FILES))
+    out = []
+    for path in paths:
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in ART_TYPES:
+            raise ValueError("{} is not a PNG, JPG, GIF or WEBP image.".format(os.path.basename(path)))
+        if os.path.getsize(path) > MAX_ART_BYTES:
+            raise ValueError("{} is over 5 MB. Use a smaller copy.".format(os.path.basename(path)))
+        with open(path, "rb") as f:
+            out.append((os.path.basename(path), ART_TYPES[ext], base64.standard_b64encode(f.read()).decode("ascii")))
+    return out
+
+
+def build_overlay_request(prompt, kind, art=(), asset_names=(), previous_html=None, change=""):
+    """The user message for one generation: art first, then the brief. Pure, so it can be tested offline."""
+    content = []
+    for filename, media_type, data in art:
+        content.append({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+    lines = ["Overlay type: {}".format(kind), "Layout brief: {}".format(OVERLAY_KINDS[kind]["brief"]), "",
+             "What I want: {}".format(prompt.strip() or "(no extra notes, use the brand)")]
+    if art:
+        lines.append("The attached image(s) are my art: use them as the style reference.")
+    if asset_names:
+        lines.append("Asset files you can show in the page: {}".format(", ".join("assets/" + n for n in asset_names)))
+    if previous_html:
+        lines += ["", "Here is the current version of the page:", previous_html, "",
+                  "Change it like this, and keep everything else the same: {}".format(change.strip())]
+    content.append({"type": "text", "text": "\n".join(lines)})
+    return [{"role": "user", "content": content}]
+
+
+def generate_overlay_html(api_key, messages, on_progress=None):
+    """Ask Claude for the page. Streams so long pages don't time out; on_progress(chars) reports progress.
+    Runs on a worker thread: never touch Tk from here."""
+    if anthropic is None:
+        raise RuntimeError("The AI overlay generator needs the anthropic package.\n\n"
+                           "Open a command window and run:\npip install anthropic")
+    client = anthropic.Anthropic(api_key=api_key or None, timeout=600)
+    kwargs = dict(model=AI_MODEL, max_tokens=64000, system=AI_SYSTEM_PROMPT, messages=messages,
+                  thinking={"type": "adaptive"}, output_config={"effort": "high"})
+    try:  # if a request is declined, let the API retry it on another model instead of failing
+        stream_cm = client.beta.messages.stream(betas=["server-side-fallback-2026-07-01"],
+                                                fallbacks="default", **kwargs)
+    except TypeError:  # older anthropic package without the fallbacks option
+        stream_cm = client.messages.stream(**kwargs)
+    chars = 0
+    with stream_cm as stream:
+        for text in stream.text_stream:
+            chars += len(text)
+            if on_progress:
+                on_progress(chars)
+        message = stream.get_final_message()
+    if message.stop_reason == "refusal":
+        raise RuntimeError("Claude declined this request. Try describing the overlay differently.")
+    if message.stop_reason == "max_tokens":
+        raise RuntimeError("The page came out too long and was cut off. Ask for something a bit simpler.")
+    text = "".join(b.text for b in message.content if getattr(b, "type", "") == "text")
+    return extract_html(text)
+
+
+def ai_error_text(exc):
+    """A plain-English message for API errors."""
+    if anthropic is not None:
+        if isinstance(exc, anthropic.AuthenticationError):
+            return "The Claude API key was not accepted. Check it on the AI Overlays page."
+        if isinstance(exc, anthropic.PermissionDeniedError):
+            return "This API key is not allowed to use {}. Check your Claude Console account.".format(AI_MODEL)
+        if isinstance(exc, anthropic.RateLimitError):
+            return "Too many requests right now (or no credit left). Wait a minute, or check billing in the Claude Console."
+        if isinstance(exc, anthropic.APIStatusError):
+            return "Claude API error {}: {}".format(exc.status_code, getattr(exc, "message", exc))
+        if isinstance(exc, anthropic.APIConnectionError):
+            return "Could not reach the Claude API. Check the internet connection."
+    return str(exc)
 
 
 def new_theme(scene, accent="#FF8C00"):
@@ -1439,7 +1629,8 @@ class ThemesPage(ctk.CTkFrame):
         self.minutes_var = tk.StringVar(value="10")
 
         def page_widget(holder):
-            make_combo(holder, self.page_var, ["(none)"] + list(PAGES), width=170).pack(side="left")
+            self.page_combo = make_combo(holder, self.page_var, ["(none)"] + list(PAGES), width=170)
+            self.page_combo.pack(side="left")
             make_label(holder, "  Minutes", color=MUTED, size=12).pack(side="left")
             make_entry(holder, self.minutes_var, width=60).pack(side="left", padx=(4, 8))
             make_button(holder, "Fill link", self.fill_animated_link, width=90).pack(side="left")
@@ -1953,7 +2144,8 @@ class BuilderPage(ctk.CTkFrame):
         arow2 = ctk.CTkFrame(add, fg_color="transparent")
         arow2.pack(fill="x", padx=14, pady=(0, 12))
         make_label(arow2, "Add animated page", color=MUTED).pack(side="left", padx=(0, 8))
-        make_combo(arow2, self.page_var, list(PAGES), width=240).pack(side="left")
+        self.page_combo = make_combo(arow2, self.page_var, list(PAGES), width=240)
+        self.page_combo.pack(side="left")
         make_button(arow2, "Add", self.add_page, width=70).pack(side="left", padx=8)
 
         go = ctk.CTkFrame(host, fg_color="transparent")
@@ -2829,6 +3021,417 @@ class ReactionsPage(ctk.CTkFrame):
         self.push(self.url("hide"), "Reaction hidden.")
 
 
+class OverlayStudioPage(ctk.CTkFrame):
+    """AI Overlays: describe an overlay (and add your art), Claude builds the page, add it to OBS."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.art_paths = []
+        self._job = None            # ("ok", html) / ("err", text) when the worker thread finishes
+        self._chars = 0
+        self._pending = None        # what to do with the result: ("new", name, kind, assets) or ("revise", name)
+        self.key_var = tk.StringVar()
+        self.name_var = tk.StringVar()
+        self.kind_var = tk.StringVar(value=list(OVERLAY_KINDS)[0])
+        self.embed_var = tk.BooleanVar(value=False)
+        self.pick_var = tk.StringVar()
+        self.change_var = tk.StringVar()
+        self.scene_var = tk.StringVar()
+
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)
+        host.pack(fill="both", expand=True)
+        page_header(host, "AI Overlays", "Describe an overlay, add your art if you like, and Claude builds it.").pack(
+            fill="x", padx=24, pady=(20, 10))
+
+        c0 = make_card(host)
+        c0.pack(fill="x", padx=24, pady=6)
+        make_label(c0, "Claude API key", bold=True).pack(anchor="w", padx=14, pady=(12, 2))
+        make_label(c0, "From console.anthropic.com (API keys). Kept in Windows Credential Manager, never in "
+                       "config.json. Each overlay costs a few cents of API credit.", color=MUTED, size=12).pack(
+            anchor="w", padx=14)
+        row = ctk.CTkFrame(c0, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(6, 4))
+        make_entry(row, self.key_var, width=340, show="*", placeholder="sk-ant-...").pack(side="left")
+        make_button(row, "Save key", self.save_key, kind="primary", width=100).pack(side="left", padx=8)
+        make_button(row, "Forget key", self.forget_key, width=100).pack(side="left")
+        self.key_status = make_label(c0, "", size=12, color=MUTED)
+        self.key_status.pack(anchor="w", padx=14, pady=(0, 12))
+
+        c1 = make_card(host)
+        c1.pack(fill="x", padx=24, pady=6)
+        make_label(c1, "1. Name and type", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        row = ctk.CTkFrame(c1, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(0, 12))
+        make_entry(row, self.name_var, width=240, placeholder="War Thunder night ops").pack(side="left")
+        make_combo(row, self.kind_var, list(OVERLAY_KINDS), width=330).pack(side="left", padx=8)
+
+        c2 = make_card(host)
+        c2.pack(fill="x", padx=24, pady=6)
+        make_label(c2, "2. Describe it", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        self.prompt_box = ctk.CTkTextbox(c2, height=110, fg_color=CARD2, border_color=BORDER, border_width=1,
+                                         text_color=TEXT, corner_radius=8, wrap="word")
+        self.prompt_box.pack(fill="x", padx=14, pady=(0, 4))
+        make_label(c2, "e.g. 'Military radar sweep in the corners, green phosphor glow, my handles bottom left'",
+                   color=MUTED, size=12).pack(anchor="w", padx=14, pady=(0, 12))
+
+        c3 = make_card(host)
+        c3.pack(fill="x", padx=24, pady=6)
+        make_label(c3, "3. Your art (optional, up to {})".format(MAX_ART_FILES), bold=True).pack(
+            anchor="w", padx=14, pady=(12, 4))
+        row = ctk.CTkFrame(c3, fg_color="transparent")
+        row.pack(fill="x", padx=14)
+        make_button(row, "Add art...", self.add_art, width=110).pack(side="left")
+        make_button(row, "Clear", self.clear_art, kind="ghost", width=70).pack(side="left", padx=8)
+        self.art_label = make_label(row, "No art: the FoxDen brand is used.", color=MUTED, size=12)
+        self.art_label.pack(side="left", padx=4)
+        ctk.CTkCheckBox(c3, text="Also put my art inside the overlay (otherwise it is only a style reference)",
+                        variable=self.embed_var, fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=TEXT,
+                        checkbox_width=18, checkbox_height=18).pack(anchor="w", padx=14, pady=(8, 12))
+
+        row = ctk.CTkFrame(host, fg_color="transparent")
+        row.pack(fill="x", padx=24, pady=(10, 4))
+        self.gen_btn = make_button(row, "Generate overlay", self.generate, kind="primary", width=200, height=42)
+        self.gen_btn.pack(side="left")
+        self.status = make_label(row, "", size=12, color=MUTED)
+        self.status.pack(side="left", padx=12)
+
+        c4 = make_card(host)
+        c4.pack(fill="x", padx=24, pady=(14, 6))
+        make_label(c4, "Your AI overlays", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        row = ctk.CTkFrame(c4, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(0, 6))
+        self.pick_combo = make_combo(row, self.pick_var, [], width=260)
+        self.pick_combo.pack(side="left")
+        make_button(row, "Preview in browser", self.preview, width=150).pack(side="left", padx=8)
+        self.undo_btn = make_button(row, "Undo last change", self.undo, width=140)
+        self.undo_btn.pack(side="left")
+        make_button(row, "Delete", self.delete, kind="danger", width=80).pack(side="left", padx=8)
+        row = ctk.CTkFrame(c4, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=6)
+        make_entry(row, self.change_var, width=420, placeholder="Change it: e.g. slower embers, bigger title").pack(
+            side="left")
+        self.revise_btn = make_button(row, "Revise", self.revise, width=90)
+        self.revise_btn.pack(side="left", padx=8)
+        row = ctk.CTkFrame(c4, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(6, 4))
+        make_label(row, "OBS scene", size=12, color=MUTED).pack(side="left", padx=(0, 8))
+        self.scene_combo = make_combo(row, self.scene_var, [], width=220)
+        self.scene_combo.pack(side="left")
+        make_button(row, "Add to OBS / update", self.add_to_obs, kind="primary", width=170).pack(side="left", padx=8)
+        make_label(c4, "Saved overlays also appear in Themes and Scene Builder page lists. The title, colour and "
+                       "font come from that scene's theme.", color=MUTED, size=12).pack(anchor="w", padx=14, pady=(2, 12))
+        self.refresh()
+
+    # -- helpers -----------------------------------------------------------------
+
+    def api_key(self):
+        return self.key_var.get().strip() or cred_load(AI_CRED_TARGET) or os.environ.get("ANTHROPIC_API_KEY", "")
+
+    def items(self):
+        return self.app.cfg.setdefault("custom_overlays", [])
+
+    def item(self, name):
+        return next((i for i in self.items() if i.get("name") == name), None)
+
+    def path_of(self, item):
+        return os.path.join(PAGES_DIR, item["file"])
+
+    def refresh(self):
+        names = [i["name"] for i in self.items()]
+        self.pick_combo.configure(values=names or [""])
+        if self.pick_var.get() not in names:
+            self.pick_var.set(names[-1] if names else "")
+        scenes = self.app.session.scenes
+        self.scene_combo.configure(values=scenes or [""])
+        if not self.scene_var.get() and scenes:
+            self.scene_var.set(self.app.session.active_scene or scenes[0])
+        if anthropic is None:
+            self.key_status.configure(text="Needs the anthropic package: run  pip install anthropic", text_color=AMBER)
+        elif cred_load(AI_CRED_TARGET):
+            self.key_status.configure(text="Key saved on this PC.", text_color=GREEN)
+        elif os.environ.get("ANTHROPIC_API_KEY"):
+            self.key_status.configure(text="Using the ANTHROPIC_API_KEY environment variable.", text_color=GREEN)
+        else:
+            self.key_status.configure(text="No key saved yet.", text_color=MUTED)
+        busy = self._pending is not None
+        for button in (self.gen_btn, self.revise_btn):
+            button.configure(state="disabled" if busy else "normal")
+        item = self.item(self.pick_var.get())
+        has_prev = bool(item) and os.path.exists(self.path_of(item) + ".prev")
+        self.undo_btn.configure(state="normal" if has_prev else "disabled")
+
+    def pages_changed(self):
+        """New or removed overlays: update the page lists on other pages without a restart."""
+        load_custom_overlays(self.app.cfg)
+        themes, builder = self.app.pages.get("Themes"), self.app.pages.get("Scene Builder")
+        if themes is not None and hasattr(themes, "page_combo"):
+            themes.page_combo.configure(values=["(none)"] + list(PAGES))
+        if builder is not None and hasattr(builder, "page_combo"):
+            builder.page_combo.configure(values=list(PAGES))
+        self.refresh()
+
+    def save_key(self):
+        key = self.key_var.get().strip()
+        if not key.startswith("sk-ant-"):
+            messagebox.showwarning("API key", "That does not look like a Claude API key (they start with sk-ant-).")
+            return
+        if cred_save(key, AI_CRED_TARGET, "claude"):
+            self.key_var.set("")
+            self.app.flash("Claude API key saved.", GREEN)
+        else:
+            messagebox.showwarning("API key", "Could not save to Windows Credential Manager. The key will be "
+                                              "used until you close the app.")
+        self.refresh()
+
+    def forget_key(self):
+        cred_clear(AI_CRED_TARGET)
+        self.key_var.set("")
+        self.refresh()
+        self.app.flash("Claude API key removed from this PC.", AMBER)
+
+    def add_art(self):
+        paths = filedialog.askopenfilenames(
+            title="Pick your art", filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.webp")])
+        if not paths:
+            return
+        self.art_paths = (self.art_paths + list(paths))[:MAX_ART_FILES]
+        self.art_label.configure(text=", ".join(os.path.basename(p) for p in self.art_paths), text_color=TEXT)
+
+    def clear_art(self):
+        self.art_paths = []
+        self.art_label.configure(text="No art: the FoxDen brand is used.", text_color=MUTED)
+
+    # -- generate / revise -------------------------------------------------------
+
+    def start(self, messages, pending, label):
+        key = self.api_key()
+        if anthropic is None:
+            messagebox.showinfo("One more package", "The AI generator needs the anthropic package.\n\n"
+                                                    "Open a command window and run:\npip install anthropic")
+            return
+        if not key:
+            messagebox.showinfo("API key", "Paste your Claude API key at the top of this page first.")
+            return
+        self._job, self._chars, self._pending = None, 0, pending
+
+        def progress(n):
+            self._chars = n
+
+        def work():
+            try:
+                self._job = ("ok", generate_overlay_html(key, messages, progress))
+            except Exception as exc:
+                self._job = ("err", ai_error_text(exc))
+        threading.Thread(target=work, daemon=True).start()
+        self.status.configure(text=label, text_color=AMBER)
+        self.refresh()
+        self.after(500, self.poll)
+
+    def poll(self):
+        if self._job is None:
+            text = "Designing..." if self._chars == 0 else "Writing the page... {:,} characters".format(self._chars)
+            self.status.configure(text=text, text_color=AMBER)
+            self.after(500, self.poll)
+            return
+        status, value = self._job
+        pending, self._pending = self._pending, None
+        if status == "err":
+            self.status.configure(text="Failed.", text_color=RED)
+            messagebox.showwarning("Overlay not made", value)
+            self.refresh()
+            return
+        try:
+            name = self.save_result(pending, value)
+        except Exception as exc:
+            self.status.configure(text="Could not save.", text_color=RED)
+            messagebox.showwarning("Overlay not saved", str(exc))
+            self.refresh()
+            return
+        urls = external_urls(value)
+        self.status.configure(text="Saved '{}'.".format(name), text_color=GREEN)
+        self.pages_changed()
+        self.pick_var.set(name)
+        self.refresh()
+        if urls:
+            messagebox.showwarning("Check this overlay",
+                                   "The page links to outside addresses, which overlays should not need:\n\n"
+                                   + "\n".join(urls[:8]) + "\n\nPreview it before adding it to OBS, or click Revise "
+                                   "and ask it to remove them.")
+        self.preview()
+
+    def save_result(self, pending, html):
+        if pending[0] == "revise":
+            item = self.item(pending[1])
+            path = self.path_of(item)
+            if os.path.exists(path):
+                shutil.copy2(path, path + ".prev")
+            atomic_write_text(path, html)
+            return item["name"]
+        _, name, kind, assets = pending
+        os.makedirs(os.path.join(PAGES_DIR, CUSTOM_DIR, "assets"), exist_ok=True)
+        rel = "{}/{}.html".format(CUSTOM_DIR, overlay_slug(name))
+        atomic_write_text(os.path.join(PAGES_DIR, rel), html)
+        for src, dest in assets:
+            shutil.copy2(src, os.path.join(PAGES_DIR, CUSTOM_DIR, "assets", dest))
+        items = [i for i in self.items() if i.get("name") != name]
+        items.append({"name": name, "file": rel, "kind": kind,
+                      "background": OVERLAY_KINDS[kind]["background"],
+                      "created": time.strftime("%Y-%m-%d %H:%M")})
+        self.app.cfg["custom_overlays"] = items
+        save_config(self.app.cfg)
+        return name
+
+    def generate(self):
+        name = self.name_var.get().strip()
+        kind = self.kind_var.get()
+        prompt = self.prompt_box.get("1.0", "end").strip()
+        if not name:
+            messagebox.showinfo("Name it", "Give the overlay a name first.")
+            return
+        if name in PAGES and not self.item(name):
+            messagebox.showinfo("Name in use", "'{}' is a built-in page. Pick another name.".format(name))
+            return
+        clash = next((i for i in self.items() if i["name"] != name
+                      and i["file"].endswith("/" + overlay_slug(name) + ".html")), None)
+        if clash:
+            messagebox.showinfo("Name in use", "That name saves over '{}'. Pick another name.".format(clash["name"]))
+            return
+        if self.item(name) and not messagebox.askyesno("Replace?", "'{}' already exists. Replace it?".format(name)):
+            return
+        if kind not in OVERLAY_KINDS:
+            messagebox.showinfo("Pick a type", "Choose what kind of overlay this is.")
+            return
+        if not prompt and not self.art_paths:
+            messagebox.showinfo("Describe it", "Describe the overlay, or add some art, first.")
+            return
+        try:
+            art = read_art(self.art_paths)
+        except (OSError, ValueError) as exc:
+            messagebox.showwarning("Art problem", str(exc))
+            return
+        assets = []
+        if self.embed_var.get():
+            slug = overlay_slug(name)
+            assets = [(p, "{}_{}{}".format(slug, n + 1, os.path.splitext(p)[1].lower()))
+                      for n, p in enumerate(self.art_paths)]
+        messages = build_overlay_request(prompt, kind, art, [d for _, d in assets])
+        self.start(messages, ("new", name, kind, assets), "Sending to Claude...")
+
+    def revise(self):
+        item = self.item(self.pick_var.get())
+        change = self.change_var.get().strip()
+        if not item:
+            messagebox.showinfo("Pick one", "Pick one of your AI overlays first.")
+            return
+        if not change:
+            messagebox.showinfo("What to change", "Type what to change in the box next to Revise.")
+            return
+        try:
+            with open(self.path_of(item), "r", encoding="utf-8") as f:
+                current = f.read()
+        except OSError as exc:
+            messagebox.showwarning("Missing file", str(exc))
+            return
+        kind = item.get("kind") if item.get("kind") in OVERLAY_KINDS else list(OVERLAY_KINDS)[0]
+        messages = build_overlay_request("", kind, previous_html=current, change=change)
+        self.start(messages, ("revise", item["name"]), "Sending the change to Claude...")
+        self.change_var.set("")
+
+    def undo(self):
+        item = self.item(self.pick_var.get())
+        if not item:
+            return
+        path = self.path_of(item)
+        if not os.path.exists(path + ".prev"):
+            return
+        os.replace(path + ".prev", path)
+        self.app.flash("Went back to the previous version of '{}'.".format(item["name"]), GREEN)
+        self.refresh()
+        self.refresh_in_obs(item["name"])
+
+    def delete(self):
+        item = self.item(self.pick_var.get())
+        if not item or not messagebox.askyesno(
+                "Delete", "Delete '{}' from this app? Any OBS source using it is left alone.".format(item["name"])):
+            return
+        for path in (self.path_of(item), self.path_of(item) + ".prev"):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        self.app.cfg["custom_overlays"] = [i for i in self.items() if i is not item]
+        save_config(self.app.cfg)
+        PAGES.pop(item["name"], None)
+        BACKGROUND_PAGES.discard(item["name"])
+        self.pick_var.set("")
+        self.pages_changed()
+
+    # -- preview and OBS -----------------------------------------------------------
+
+    def url_for(self, name, scene=""):
+        theme = theme_for_scene(self.app.cfg, scene) if scene else None
+        theme = theme or {}
+        return build_page_url(self.app.cfg["settings"], name, theme.get("title") or "FOX HUNT",
+                              theme.get("name", ""), theme.get("accent_color") or "#FF8C00",
+                              theme.get("font", ""), "0")
+
+    def preview(self):
+        name = self.pick_var.get()
+        if not self.item(name):
+            return
+        webbrowser.open(self.url_for(name, self.scene_var.get().strip()))
+
+    def refresh_in_obs(self, name):
+        session = self.app.session
+        if session.connected and "browser" in session.kinds.get(name, ""):
+            try:
+                session.client.press_input_properties_button(name, "refreshnocache")
+            except Exception:
+                pass
+
+    def add_to_obs(self):
+        app = self.app
+        name = self.pick_var.get()
+        item = self.item(name)
+        if not item:
+            messagebox.showinfo("Pick one", "Pick one of your AI overlays first.")
+            return
+        if not app.need_connection():
+            return
+        scene = self.scene_var.get().strip()
+        if not scene:
+            messagebox.showinfo("Pick a scene", "Choose the OBS scene to add it to.")
+            return
+        url = self.url_for(name, scene)
+        client = app.session.client
+        try:
+            existing = {i["inputName"]: i["inputKind"] for i in client.get_input_list().inputs}
+            if name in existing:
+                if "browser" not in existing[name]:
+                    messagebox.showwarning("Name in use", "'{}' already exists in OBS and is not a browser source.".format(name))
+                    return
+                client.set_input_settings(name, {"url": url}, True)
+                client.press_input_properties_button(name, "refreshnocache")
+                app.flash("Updated '{}' in OBS.".format(name), GREEN)
+                return
+            if not messagebox.askyesno(
+                    "Add to OBS",
+                    "Add a Browser source named '{}' to the OBS scene '{}'?\n\nIt will sit {} of that scene's other "
+                    "sources. Nothing else in OBS is changed.".format(
+                        name, scene, "underneath all" if item.get("background") else "on top")):
+                return
+            made = client.create_input(scene, name, "browser_source",
+                                       {"url": url, "width": 1920, "height": 1080, "is_local_file": False}, True)
+            if item.get("background"):
+                client.set_scene_item_index(scene, made.scene_item_id, 0)
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return
+        app.session.refresh()
+        app.flash("Added '{}' to '{}'.".format(name, scene), GREEN)
+
+
 class AppsPage(ctk.CTkFrame):
     """Stream apps from the FoxDen App Kit: chat games and overlays that run next to this app.
 
@@ -3596,6 +4199,7 @@ class App(ctk.CTk):
         super().__init__()
         ctk.set_appearance_mode("dark")
         self.cfg = cfg
+        load_custom_overlays(cfg)
         self.session = Session(cfg)
         self.events = queue.Queue()   # "show" / "quit" from the tray or a second launch
         self.tray = None
@@ -3629,6 +4233,7 @@ class App(ctk.CTk):
             "Scene Builder": BuilderPage(self.container, self),
             "Themes": ThemesPage(self.container, self),
             "Reactions": ReactionsPage(self.container, self),
+            "AI Overlays": OverlayStudioPage(self.container, self),
             "Stream Apps": AppsPage(self.container, self),
             "Settings": SettingsPage(self.container, self),
         }
@@ -3678,7 +4283,7 @@ class App(ctk.CTk):
         side.grid(row=1, column=0, sticky="ns")
         side.grid_propagate(False)
         self.nav_buttons = {}
-        for name in ("Starting Soon", "Dashboard", "Scene Switcher", "Scene Builder", "Themes", "Reactions", "Stream Apps", "Settings"):
+        for name in ("Starting Soon", "Dashboard", "Scene Switcher", "Scene Builder", "Themes", "Reactions", "AI Overlays", "Stream Apps", "Settings"):
             button = ctk.CTkButton(
                 side, text=name, anchor="w", height=42, corner_radius=8, fg_color="transparent",
                 hover_color=CARD2, text_color=TEXT, font=ctk.CTkFont(size=14),
