@@ -1,0 +1,40 @@
+/* FoxDen look for overlays. Transparent page so OBS shows only your widgets. */
+@import url("https://fonts.googleapis.com/css2?family=Lilita+One&family=Nunito:wght@600;800&display=swap");
+
+:root {
+  --fox: #ff8c00;
+  --fox-deep: #e0601a;
+  --cream: #fff4e6;
+  --night: #1b1410;
+  --panel: rgba(27, 20, 16, 0.82);
+  --gold: #ffd24a;
+  --rare: #58b4ff;
+  --epic: #c27bff;
+  --legend: #ffd24a;
+  --display: "Lilita One", "Arial Black", sans-serif;
+  --body: "Nunito", "Segoe UI", sans-serif;
+}
+
+html, body { margin: 0; background: transparent; overflow: hidden; }
+body { font-family: var(--body); color: var(--cream); }
+
+.fox-panel {
+  background: var(--panel);
+  border: 3px solid var(--fox);
+  border-radius: 18px;
+  box-shadow: 0 8px 28px rgba(0,0,0,.45);
+  padding: 14px 18px;
+}
+.fox-title {
+  font-family: var(--display);
+  color: var(--fox);
+  letter-spacing: .5px;
+  text-shadow: 0 3px 0 rgba(0,0,0,.35);
+}
+.fox-pop { animation: foxPop .45s cubic-bezier(.2,1.6,.4,1) both; }
+.fox-out { animation: foxOut .35s ease-in both; }
+@keyframes foxPop { from { transform: scale(.4) translateY(30px); opacity: 0 } to { transform: none; opacity: 1 } }
+@keyframes foxOut { to { transform: scale(.8) translateY(-20px); opacity: 0 } }
+
+/* Hidden when the kit isn't running, so a dead overlay never shows on stream. */
+html.foxkit-offline .fox-hide-offline { display: none !important; }

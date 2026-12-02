@@ -2,7 +2,7 @@
 
 Pages: Dashboard, Scene Switcher (filter + multi-select), Scene Builder (canvas layout
 designer, v2.1), Themes (one theme per
-scene), Settings. Reads and writes the same config.json as switcher.py.
+scene), Stream Apps (FoxDen App Kit chat games and overlays), Settings. Reads and writes the same config.json as switcher.py.
 
 - Talks to OBS over its built-in WebSocket server (OBS 28 or newer).
 - Does not run at startup and does not schedule anything; it only runs while open.
@@ -26,10 +26,13 @@ import hashlib
 import shutil
 import urllib.request
 import socket
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
+import webbrowser
 from tkinter import colorchooser, messagebox
 
 try:
@@ -55,9 +58,11 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.12.9"
+VERSION = "0.2.15.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
+# FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
+APP_KIT_BASE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/app-kit/"
 
 # Look: dark, with the FoxDen orange accent (BetterTok-style dark cards and sidebar)
 BG = "#0b0b0d"
@@ -91,6 +96,8 @@ THEME_DEFAULTS = {
 }
 SETTINGS_DEFAULTS = {"update_url": "", "check_updates_on_start": False, "auto_update_check": True, "last_update_check": "", "apply_on_switch": True, "follow_obs": False, "twitch_name": "", "tiktok_name": "",
                      "remember_password": False}
+
+APP_KIT_DEFAULT_DIR = os.path.join(HERE, "app-kit")
 
 # Animated Starting Soon pages (HTML files in the starting_soon folder next to this app)
 PAGES_DIR = HERE
@@ -2822,6 +2829,372 @@ class ReactionsPage(ctk.CTkFrame):
         self.push(self.url("hide"), "Reaction hidden.")
 
 
+class AppsPage(ctk.CTkFrame):
+    """Stream apps from the FoxDen App Kit: chat games and overlays that run next to this app.
+
+    The kit is its own program (app-kit/foxkit.py). This page installs or updates it,
+    starts and stops it, lists its apps, and adds an app's overlay to OBS.
+    """
+
+    POLL_MS = 3000
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.proc = None
+        self.log_file = None
+        self.status = None          # last /api/status from the kit, or None when it isn't answering
+        self._status_sig = None
+        self._busy = False
+        self._result = None
+        self.dir_var = tk.StringVar(value=app.cfg["settings"].get("app_kit_dir") or APP_KIT_DEFAULT_DIR)
+
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)
+        host.pack(fill="both", expand=True)
+        page_header(host, "Stream Apps", "Chat games and overlays from the FoxDen App Kit.").pack(
+            fill="x", padx=24, pady=(20, 10))
+
+        kit = make_card(host)
+        kit.pack(fill="x", padx=24, pady=6)
+        make_label(kit, "App Kit", size=15, bold=True).pack(anchor="w", padx=16, pady=(14, 6))
+        row = ctk.CTkFrame(kit, fg_color="transparent")
+        row.pack(fill="x", padx=16)
+        make_label(row, "Folder", color=MUTED, width=60).pack(side="left")
+        make_entry(row, self.dir_var, width=420).pack(side="left", padx=(0, 10))
+        make_button(row, "Save", self.save_dir, width=70).pack(side="left")
+        brow = ctk.CTkFrame(kit, fg_color="transparent")
+        brow.pack(fill="x", padx=16, pady=(10, 4))
+        self.start_btn = make_button(brow, "Start apps", self.toggle_kit, kind="primary", width=130)
+        self.start_btn.pack(side="left")
+        self.install_btn = make_button(brow, "Install / update kit", self.install_kit, width=160)
+        self.install_btn.pack(side="left", padx=8)
+        make_button(brow, "Open dashboard", self.open_dashboard, width=140).pack(side="left")
+        make_button(brow, "New app", self.new_app, width=100).pack(side="left", padx=8)
+        self.kit_status = make_label(kit, "", size=12, color=MUTED, justify="left")
+        self.kit_status.pack(anchor="w", padx=16, pady=(6, 14))
+
+        self.apps_box = ctk.CTkFrame(host, fg_color="transparent")
+        self.apps_box.pack(fill="x", padx=24, pady=(6, 24))
+        self.after(self.POLL_MS, self.poll)
+
+    # -- paths -------------------------------------------------------------
+
+    def kit_dir(self):
+        return Path(self.dir_var.get().strip() or APP_KIT_DEFAULT_DIR)
+
+    def kit_port(self):
+        try:
+            with open(self.kit_dir() / "config.json", "r", encoding="utf-8") as f:
+                return int(json.load(f).get("port", 8765))
+        except Exception:
+            return 8765
+
+    def base_url(self):
+        return "http://127.0.0.1:{}".format(self.kit_port())
+
+    def save_dir(self):
+        self.app.cfg["settings"]["app_kit_dir"] = self.dir_var.get().strip()
+        self.app.save_cfg()
+        self.app.flash("Saved the App Kit folder.", GREEN)
+        self.refresh()
+
+    # -- start / stop ------------------------------------------------------
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def toggle_kit(self):
+        if self.running():
+            self.stop_kit()
+        else:
+            self.start_kit()
+        self.refresh()
+
+    def start_kit(self):
+        script = self.kit_dir() / "foxkit.py"
+        if not script.exists():
+            messagebox.showinfo("Install the kit first", "The App Kit isn't in that folder yet. Click "
+                                "'Install / update kit' first, or point the folder at where you put it.")
+            return
+        if self.status is not None:
+            self.app.flash("The App Kit is already running (started outside this app).", AMBER)
+            return
+        args = [sys.executable, str(script)]
+        channel = (self.app.cfg["settings"].get("twitch_name") or "").strip().lstrip("@#")
+        if channel:
+            args += ["--channel", channel.lower()]
+        (self.kit_dir() / "data").mkdir(exist_ok=True)
+        self.log_file = open(self.kit_dir() / "data" / "kit.log", "a", encoding="utf-8")
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            self.proc = subprocess.Popen(args, cwd=str(self.kit_dir()), stdout=self.log_file,
+                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                         creationflags=flags,
+                                         env=dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1"))
+        except Exception as exc:
+            messagebox.showerror("Could not start", "The App Kit didn't start:\n{}".format(exc))
+            return
+        self.app.flash("Starting stream apps...", GREEN)
+        if not channel:
+            self.app.flash("Apps started. Add your Twitch name in Settings so they can read chat.", AMBER, 8000)
+
+    def stop_kit(self):
+        if self.running():
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                self.proc.kill()
+        self.proc = None
+        if self.log_file:
+            self.log_file.close()
+            self.log_file = None
+        self.status = None
+
+    def restart_kit(self):
+        if self.running():
+            self.stop_kit()
+            self.after(800, self.start_kit)
+
+    # -- status polling (in a thread so the window never freezes) ----------
+
+    def poll(self):
+        if not self._busy and (self.running() or self.app.current_page == "Stream Apps"):
+            self._busy = True
+            url = self.base_url() + "/api/status"
+
+            def work():
+                try:
+                    with urllib.request.urlopen(url, timeout=2) as resp:
+                        self._result = ("ok", json.loads(resp.read().decode("utf-8")))
+                except Exception:
+                    self._result = ("down", None)
+            threading.Thread(target=work, daemon=True).start()
+            self.after(250, self.poll_result)
+        self.after(self.POLL_MS, self.poll)
+
+    def poll_result(self):
+        if self._result is None:
+            self.after(250, self.poll_result)
+            return
+        kind, data = self._result
+        self._result = None
+        self._busy = False
+        self.status = data if kind == "ok" else None
+        self.refresh()
+
+    # -- install / update --------------------------------------------------
+
+    def install_kit(self):
+        dest = self.kit_dir()
+        if not messagebox.askyesno("Install / update App Kit",
+                                   "Download the latest App Kit into:\n{}\n\nYour settings, points and any apps "
+                                   "you already have are kept. Only the kit's own files are replaced.".format(dest)):
+            return
+        self.install_btn.configure(state="disabled", text="Downloading...")
+        self._install = None
+
+        def work():
+            try:
+                self._install = ("ok", download_app_kit(dest))
+            except Exception as exc:
+                self._install = ("err", str(exc))
+        threading.Thread(target=work, daemon=True).start()
+        self.after(300, self.install_done)
+
+    def install_done(self):
+        if self._install is None:
+            self.after(300, self.install_done)
+            return
+        kind, info = self._install
+        self.install_btn.configure(state="normal", text="Install / update kit")
+        if kind == "err":
+            messagebox.showerror("Install failed", "Nothing was changed.\n\n{}".format(info))
+            return
+        self.app.flash("App Kit v{} installed ({} new app(s)).".format(info["version"], info["new_apps"]), GREEN, 8000)
+        self.restart_kit()
+        self.refresh()
+
+    # -- other buttons -----------------------------------------------------
+
+    def open_dashboard(self):
+        if self.status is None:
+            messagebox.showinfo("Not running", "Click 'Start apps' first.")
+            return
+        webbrowser.open(self.base_url() + "/")
+
+    def new_app(self):
+        if not (self.kit_dir() / "new_app.py").exists():
+            messagebox.showinfo("Install the kit first", "Click 'Install / update kit' first.")
+            return
+        dialog = ctk.CTkInputDialog(text="Name for the new app (for example: Tank Vote)", title="New app")
+        name = (dialog.get_input() or "").strip()
+        if not name:
+            return
+        app_id = "-".join("".join(c if c.isalnum() else " " for c in name.lower()).split())[:40]
+        if len(app_id) < 2:
+            messagebox.showinfo("New app", "Use at least two letters or numbers in the name.")
+            return
+        try:
+            out = subprocess.run([sys.executable, "new_app.py", app_id, name], cwd=str(self.kit_dir()),
+                                 capture_output=True, text=True, timeout=20,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception as exc:
+            messagebox.showerror("New app", str(exc))
+            return
+        if out.returncode != 0:
+            messagebox.showerror("New app", (out.stderr or out.stdout).strip())
+            return
+        self.app.flash("Made apps/{}. Edit it there, then restart the apps.".format(app_id), GREEN, 8000)
+        self.restart_kit()
+
+    def add_to_obs(self, item):
+        app = self.app
+        if not app.need_connection():
+            return
+        scene = app.session.active_scene
+        if not scene:
+            messagebox.showinfo("Pick a scene", "Switch OBS to the scene you want the overlay in, then try again.")
+            return
+        source = "App: {}".format(item["name"])
+        overlay = item.get("overlay") or {}
+        url = self.base_url() + overlay.get("url", "/apps/{}/".format(item["id"]))
+        client = app.session.client
+        try:
+            existing = {i["inputName"] for i in client.get_input_list().inputs}
+            if source in existing:
+                client.set_input_settings(source, {"url": url, "is_local_file": False}, True)
+                app.flash("'{}' is already in OBS. Its link is up to date.".format(source), AMBER)
+                return
+            if not messagebox.askyesno("Add to OBS", "Add a Browser source named '{}' to the OBS scene '{}'?\n\n"
+                                       "Nothing else in OBS is changed.".format(source, scene)):
+                return
+            client.create_input(scene, source, "browser_source",
+                                {"url": url, "width": int(overlay.get("width", 1920)),
+                                 "height": int(overlay.get("height", 1080)), "is_local_file": False}, True)
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return
+        app.session.refresh()
+        app.flash("Added '{}' to '{}'.".format(source, scene), GREEN)
+
+    def copy_link(self, item):
+        url = self.base_url() + (item.get("overlay") or {}).get("url", "/apps/{}/".format(item["id"]))
+        self.clipboard_clear()
+        self.clipboard_append(url)
+        self.app.flash("Copied {}".format(url), GREEN)
+
+    def run_action(self, item, action):
+        label = action.get("label") or action["name"]
+        if action["name"].startswith("reset") and not messagebox.askyesno(label, "Run '{}'? This can't be undone.".format(label)):
+            return
+        url = "{}/api/apps/{}/action".format(self.base_url(), item["id"])
+        body = json.dumps({"name": action["name"]}).encode("utf-8")
+
+        def work():
+            try:
+                req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+                urllib.request.urlopen(req, timeout=3).read()
+            except Exception:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+        self.app.flash("{}: sent".format(label), GREEN)
+
+    # -- drawing -----------------------------------------------------------
+
+    def refresh(self):
+        installed = (self.kit_dir() / "foxkit.py").exists()
+        if self.status is not None:
+            st = self.status.get("status", {})
+            self.start_btn.configure(text="Stop apps" if self.running() else "Running (outside)",
+                                     state="normal" if self.running() else "disabled")
+            self.kit_status.configure(
+                text="Running v{}   |   Twitch: {}   |   TikTok: {}".format(
+                    self.status.get("version", "?"), st.get("twitch", "?"), st.get("tiktok", "?")),
+                text_color=GREEN)
+        elif self.running():
+            self.start_btn.configure(text="Stop apps", state="normal")
+            self.kit_status.configure(text="Starting... (if this stays, see data/kit.log in the kit folder)", text_color=AMBER)
+        else:
+            self.start_btn.configure(text="Start apps", state="normal")
+            self.kit_status.configure(
+                text="Stopped." if installed else "Not installed yet. Click 'Install / update kit'.",
+                text_color=MUTED)
+
+        apps = (self.status or {}).get("apps", [])
+        sig = json.dumps(apps, sort_keys=True)
+        if sig == self._status_sig:
+            return
+        self._status_sig = sig
+        for child in self.apps_box.winfo_children():
+            child.destroy()
+        if not apps:
+            if self.status is not None:
+                make_label(self.apps_box, "No apps yet. Click 'New app' or ask Claude to build one.",
+                           color=MUTED).pack(anchor="w")
+            return
+        for item in apps:
+            card = make_card(self.apps_box)
+            card.pack(fill="x", pady=6)
+            make_label(card, item.get("name", item["id"]), size=15, bold=True).pack(anchor="w", padx=16, pady=(12, 2))
+            if item.get("description"):
+                make_label(card, item["description"], color=MUTED, size=12, wraplength=720,
+                           justify="left").pack(anchor="w", padx=16)
+            cmds = "   ".join(c.get("cmd", "") for c in item.get("commands", []))
+            if cmds:
+                make_label(card, "Chat: " + cmds, size=12).pack(anchor="w", padx=16, pady=(4, 0))
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x", padx=16, pady=(8, 12))
+            make_button(row, "Add to current OBS scene", lambda i=item: self.add_to_obs(i), kind="primary",
+                        width=190).pack(side="left")
+            make_button(row, "Copy link", lambda i=item: self.copy_link(i), width=90).pack(side="left", padx=8)
+            for action in item.get("actions", []):
+                make_button(row, action.get("label") or action["name"],
+                            lambda i=item, a=action: self.run_action(i, a)).pack(side="left", padx=(0, 8))
+            if item.get("error"):
+                make_label(card, "This app hit an error. Details are on the kit dashboard.", color=RED,
+                           size=12).pack(anchor="w", padx=16, pady=(0, 10))
+
+
+def download_app_kit(dest):
+    """Fetch app-kit/kit-manifest.json from the update repo and install the files it lists.
+
+    Every file is checked against its sha256 before anything is written. Kit files are
+    replaced; an app folder is only added when it isn't there yet, so your own edits,
+    config.json and data/ (points) are never touched.
+    """
+    def fetch(url, limit):
+        req = urllib.request.Request(url, headers={"User-Agent": "FoxDenSwitcher/" + VERSION})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.read(limit)
+
+    manifest = json.loads(fetch(APP_KIT_BASE_URL + "kit-manifest.json", 1_000_000).decode("utf-8"))
+    files = {}
+    for entry in manifest["files"]:
+        rel = entry["path"]
+        if rel.startswith(("/", "\\")) or ".." in Path(rel).parts:
+            raise ValueError("Unsafe path in kit manifest: " + rel)
+        data = fetch(APP_KIT_BASE_URL + rel, 5_000_000)
+        if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+            raise ValueError("{} didn't match its checksum. GitHub may still be updating; try again in a few minutes.".format(rel))
+        files[rel] = data
+    dest = Path(dest)
+    existing_apps = {p.name for p in (dest / "apps").iterdir()} if (dest / "apps").exists() else set()
+    new_apps = set()
+    for rel, data in files.items():
+        parts = Path(rel).parts
+        if parts[0] == "apps":
+            if parts[1] in existing_apps:
+                continue
+            new_apps.add(parts[1])
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, target)
+    return {"version": manifest.get("version", "?"), "new_apps": len(new_apps)}
+
+
 class SettingsPage(ctk.CTkFrame):
     def __init__(self, master, app):
         super().__init__(master, fg_color=BG)
@@ -3228,6 +3601,7 @@ class App(ctk.CTk):
             "Scene Builder": BuilderPage(self.container, self),
             "Themes": ThemesPage(self.container, self),
             "Reactions": ReactionsPage(self.container, self),
+            "Stream Apps": AppsPage(self.container, self),
             "Settings": SettingsPage(self.container, self),
         }
         for page in self.pages.values():
@@ -3276,7 +3650,7 @@ class App(ctk.CTk):
         side.grid(row=1, column=0, sticky="ns")
         side.grid_propagate(False)
         self.nav_buttons = {}
-        for name in ("Starting Soon", "Dashboard", "Scene Switcher", "Scene Builder", "Themes", "Reactions", "Settings"):
+        for name in ("Starting Soon", "Dashboard", "Scene Switcher", "Scene Builder", "Themes", "Reactions", "Stream Apps", "Settings"):
             button = ctk.CTkButton(
                 side, text=name, anchor="w", height=42, corner_radius=8, fg_color="transparent",
                 hover_color=CARD2, text_color=TEXT, font=ctk.CTkFont(size=14),
@@ -3661,6 +4035,7 @@ class App(ctk.CTk):
 
     def quit_app(self):
         self.stop_animation()
+        self.pages["Stream Apps"].stop_kit()
         self.session.disconnect()
         if self.tray is not None:
             try:

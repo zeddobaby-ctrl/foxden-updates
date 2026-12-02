@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>__NAME__</title>
+<link rel="stylesheet" href="/kit/fox.css">
+<style>
+  #popups { position: fixed; left: 40px; bottom: 60px; width: 520px; }
+  #popups > div { margin-top: 12px; font-size: 26px; }
+</style>
+</head>
+<body>
+<div id="popups" class="fox-hide-offline"></div>
+<script src="/kit/foxkit.js"></script>
+<script>
+const show = FoxKit.queue(async d => {
+  const el = document.createElement("div");
+  el.className = "fox-panel fox-pop";
+  el.innerHTML = `<b class="fox-title">${FoxKit.escape(d.user)}</b> ${FoxKit.escape(d.text)}`;
+  document.getElementById("popups").append(el);
+  await FoxKit.sleep(3500);
+  el.classList.add("fox-out");
+  await FoxKit.sleep(350);
+  el.remove();
+});
+FoxKit.on("popup", show);
+FoxKit.start();
+</script>
+</body>
+</html>

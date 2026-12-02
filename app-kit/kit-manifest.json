@@ -1,0 +1,61 @@
+{
+  "version": "1.0.0",
+  "files": [
+    {
+      "path": "README.md",
+      "sha256": "309aebed11023d5234689b471384e10aab5413cce288dc05d98305650d8cde1f"
+    },
+    {
+      "path": "apps/fox-hunt/app.json",
+      "sha256": "cbc85ae4ace5cb4183195cba0e797e40951b419fee05e0a330a434c71b25f882"
+    },
+    {
+      "path": "apps/fox-hunt/logic.py",
+      "sha256": "f49f8b4a5bbf5bb851b8a93d50f860a5c120781abce305fc04b9e51ea3955d84"
+    },
+    {
+      "path": "apps/fox-hunt/overlay.html",
+      "sha256": "ece0d126b261413b80640b10a2852871e64aadebff820bbb3461f08e4d18747c"
+    },
+    {
+      "path": "foxkit.py",
+      "sha256": "74bc41a9090e425b0ab580fc367a2759a4f519810c7da7206c5c34586f8e49b3"
+    },
+    {
+      "path": "kit/dashboard.html",
+      "sha256": "4a69058669cc09c516a3a264c383ccebedf4b6f8f33c0fcf8a272dfebd1148a9"
+    },
+    {
+      "path": "kit/fox.css",
+      "sha256": "69a6d0eb481c8b6b81654c00b1de0fe38fb5c757e9b92bee67ce56f33f8d08f5"
+    },
+    {
+      "path": "kit/foxkit.js",
+      "sha256": "4de6601d8a2ca1034b06ba35304678c83279701f5797469ca56f1a49af0470f3"
+    },
+    {
+      "path": "make_manifest.py",
+      "sha256": "eafbb061b8b7396e6ec087029de9f76807b0b8cd610872324ce3e9b78560fe37"
+    },
+    {
+      "path": "new_app.py",
+      "sha256": "432b926112691694da7b7502daf3c3b4631a937bbbae8759c8f9c7903deea8d3"
+    },
+    {
+      "path": "requirements.txt",
+      "sha256": "078ff8949995515651f1a260e5adeb23d781924495c0794626f19683b299d8dc"
+    },
+    {
+      "path": "templates/basic/app.json",
+      "sha256": "352961e5b3b599c99bdb5bf255ce851de4bdf4de74163d336ee5f4e26162fdbd"
+    },
+    {
+      "path": "templates/basic/logic.py",
+      "sha256": "630a973ab95db1e142469799f205399399559c1f9fc3507e2baa79cf871aaf07"
+    },
+    {
+      "path": "templates/basic/overlay.html",
+      "sha256": "17db00ce225aac32f0dfc5bc0c5e3bb5f2e56f63fe6bb347211fa3f5285a98e3"
+    }
+  ]
+}
