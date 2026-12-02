@@ -31,8 +31,8 @@ CLIPPER_DEFAULTS = {
     "chat_command": True,        # a viewer typing !clip triggers a clip
     "sensitivity": "Medium",     # Low / Medium / High
     "mic_input": "",             # OBS audio input to watch ("" = first mic found)
-    "seconds_before": 20,        # clip length before the moment
-    "seconds_after": 10,         # and after it
+    "seconds_before": 30,        # clip length before the moment
+    "seconds_after": 15,         # and after it (45 s clips)
     "cooldown": 45,              # seconds between automatic clips
     "max_per_hour": 12,
     "layout": "Blur fill",       # see LAYOUTS

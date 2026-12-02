@@ -3366,8 +3366,8 @@ class ClipperPage(ctk.CTkFrame):
         s["layout"] = self.layout_var.get()
         s["cam_rect"] = [self._num(v, d * 100, 0, 100) / 100.0
                          for v, d in zip(self.cam_vars, clipper.CLIPPER_DEFAULTS["cam_rect"])]
-        s["seconds_before"] = int(self._num(self.before_var, 20, 3, 120))
-        s["seconds_after"] = int(self._num(self.after_var, 10, 0, 60))
+        s["seconds_before"] = int(self._num(self.before_var, 30, 3, 120))
+        s["seconds_after"] = int(self._num(self.after_var, 15, 0, 60))
         s["cooldown"] = int(self._num(self.cool_var, 45, 5, 3600))
         s["scan_count"] = int(self._num(self.count_var, 8, 1, 40))
         out = self.out_var.get().strip()
