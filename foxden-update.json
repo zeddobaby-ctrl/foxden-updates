@@ -1,16 +1,16 @@
 {
-  "version": "0.2.13.0",
+  "version": "0.2.13.1",
   "notes": [
-    "New AI Overlays page: describe an overlay and add your own art, and Claude builds it",
-    "Revise an overlay with a one-line change, undo, preview it, and add it to OBS in one click",
-    "AI overlays also show up in Themes and Scene Builder",
-    "Needs a Claude API key and a one-time 'pip install anthropic' (the rest of the app works without it)"
+    "AI Overlays is now free: 'Copy request & open Claude' uses your Claude plan, then paste the page back",
+    "Revise overlays the same free way; no API key needed",
+    "New 'Import HTML file...' for overlay pages made elsewhere",
+    "The paid API key is now optional"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/915fd4341c1277593dc116a93215c9903a3ef735/switcher.pyw",
-      "sha256": "b7f3e1fe1c20c291cb2aa33e9f47c366e9785f32dda79b93f73b386100f2b702"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/b4f86162e956e53d45fde2a715ead3f9495d30c2/switcher.pyw",
+      "sha256": "37e09ebd800c7395b97dd4b03d119428e3eabf967590626922f7267bb73a5540"
     }
   ]
 }
