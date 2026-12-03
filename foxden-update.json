@@ -1,16 +1,21 @@
 {
-  "version": "0.2.15.0",
+  "version": "0.2.16.0",
   "notes": [
-    "New Stream Apps page: chat games and fun overlays your viewers can play with",
-    "First app is Fox Hunt: viewers type !hunt to catch foxes and earn points, with a Top Hunters board",
-    "Click Turn on once and it sets itself up, then Show on stream adds it to your OBS scene",
-    "Put your Twitch name in Settings so the apps can see chat"
+    "New Auto Clipper page: catches your best moments and saves them as 45-second vertical clips for TikTok",
+    "Clips are made when Twitch chat gets busy, when you get loud on your mic, when a viewer types !clip, or when you press Clip that!",
+    "Can also find the best moments in an old stream recording",
+    "Needs the OBS Replay Buffer turned on and free ffmpeg (winget install Gyan.FFmpeg). Nothing is ever posted"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/ae95f654abf714ef9e8c9debadf7eb9ceca243a2/switcher.pyw",
-      "sha256": "1e16a5a35f7544777dffa9b48321199a90c5e0d5c31df2ce4ea44583f86994ab"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/8bdc2fa4ea80736989255e81e15dbacc68d803de/switcher.pyw",
+      "sha256": "5dd2e4fff8637272faa151f4e00711037ed4dc4ba40559065b5bf0b0b1effb2e"
+    },
+    {
+      "path": "foxden_clipper.py",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/8bdc2fa4ea80736989255e81e15dbacc68d803de/foxden_clipper.py",
+      "sha256": "08ec14545c047d29951035c179a29a2d05fcea462413f824beb9b5fd8266ef25"
     }
   ]
 }
