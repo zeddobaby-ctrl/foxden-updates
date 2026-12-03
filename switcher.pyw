@@ -63,7 +63,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.13.0"
+VERSION = "0.2.13.1"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 
@@ -462,6 +462,20 @@ def build_overlay_request(prompt, kind, art=(), asset_names=(), previous_html=No
                   "Change it like this, and keep everything else the same: {}".format(change.strip())]
     content.append({"type": "text", "text": "\n".join(lines)})
     return [{"role": "user", "content": content}]
+
+
+CLAUDE_CHAT_URL = "https://claude.ai/new"
+
+
+def build_chat_prompt(prompt, kind, art_names=(), asset_names=(), previous_html=None, change=""):
+    """The same request as text to paste into a Claude chat, for the free (no API key) way."""
+    text = build_overlay_request(prompt, kind, (), asset_names, previous_html, change)[0]["content"][-1]["text"]
+    if art_names:
+        text = text.replace("What I want:", "I attached my art ({}): use it as the style reference.\nWhat I want:".format(
+            ", ".join(art_names)), 1)
+    return (AI_SYSTEM_PROMPT.replace("Reply with the finished HTML document only",
+                                     "Reply with the finished HTML document in one ```html code block")
+            + "\n\n---\n\n" + text)
 
 
 def generate_overlay_html(api_key, messages, on_progress=None):
@@ -3025,6 +3039,7 @@ class OverlayStudioPage(ctk.CTkFrame):
         self._job = None            # ("ok", html) / ("err", text) when the worker thread finishes
         self._chars = 0
         self._pending = None        # what to do with the result: ("new", name, kind, assets) or ("revise", name)
+        self.paste_target = None    # where a page pasted back from Claude chat goes (same shape as _pending)
         self.key_var = tk.StringVar()
         self.name_var = tk.StringVar()
         self.kind_var = tk.StringVar(value=list(OVERLAY_KINDS)[0])
@@ -3035,22 +3050,8 @@ class OverlayStudioPage(ctk.CTkFrame):
 
         host = ctk.CTkScrollableFrame(self, fg_color=BG)
         host.pack(fill="both", expand=True)
-        page_header(host, "AI Overlays", "Describe an overlay, add your art if you like, and Claude builds it.").pack(
+        page_header(host, "AI Overlays", "Describe an overlay, add your art if you like, and Claude builds it. Free with your Claude plan.").pack(
             fill="x", padx=24, pady=(20, 10))
-
-        c0 = make_card(host)
-        c0.pack(fill="x", padx=24, pady=6)
-        make_label(c0, "Claude API key", bold=True).pack(anchor="w", padx=14, pady=(12, 2))
-        make_label(c0, "From console.anthropic.com (API keys). Kept in Windows Credential Manager, never in "
-                       "config.json. Each overlay costs a few cents of API credit.", color=MUTED, size=12).pack(
-            anchor="w", padx=14)
-        row = ctk.CTkFrame(c0, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=(6, 4))
-        make_entry(row, self.key_var, width=340, show="*", placeholder="sk-ant-...").pack(side="left")
-        make_button(row, "Save key", self.save_key, kind="primary", width=100).pack(side="left", padx=8)
-        make_button(row, "Forget key", self.forget_key, width=100).pack(side="left")
-        self.key_status = make_label(c0, "", size=12, color=MUTED)
-        self.key_status.pack(anchor="w", padx=14, pady=(0, 12))
 
         c1 = make_card(host)
         c1.pack(fill="x", padx=24, pady=6)
@@ -3083,9 +3084,31 @@ class OverlayStudioPage(ctk.CTkFrame):
                         variable=self.embed_var, fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=TEXT,
                         checkbox_width=18, checkbox_height=18).pack(anchor="w", padx=14, pady=(8, 12))
 
+        c5 = make_card(host)
+        c5.pack(fill="x", padx=24, pady=6)
+        make_label(c5, "4. Make it with Claude (free with your Claude plan)", bold=True).pack(
+            anchor="w", padx=14, pady=(12, 2))
+        make_label(c5, "Click the button: the full request is copied and a Claude chat opens. Paste it (Ctrl+V), "
+                       "attach your art there too, and send.\nWhen Claude replies, click Copy on its code block and "
+                       "paste it in the box below.", color=MUTED, size=12, justify="left").pack(anchor="w", padx=14)
+        row = ctk.CTkFrame(c5, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(8, 6))
+        self.copy_btn = make_button(row, "Copy request & open Claude", self.copy_for_chat, kind="primary",
+                                    width=230, height=40)
+        self.copy_btn.pack(side="left")
+        make_button(row, "Import HTML file...", self.import_file, width=150).pack(side="left", padx=8)
+        self.paste_box = ctk.CTkTextbox(c5, height=110, fg_color=CARD2, border_color=BORDER, border_width=1,
+                                        text_color=TEXT, corner_radius=8, wrap="none")
+        self.paste_box.pack(fill="x", padx=14, pady=(2, 6))
+        row = ctk.CTkFrame(c5, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(0, 12))
+        make_button(row, "Save pasted page", self.save_pasted, kind="primary", width=170).pack(side="left")
+        self.target_label = make_label(row, "", size=12, color=MUTED)
+        self.target_label.pack(side="left", padx=12)
+
         row = ctk.CTkFrame(host, fg_color="transparent")
-        row.pack(fill="x", padx=24, pady=(10, 4))
-        self.gen_btn = make_button(row, "Generate overlay", self.generate, kind="primary", width=200, height=42)
+        row.pack(fill="x", padx=24, pady=(4, 4))
+        self.gen_btn = make_button(row, "Generate automatically (API key, paid)", self.generate, width=280)
         self.gen_btn.pack(side="left")
         self.status = make_label(row, "", size=12, color=MUTED)
         self.status.pack(side="left", padx=12)
@@ -3115,6 +3138,20 @@ class OverlayStudioPage(ctk.CTkFrame):
         make_button(row, "Add to OBS / update", self.add_to_obs, kind="primary", width=170).pack(side="left", padx=8)
         make_label(c4, "Saved overlays also appear in Themes and Scene Builder page lists. The title, colour and "
                        "font come from that scene's theme.", color=MUTED, size=12).pack(anchor="w", padx=14, pady=(2, 12))
+        c0 = make_card(host)
+        c0.pack(fill="x", padx=24, pady=(14, 24))
+        make_label(c0, "Optional: Claude API key (only for the paid automatic button)", bold=True).pack(anchor="w", padx=14, pady=(12, 2))
+        make_label(c0, "Not needed for the free way above. An API key from console.anthropic.com is billed per use "
+                       "(a few cents per overlay). Kept in Windows Credential Manager, never in config.json.", color=MUTED, size=12).pack(
+            anchor="w", padx=14)
+        row = ctk.CTkFrame(c0, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(6, 4))
+        make_entry(row, self.key_var, width=340, show="*", placeholder="sk-ant-...").pack(side="left")
+        make_button(row, "Save key", self.save_key, kind="primary", width=100).pack(side="left", padx=8)
+        make_button(row, "Forget key", self.forget_key, width=100).pack(side="left")
+        self.key_status = make_label(c0, "", size=12, color=MUTED)
+        self.key_status.pack(anchor="w", padx=14, pady=(0, 12))
+
         self.refresh()
 
     # -- helpers -----------------------------------------------------------------
@@ -3141,13 +3178,20 @@ class OverlayStudioPage(ctk.CTkFrame):
         if not self.scene_var.get() and scenes:
             self.scene_var.set(self.app.session.active_scene or scenes[0])
         if anthropic is None:
-            self.key_status.configure(text="Needs the anthropic package: run  pip install anthropic", text_color=AMBER)
+            self.key_status.configure(text="The paid button also needs:  pip install anthropic", text_color=MUTED)
         elif cred_load(AI_CRED_TARGET):
             self.key_status.configure(text="Key saved on this PC.", text_color=GREEN)
         elif os.environ.get("ANTHROPIC_API_KEY"):
             self.key_status.configure(text="Using the ANTHROPIC_API_KEY environment variable.", text_color=GREEN)
         else:
-            self.key_status.configure(text="No key saved yet.", text_color=MUTED)
+            self.key_status.configure(text="No key saved. That's fine: the free way doesn't need one.", text_color=MUTED)
+        target = self.paste_target
+        if target is None:
+            self.target_label.configure(text="")
+        elif target[0] == "revise":
+            self.target_label.configure(text="Saves as a new version of '{}'".format(target[1]))
+        else:
+            self.target_label.configure(text="Saves as new overlay '{}'".format(target[1]))
         busy = self._pending is not None
         for button in (self.gen_btn, self.revise_btn):
             button.configure(state="disabled" if busy else "normal")
@@ -3201,11 +3245,13 @@ class OverlayStudioPage(ctk.CTkFrame):
     def start(self, messages, pending, label):
         key = self.api_key()
         if anthropic is None:
-            messagebox.showinfo("One more package", "The AI generator needs the anthropic package.\n\n"
-                                                    "Open a command window and run:\npip install anthropic")
+            messagebox.showinfo("One more package", "The automatic button needs the anthropic package "
+                                                    "(pip install anthropic) and a paid API key.\n\n"
+                                                    "To make it for free, use 'Copy request & open Claude' in step 4.")
             return
         if not key:
-            messagebox.showinfo("API key", "Paste your Claude API key at the top of this page first.")
+            messagebox.showinfo("API key", "The automatic button needs a paid API key (bottom of this page).\n\n"
+                                           "To make it for free, use 'Copy request & open Claude' in step 4.")
             return
         self._job, self._chars, self._pending = None, 0, pending
 
@@ -3235,13 +3281,17 @@ class OverlayStudioPage(ctk.CTkFrame):
             messagebox.showwarning("Overlay not made", value)
             self.refresh()
             return
+        self.finish(pending, value)
+
+    def finish(self, pending, value):
+        """Save a finished page (from the API, a paste or a file), then preview it. True when saved."""
         try:
             name = self.save_result(pending, value)
         except Exception as exc:
             self.status.configure(text="Could not save.", text_color=RED)
             messagebox.showwarning("Overlay not saved", str(exc))
             self.refresh()
-            return
+            return False
         urls = external_urls(value)
         self.status.configure(text="Saved '{}'.".format(name), text_color=GREEN)
         self.pages_changed()
@@ -3253,6 +3303,7 @@ class OverlayStudioPage(ctk.CTkFrame):
                                    + "\n".join(urls[:8]) + "\n\nPreview it before adding it to OBS, or click Revise "
                                    "and ask it to remove them.")
         self.preview()
+        return True
 
     def save_result(self, pending, html):
         if pending[0] == "revise":
@@ -3276,41 +3327,110 @@ class OverlayStudioPage(ctk.CTkFrame):
         save_config(self.app.cfg)
         return name
 
-    def generate(self):
+    def check_new(self, need_brief=True):
+        """Validate steps 1-3 for a new overlay. Returns (name, kind, prompt, assets) or None."""
         name = self.name_var.get().strip()
         kind = self.kind_var.get()
         prompt = self.prompt_box.get("1.0", "end").strip()
         if not name:
-            messagebox.showinfo("Name it", "Give the overlay a name first.")
-            return
+            messagebox.showinfo("Name it", "Give the overlay a name first (step 1).")
+            return None
         if name in PAGES and not self.item(name):
             messagebox.showinfo("Name in use", "'{}' is a built-in page. Pick another name.".format(name))
-            return
+            return None
         clash = next((i for i in self.items() if i["name"] != name
                       and i["file"].endswith("/" + overlay_slug(name) + ".html")), None)
         if clash:
             messagebox.showinfo("Name in use", "That name saves over '{}'. Pick another name.".format(clash["name"]))
-            return
+            return None
         if self.item(name) and not messagebox.askyesno("Replace?", "'{}' already exists. Replace it?".format(name)):
-            return
+            return None
         if kind not in OVERLAY_KINDS:
             messagebox.showinfo("Pick a type", "Choose what kind of overlay this is.")
-            return
-        if not prompt and not self.art_paths:
+            return None
+        if need_brief and not prompt and not self.art_paths:
             messagebox.showinfo("Describe it", "Describe the overlay, or add some art, first.")
-            return
-        try:
-            art = read_art(self.art_paths)
-        except (OSError, ValueError) as exc:
-            messagebox.showwarning("Art problem", str(exc))
-            return
+            return None
         assets = []
         if self.embed_var.get():
             slug = overlay_slug(name)
             assets = [(p, "{}_{}{}".format(slug, n + 1, os.path.splitext(p)[1].lower()))
                       for n, p in enumerate(self.art_paths)]
+        return name, kind, prompt, assets
+
+    def generate(self):
+        checked = self.check_new()
+        if not checked:
+            return
+        name, kind, prompt, assets = checked
+        try:
+            art = read_art(self.art_paths)
+        except (OSError, ValueError) as exc:
+            messagebox.showwarning("Art problem", str(exc))
+            return
         messages = build_overlay_request(prompt, kind, art, [d for _, d in assets])
         self.start(messages, ("new", name, kind, assets), "Sending to Claude...")
+
+    # -- the free way: copy the request into a Claude chat, paste the page back ---------------
+
+    def to_chat(self, text, target):
+        self.clipboard_clear()
+        self.clipboard_append(text)
+        self.update()                   # keep the clipboard filled after focus moves to the browser
+        self.paste_target = target
+        self.paste_box.delete("1.0", "end")
+        self.refresh()
+        webbrowser.open(CLAUDE_CHAT_URL)
+        self.app.flash("Request copied. Paste it into Claude (Ctrl+V), then paste Claude's page back here.", GREEN, 9000)
+
+    def copy_for_chat(self):
+        checked = self.check_new()
+        if not checked:
+            return
+        name, kind, prompt, assets = checked
+        art_names = [os.path.basename(p) for p in self.art_paths]
+        text = build_chat_prompt(prompt, kind, art_names, [d for _, d in assets])
+        self.to_chat(text, ("new", name, kind, assets))
+
+    def save_pasted(self):
+        target = self.paste_target
+        text = self.paste_box.get("1.0", "end").strip()
+        if target is None:
+            messagebox.showinfo("Copy the request first", "Click 'Copy request & open Claude' (or Revise) first, "
+                                                         "so the app knows which overlay this page is for.")
+            return
+        if not text:
+            messagebox.showinfo("Paste the page", "Paste Claude's reply (the HTML code block) into the box first.")
+            return
+        try:
+            html = extract_html(text)
+        except ValueError:
+            messagebox.showwarning("No page found", "That doesn't contain a full HTML page (it should start with "
+                                                    "<!DOCTYPE html> and end with </html>). Use Claude's Copy button "
+                                                    "on the code block and paste again.")
+            return
+        if self.finish(target, html):
+            self.paste_target = None
+            self.paste_box.delete("1.0", "end")
+            self.refresh()
+
+    def import_file(self):
+        path = filedialog.askopenfilename(title="Pick an overlay page", filetypes=[("Web page", "*.html *.htm")])
+        if not path:
+            return
+        if not self.name_var.get().strip():
+            self.name_var.set(os.path.splitext(os.path.basename(path))[0].replace("_", " ").replace("-", " ").title())
+        checked = self.check_new(need_brief=False)
+        if not checked:
+            return
+        name, kind, _, assets = checked
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                html = extract_html(f.read())
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            messagebox.showwarning("Not imported", "Could not read a page from that file.\n\n{}".format(exc))
+            return
+        self.finish(("new", name, kind, assets), html)
 
     def revise(self):
         item = self.item(self.pick_var.get())
@@ -3328,6 +3448,10 @@ class OverlayStudioPage(ctk.CTkFrame):
             messagebox.showwarning("Missing file", str(exc))
             return
         kind = item.get("kind") if item.get("kind") in OVERLAY_KINDS else list(OVERLAY_KINDS)[0]
+        if anthropic is None or not self.api_key():   # the free way: through a Claude chat
+            self.to_chat(build_chat_prompt("", kind, previous_html=current, change=change), ("revise", item["name"]))
+            self.change_var.set("")
+            return
         messages = build_overlay_request("", kind, previous_html=current, change=change)
         self.start(messages, ("revise", item["name"]), "Sending the change to Claude...")
         self.change_var.set("")
