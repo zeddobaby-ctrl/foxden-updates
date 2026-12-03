@@ -1,16 +1,15 @@
 {
-  "version": "0.2.13.0",
+  "version": "0.2.13.1",
   "notes": [
-    "New AI Overlays page: describe an overlay and add your own art, and Claude builds it",
-    "Revise an overlay with a one-line change, undo, preview it, and add it to OBS in one click",
-    "AI overlays also show up in Themes and Scene Builder",
-    "Needs a Claude API key and a one-time 'pip install anthropic' (the rest of the app works without it)"
+    "Fixed: the raid sound and raid fox no longer play every time OBS starts",
+    "The fox now hides itself after a raid, follow or win, and the raid sound clears once it finishes",
+    "When the Switcher connects, it clears any old raid left in OBS"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/915fd4341c1277593dc116a93215c9903a3ef735/switcher.pyw",
-      "sha256": "b7f3e1fe1c20c291cb2aa33e9f47c366e9785f32dda79b93f73b386100f2b702"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/4b57c1c03620e5dee2743d541452a1de629830e8/switcher.pyw",
+      "sha256": "04a54ff0ac1c98b593550fc656b4a53b84fa46465b56d09e1f406ef505a37510"
     }
   ]
 }
