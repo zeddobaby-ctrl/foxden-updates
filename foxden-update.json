@@ -1,16 +1,15 @@
 {
   "version": "0.2.13.1",
   "notes": [
-    "AI Overlays is now free: 'Copy request & open Claude' uses your Claude plan, then paste the page back",
-    "Revise overlays the same free way; no API key needed",
-    "New 'Import HTML file...' for overlay pages made elsewhere",
-    "The paid API key is now optional"
+    "Fixed: the raid sound and raid fox no longer play every time OBS starts",
+    "The fox now hides itself after a raid, follow or win, and the raid sound clears once it finishes",
+    "When the Switcher connects, it clears any old raid left in OBS"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/b4f86162e956e53d45fde2a715ead3f9495d30c2/switcher.pyw",
-      "sha256": "37e09ebd800c7395b97dd4b03d119428e3eabf967590626922f7267bb73a5540"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/4b57c1c03620e5dee2743d541452a1de629830e8/switcher.pyw",
+      "sha256": "04a54ff0ac1c98b593550fc656b4a53b84fa46465b56d09e1f406ef505a37510"
     }
   ]
 }
