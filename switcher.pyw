@@ -2844,9 +2844,76 @@ class ReactionsPage(ctk.CTkFrame):
             client.set_input_mute(self.SOUND_SOURCE, False)
             client.set_input_volume(self.SOUND_SOURCE, vol_mul=(int(self.vol_var.get()) / 100.0) ** 2)
             client.trigger_media_input_action(self.SOUND_SOURCE, "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART")
+            self._sound_checks = 0
+            self.after(3000, self.clear_sound_when_done)
             return True
         except Exception:
             return False
+
+    def clear_sound_when_done(self):
+        """Once the raid sound has finished, empty the file on the OBS source.
+
+        OBS saves media sources with their file and plays them when it starts, so a filled-in
+        'Raid Sound' played the raid at every OBS launch. play_raid_sound() fills the file in
+        again right before each real raid, so an empty source costs nothing."""
+        client = self.app.session.client
+        if client is None:
+            return
+        self._sound_checks = getattr(self, "_sound_checks", 0) + 1
+        try:
+            state = client.get_media_input_status(self.SOUND_SOURCE).media_state
+        except Exception:
+            state = ""
+        if state == "OBS_MEDIA_STATE_PLAYING" and self._sound_checks < 60:
+            self.after(2000, self.clear_sound_when_done)
+            return
+        try:
+            client.set_input_settings(self.SOUND_SOURCE, {"local_file": ""}, True)
+        except Exception:
+            pass
+
+    LAUNCH_SAFE_EVENTS = ("hide", "brb", "back")
+
+    @staticmethod
+    def event_of(url):
+        return parse_qs(urlsplit(url or "").query).get("event", ["hide"])[0]
+
+    def reset_after_reaction(self, url):
+        """Put the Fox Reaction back to 'hide' once a raid/follow/win has played.
+
+        OBS saves the browser source's URL, so leaving it on '?event=raid' made the raid fox
+        play again every time OBS started."""
+        client = self.app.session.client
+        if client is None or url != getattr(self, "_last_url", None):
+            return        # OBS is gone, or a newer reaction has been sent since
+        try:
+            client.set_input_settings(self.SOURCE, {"url": self.url("hide"), "is_local_file": False}, True)
+            self._last_url = None
+        except Exception:
+            pass
+
+    def clean_obs_state(self):
+        """On connect: clear a raid/follow/win left in OBS so it doesn't replay on the next launch."""
+        client = self.app.session.client
+        if client is None:
+            return
+        fixed = False
+        try:
+            names = {i["inputName"] for i in client.get_input_list().inputs}
+            if self.SOURCE in names:
+                url = client.get_input_settings(self.SOURCE).input_settings.get("url", "")
+                if self.event_of(url) not in self.LAUNCH_SAFE_EVENTS:
+                    client.set_input_settings(self.SOURCE, {"url": self.url("hide"), "is_local_file": False}, True)
+                    fixed = True
+            if self.SOUND_SOURCE in names:
+                if client.get_input_settings(self.SOUND_SOURCE).input_settings.get("local_file"):
+                    client.trigger_media_input_action(self.SOUND_SOURCE, "OBS_WEBSOCKET_MEDIA_INPUT_ACTION_STOP")
+                    client.set_input_settings(self.SOUND_SOURCE, {"local_file": ""}, True)
+                    fixed = True
+        except Exception:
+            return
+        if fixed:
+            self.app.flash("Cleared an old raid from OBS so it won't replay when OBS starts", AMBER, 8000)
 
     def save_sound(self):
         self.app.cfg.setdefault("settings", {})["raid_sound"] = self.sound_var.get().strip().strip('"')
@@ -2908,8 +2975,11 @@ class ReactionsPage(ctk.CTkFrame):
                 messagebox.showinfo("Set up first", "Click 'Add to OBS' in step 1 first.")
                 return
             app.session.client.set_input_settings(self.SOURCE, {"url": url, "is_local_file": False}, True)
+            self._last_url = url
             if "event=raid" in url:
                 self.play_raid_sound()
+            if self.event_of(url) not in self.LAUNCH_SAFE_EVENTS:
+                self.after(45000, lambda u=url: self.reset_after_reaction(u))
         except Exception as exc:
             if quiet:        # automatic reactions never pop up a dialog; just note it and carry on
                 app.session.connection_lost()
@@ -4373,6 +4443,10 @@ class App(ctk.CTk):
         if self.remember_var.get():
             cred_save(self.password_var.get())
         self.restore_animation_state()
+        try:
+            self.pages["Reactions"].clean_obs_state()
+        except Exception:
+            pass
         self.refresh_pages()
 
     def restore_animation_state(self):
