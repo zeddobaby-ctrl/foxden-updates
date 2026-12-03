@@ -1,0 +1,123 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fox Hunt</title>
+<link rel="stylesheet" href="/kit/fox.css">
+<style>
+  /* 1920x1080 browser source. Add ?board=0 to hide the leaderboard. */
+  #stage { position: fixed; inset: 0; width: 1920px; height: 1080px; }
+
+  #popups { position: absolute; left: 40px; bottom: 60px; width: 560px; }
+  .catch { display: flex; gap: 16px; align-items: center; margin-top: 12px; }
+  .catch .art { width: 96px; height: 96px; border-radius: 50%; display: grid; place-items: center;
+                font-size: 60px; background: radial-gradient(circle at 35% 30%, #fff3, #0000 60%), var(--ring);
+                box-shadow: 0 0 0 4px var(--ring), 0 0 26px var(--ring); flex: none; }
+  .catch .who { font-size: 22px; font-weight: 800; }
+  .catch .what { font-family: var(--display); font-size: 34px; color: var(--ring); line-height: 1.05; }
+  .catch .meta { font-size: 18px; opacity: .85; }
+  .tag { display: inline-block; font-size: 14px; font-weight: 800; padding: 2px 9px; border-radius: 99px;
+         background: var(--ring); color: #1b1410; margin-left: 6px; vertical-align: 3px; text-transform: uppercase; }
+  .common    { --ring: #ff8c00; }
+  .uncommon  { --ring: #ffb347; }
+  .rare      { --ring: var(--rare); }
+  .epic      { --ring: var(--epic); }
+  .legendary { --ring: var(--legend); }
+  .legendary .art { animation: spin 2.4s linear infinite; }
+  @keyframes spin { 50% { transform: rotate(8deg) scale(1.08) } }
+  .white { filter: grayscale(1) brightness(1.6); }
+  .silver { filter: grayscale(1) brightness(1.2) contrast(1.2); }
+  .sand { filter: sepia(.6) saturate(1.4) brightness(1.15); }
+  .note { font-size: 22px; }
+
+  #board { position: absolute; right: 40px; top: 40px; width: 360px; transition: opacity .4s, transform .4s; }
+  #board.hidden { opacity: 0; transform: translateX(40px); }
+  #board h2 { margin: 0 0 8px; font-size: 30px; }
+  #board ol { margin: 0; padding: 0; list-style: none; counter-reset: r; }
+  #board li { display: flex; justify-content: space-between; font-size: 21px; font-weight: 800; padding: 5px 0;
+              border-top: 1px solid #ff8c0033; counter-increment: r; }
+  #board li::before { content: counter(r); width: 30px; color: var(--fox); font-family: var(--display); }
+  #board li .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #board li .p { color: var(--gold); margin-left: 10px; }
+
+  #storm { position: absolute; top: 34px; left: 50%; transform: translateX(-50%); font-size: 36px; white-space: nowrap; padding: 10px 34px;
+           border-color: var(--gold); display: none; }
+  #storm.on { display: block; animation: foxPop .45s cubic-bezier(.2,1.6,.4,1) both, pulse 1s ease-in-out infinite alternate .45s; }
+  @keyframes pulse { to { box-shadow: 0 0 40px var(--gold); } }
+</style>
+</head>
+<body>
+<div id="stage" class="fox-hide-offline">
+  <div id="board" class="fox-panel hidden"><h2 class="fox-title">🦊 Top Hunters</h2><ol id="rows"></ol></div>
+  <div id="storm" class="fox-panel fox-title">⚡ FOX STORM: 2x POINTS <span id="stormLeft"></span></div>
+  <div id="popups"></div>
+</div>
+<script src="/kit/foxkit.js"></script>
+<script>
+const esc = FoxKit.escape;
+const boardMode = FoxKit.params.get("board") ?? "auto";   // auto | 1 (always) | 0 (never)
+const FOX_LOOK = {"Red Fox": "", "Arctic Fox": "white", "Fennec Fox": "sand", "Silver Fox": "silver", "Kitsune": ""};
+let boardTimer, stormTimer;
+
+function popup(html, cls, ms) {
+  const el = document.createElement("div");
+  el.className = `fox-panel fox-pop ${cls || ""}`;
+  el.innerHTML = html;
+  document.getElementById("popups").append(el);
+  const extra = document.querySelectorAll("#popups > div");
+  if (extra.length > 3) extra[0].remove();
+  return new Promise(res => setTimeout(() => {
+    el.classList.add("fox-out");
+    setTimeout(() => { el.remove(); res(); }, 350);
+  }, ms));
+}
+
+// One popup at a time, but quick so a busy chat doesn't build a long line.
+const show = FoxKit.queue(item => popup(item.html, item.cls, item.ms));
+
+FoxKit.on("catch", d => {
+  const emoji = d.fox === "Kitsune" ? "🦊✨" : "🦊";
+  const tag = d.storm ? "<span class='tag'>2x</span>" : d.first ? "<span class='tag'>new!</span>" : "";
+  show({cls: `catch ${d.rarity}`, ms: d.rarity === "legendary" ? 7000 : 3200, html: `
+    <div class="art"><span class="${FOX_LOOK[d.fox] || ""}">${emoji}</span></div>
+    <div><div class="who">${esc(d.user)} caught</div>
+      <div class="what">${esc(d.fox)}${tag}</div>
+      <div class="meta"><b>+${d.points}</b> points</div></div>`});
+});
+
+FoxKit.on("escape", d => show({cls: "note", ms: 2600,
+  html: `<b>${esc(d.user)}</b> ${esc(d.line)}. The fox got away!`}));
+
+FoxKit.on("points", d => show({cls: "note", ms: 3000, html: d.given
+  ? `<b>${esc(d.user)}</b> got <b>+${d.given}</b> points`
+  : `<b>${esc(d.user)}</b> has <b>${d.points}</b> points`}));
+
+function renderBoard(rows, flash) {
+  document.getElementById("rows").innerHTML = (rows || []).map(r =>
+    `<li><span class="n">${esc(r.display)}</span><span class="p">${r.points}</span></li>`).join("");
+  const board = document.getElementById("board");
+  if (boardMode === "0" || !rows || !rows.length) return board.classList.add("hidden");
+  if (boardMode === "1") return board.classList.remove("hidden");
+  if (flash) {
+    board.classList.remove("hidden");
+    clearTimeout(boardTimer);
+    boardTimer = setTimeout(() => board.classList.add("hidden"), 9000);
+  }
+}
+FoxKit.on("leaderboard", d => renderBoard(d.rows, d.show));
+
+function storm(on, seconds) {
+  const el = document.getElementById("storm");
+  clearInterval(stormTimer);
+  el.classList.toggle("on", on);
+  if (!on) return;
+  let left = seconds;
+  const tick = () => { document.getElementById("stormLeft").textContent = left > 0 ? left + "s" : ""; left--; };
+  tick(); stormTimer = setInterval(tick, 1000);
+}
+FoxKit.on("storm", d => storm(d.active, d.seconds));
+FoxKit.on("state", d => { renderBoard(d.rows, false); storm(d.storm, d.storm_left); });
+FoxKit.start();
+</script>
+</body>
+</html>

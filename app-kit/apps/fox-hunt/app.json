@@ -1,0 +1,54 @@
+{
+  "name": "Fox Hunt",
+  "description": "Viewers catch foxes in chat to earn points. Rare foxes are worth more.",
+  "version": "1.0.0",
+  "commands": [
+    {
+      "cmd": "!hunt",
+      "help": "catch a fox"
+    },
+    {
+      "cmd": "!foxes",
+      "help": "see your points"
+    },
+    {
+      "cmd": "!top",
+      "help": "show the top hunters"
+    },
+    {
+      "cmd": "!foxstorm",
+      "help": "double points for 60 seconds",
+      "mod": true
+    },
+    {
+      "cmd": "!givefox name 50",
+      "help": "give someone points",
+      "mod": true
+    }
+  ],
+  "actions": [
+    {
+      "name": "storm",
+      "label": "Fox Storm (2x points)"
+    },
+    {
+      "name": "show_top",
+      "label": "Show top hunters"
+    },
+    {
+      "name": "reset_hunt",
+      "label": "Reset hunt stats"
+    }
+  ],
+  "overlay": {
+    "width": 1920,
+    "height": 1080
+  },
+  "settings": {
+    "cooldown_seconds": 60,
+    "escape_chance": 0.15,
+    "storm_seconds": 60,
+    "follow_bonus": 25,
+    "gift_golden_hunts": true
+  }
+}

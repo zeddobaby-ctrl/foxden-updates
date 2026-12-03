@@ -1,0 +1,15 @@
+{
+  "name": "__NAME__",
+  "description": "What this app does on stream.",
+  "version": "0.1.0",
+  "commands": [
+    {"cmd": "!__CMD__", "help": "what the command does"}
+  ],
+  "actions": [
+    {"name": "test", "label": "Test popup"}
+  ],
+  "overlay": {"width": 1920, "height": 1080},
+  "settings": {
+    "cooldown_seconds": 10
+  }
+}
