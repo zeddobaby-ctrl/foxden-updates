@@ -1,15 +1,16 @@
 {
-  "version": "0.2.13.1",
+  "version": "0.2.15.0",
   "notes": [
-    "Fixed: the raid sound and raid fox no longer play every time OBS starts",
-    "The fox now hides itself after a raid, follow or win, and the raid sound clears once it finishes",
-    "When the Switcher connects, it clears any old raid left in OBS"
+    "New Stream Apps page: chat games and fun overlays your viewers can play with",
+    "First app is Fox Hunt: viewers type !hunt to catch foxes and earn points, with a Top Hunters board",
+    "Click Turn on once and it sets itself up, then Show on stream adds it to your OBS scene",
+    "Put your Twitch name in Settings so the apps can see chat"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/4b57c1c03620e5dee2743d541452a1de629830e8/switcher.pyw",
-      "sha256": "04a54ff0ac1c98b593550fc656b4a53b84fa46465b56d09e1f406ef505a37510"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/261ac3cd9ad497e436f48ad05c2212e2fed24336/switcher.pyw",
+      "sha256": "feef6cac71b5416795291e79215cd1db8830153bc0d128d4154501334f8b2401"
     }
   ]
 }
