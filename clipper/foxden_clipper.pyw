@@ -1,0 +1,2310 @@
+"""FoxDen Auto Clipper: catches your stream's best moments by itself and makes clips. Never posts.
+
+- While you're live: watches Twitch chat (read only), your mic and the game sound in OBS. Funny moments,
+  chat hype, close calls, multi-kills and big fights save the OBS replay buffer, and each moment becomes a
+  45-second vertical short (1080x1920) plus a full-quality horizontal highlight.
+- Goes live / stream ends: starts and stops by itself, and can record the stream in OBS.
+- After the stream: scans new recordings by itself and makes shorts, highlights, long-form pieces and a
+  moments.csv list. Everything lands in D:\\Edits\\WIP\\ForClaude\\Auto Clipper (or Videos\\FoxDen Clips).
+
+Free: needs Python with  pip install customtkinter obsws-python  and ffmpeg (winget install Gyan.FFmpeg).
+Two copies exist: foxden_clipper.pyw (full release) and foxden_clipper_beta.pyw (beta, gets features first).
+They are the same app apart from CHANNEL below. Only one can run at a time.
+"""
+
+import hashlib
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+from collections import deque
+from pathlib import Path
+import tkinter as tk
+from tkinter import messagebox
+
+try:
+    import customtkinter as ctk
+except ImportError:
+    ctk = None
+try:
+    import obsws_python as obs
+except ImportError:
+    obs = None
+
+APP_VERSION = "1.0.0"
+CHANNEL = "release"          # "release" or "beta"
+APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
+UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "auto_clipper_beta_config.json" if CHANNEL == "beta" else "auto_clipper_config.json")
+SWITCHER_CONFIG = os.path.join(HERE, "config.json")
+CRED_TARGET = "FoxDenAutoClipper/OBS"
+SINGLE_INSTANCE_PORT = 47861
+TICK_MS = 1500
+RECONNECT_EVERY = 3
+MAX_RECONNECT_TRIES = 100000   # keep trying while the app is open: OBS may be started later
+
+clipper = sys.modules[__name__]   # the clipper engine lives in this same file
+
+
+# ------------------------------------------------------------------- look ----
+
+BG = "#0b0b0d"
+SIDEBAR = "#101014"
+CARD = "#15151a"
+CARD2 = "#1d1d24"
+BORDER = "#2a2a33"
+ACCENT = "#FF8C00"
+ACCENT_HOVER = "#e07b00"
+ACCENT_SOFT = "#2a1a08"
+TEXT = "#ececf1"
+MUTED = "#8b8b96"
+GREEN = "#2ecc71"
+RED = "#e5484d"
+AMBER = "#f5a623"
+
+
+def make_button(parent, text, command, kind="secondary", width=None, height=34, anchor="center"):
+    styles = {
+        "primary": (ACCENT, ACCENT_HOVER, "#0b0b0d"),
+        "secondary": (CARD2, BORDER, TEXT),
+        "danger": ("#3a1518", "#5a1d22", "#ff8a8f"),
+        "ghost": ("transparent", CARD2, TEXT),
+    }
+    fg, hover, text_color = styles[kind]
+    kwargs = {"width": width} if width else {}
+    return ctk.CTkButton(
+        parent, text=text, command=command, height=height, corner_radius=8,
+        fg_color=fg, hover_color=hover, text_color=text_color, anchor=anchor,
+        font=ctk.CTkFont(size=13, weight="bold" if kind == "primary" else "normal"),
+        **kwargs,
+    )
+
+
+def make_card(parent, **kwargs):
+    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER, **kwargs)
+
+
+def make_label(parent, text, size=13, bold=False, color=TEXT, **kwargs):
+    return ctk.CTkLabel(
+        parent, text=text, text_color=color, anchor=kwargs.pop("anchor", "w"),
+        font=ctk.CTkFont(size=size, weight="bold" if bold else "normal"), **kwargs,
+    )
+
+
+def make_entry(parent, variable=None, width=240, show=None, placeholder=""):
+    kwargs = {}
+    if show:
+        kwargs["show"] = show
+    return ctk.CTkEntry(
+        parent, textvariable=variable, width=width, height=34, corner_radius=8,
+        fg_color=CARD2, border_color=BORDER, text_color=TEXT,
+        placeholder_text=placeholder, **kwargs,
+    )
+
+
+def make_combo(parent, variable, values, width=240):
+    return ctk.CTkComboBox(
+        parent, variable=variable, values=list(values) or [""], width=width, height=34,
+        corner_radius=8, fg_color=CARD2, border_color=BORDER, button_color=BORDER,
+        button_hover_color=ACCENT, text_color=TEXT, dropdown_fg_color=CARD2, dropdown_text_color=TEXT,
+    )
+
+
+def page_header(parent, title, subtitle):
+    box = ctk.CTkFrame(parent, fg_color="transparent")
+    make_label(box, title, size=24, bold=True).pack(anchor="w")
+    make_label(box, subtitle, size=13, color=MUTED).pack(anchor="w", pady=(2, 0))
+    return box
+
+
+# -- remembered OBS password (Windows Credential Manager) ---------------------
+
+def _cred_api():
+    import ctypes
+    from ctypes import wintypes
+
+    class FILETIME(ctypes.Structure):
+        _fields_ = [("lo", wintypes.DWORD), ("hi", wintypes.DWORD)]
+
+    class CREDENTIAL(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD),
+                    ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+                    ("LastWritten", FILETIME), ("CredentialBlobSize", wintypes.DWORD),
+                    ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                    ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                    ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                    ("UserName", wintypes.LPWSTR)]
+    return ctypes, CREDENTIAL, ctypes.windll.advapi32
+
+
+def cred_save(password, target=CRED_TARGET, user="obs"):
+    try:
+        ctypes, CREDENTIAL, adv = _cred_api()
+        blob = password.encode("utf-16-le")
+        buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+        cred = CREDENTIAL()
+        cred.Type = 1                      # generic
+        cred.TargetName = target
+        cred.CredentialBlobSize = len(blob)
+        cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte))
+        cred.Persist = 2                   # this PC, this Windows user
+        cred.UserName = user
+        return bool(adv.CredWriteW(ctypes.byref(cred), 0))
+    except Exception:
+        return False
+
+
+def cred_load(target=CRED_TARGET):
+    try:
+        ctypes, CREDENTIAL, adv = _cred_api()
+        ptr = ctypes.POINTER(CREDENTIAL)()
+        if not adv.CredReadW(target, 1, 0, ctypes.byref(ptr)):
+            return None
+        try:
+            c = ptr.contents
+            raw = bytes(ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize))
+            return raw.decode("utf-16-le")
+        finally:
+            adv.CredFree(ptr)
+    except Exception:
+        return None
+
+
+def cred_clear(target=CRED_TARGET):
+    try:
+        ctypes, CREDENTIAL, adv = _cred_api()
+        adv.CredDeleteW(target, 1, 0)
+    except Exception:
+        pass
+
+
+def atomic_write_text(path, text):
+    """Write a file so a power cut can't leave it half-written: temp file, flush to disk, then swap."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def item_rect(tr):
+    """Top-left x, y and size, in OBS canvas pixels, of a scene item from its OBS transform."""
+    if str(tr.get("boundsType", "OBS_BOUNDS_NONE")) != "OBS_BOUNDS_NONE" and tr.get("boundsWidth"):
+        w, h = float(tr["boundsWidth"]), float(tr["boundsHeight"])
+    else:
+        w, h = float(tr.get("width", 0)), float(tr.get("height", 0))
+    align = int(tr.get("alignment", 5))
+    fx = 0.0 if align & 1 else (1.0 if align & 2 else 0.5)
+    fy = 0.0 if align & 4 else (1.0 if align & 8 else 0.5)
+    return float(tr.get("positionX", 0)) - w * fx, float(tr.get("positionY", 0)) - h * fy, w, h
+
+
+# ---------------------------------------------------------------- config ----
+
+def load_config():
+    cfg = None
+    for path in (CONFIG_PATH, CONFIG_PATH + ".bak"):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+            break
+        except (OSError, ValueError):
+            continue
+    if cfg is None:
+        cfg = {}
+        try:   # first run next to FoxDen Switcher: borrow its OBS, Twitch and clipper settings
+            with open(SWITCHER_CONFIG, "r", encoding="utf-8") as f:
+                old = json.load(f)
+            cfg["obs"] = old.get("obs") or {}
+            cfg["settings"] = {"twitch_name": (old.get("settings") or {}).get("twitch_name", "")}
+            if isinstance(old.get("clipper"), dict):
+                cfg["clipper"] = old["clipper"]
+        except (OSError, ValueError):
+            pass
+    cfg.setdefault("obs", {})
+    cfg["obs"].setdefault("host", "localhost")
+    cfg["obs"].setdefault("port", 4455)
+    cfg.setdefault("settings", {})
+    cfg["settings"].setdefault("twitch_name", "")
+    cfg["settings"].setdefault("remember_password", True)
+    return cfg
+
+
+def save_config(cfg):
+    text = json.dumps(cfg, indent=2) + "\n"
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    if os.path.exists(CONFIG_PATH):
+        try:
+            shutil.copy2(CONFIG_PATH, CONFIG_PATH + ".bak")
+        except OSError:
+            pass
+    os.replace(tmp, CONFIG_PATH)
+
+
+class Session:
+    """The OBS connection: connect, check it every tick, reconnect on its own."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.client = None
+        self.password = None        # in memory only, never saved
+        self.reconnecting = False
+        self.tries = 0
+        self._skip = 0
+        self.scenes = []
+        self.kinds = {}
+        self.active_scene = ""
+
+    @property
+    def connected(self):
+        return self.client is not None
+
+    def open_connection(self, password):
+        o = self.cfg["obs"]
+        client = obs.ReqClient(host=o["host"], port=int(o["port"]), password=password, timeout=3)
+        client.get_version()
+        return client
+
+    def connect(self, password):
+        client = self.open_connection(password)
+        self.client = client
+        self.password = password
+        self.reconnecting = False
+        self.refresh()
+
+    def refresh(self):
+        """Re-read the scene list, source list and active scene from OBS."""
+        if self.client is None:
+            return
+        try:
+            self.scenes = [s["sceneName"] for s in self.client.get_scene_list().scenes]
+        except Exception:
+            pass
+        try:
+            self.kinds = {i["inputName"]: i["inputKind"] for i in self.client.get_input_list().inputs}
+        except Exception:
+            pass
+        try:
+            self.active_scene = self._current_scene() or self.active_scene
+        except Exception:
+            pass
+
+    def _current_scene(self):
+        resp = self.client.get_current_program_scene()
+        return getattr(resp, "current_program_scene_name", None) or getattr(resp, "scene_name", None)
+
+    def connection_lost(self):
+        self.client = None
+        if self.password is not None:
+            self.reconnecting = True
+            self.tries = 0
+
+    def tick(self):
+        """Call regularly. Returns a list of events: 'lost', 'scene', 'reconnected', 'gave_up'."""
+        events = []
+        if self.client is not None:
+            try:
+                scene = self._current_scene()
+            except Exception:
+                self.connection_lost()
+                return ["lost"]
+            if scene and scene != self.active_scene:
+                self.active_scene = scene
+                events.append("scene")
+        elif self.reconnecting and self.password is not None:
+            self._skip = (self._skip + 1) % RECONNECT_EVERY
+            if self._skip == 0:
+                events.extend(self._try_reconnect())
+        return events
+
+    def _try_reconnect(self):
+        self.tries += 1
+        try:
+            self.client = self.open_connection(self.password)
+        except Exception:
+            self.client = None
+            if self.tries >= MAX_RECONNECT_TRIES:
+                self.reconnecting = False
+                self.password = None
+                return ["gave_up"]
+            return []
+        self.reconnecting = False
+        self.refresh()
+        return ["reconnected"]
+
+    def disconnect(self):
+        client, self.client = self.client, None
+        self.password = None
+        self.reconnecting = False
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                try:
+                    client.base_client.ws.close()
+                except Exception:
+                    pass
+
+
+# ================================================================ engine ====
+
+OUT_W, OUT_H = 1080, 1920
+
+CLIPPER_DEFAULTS = {
+    "enabled_chat": True,        # chat spikes trigger clips
+    "enabled_audio": True,       # mic loudness triggers clips
+    "chat_command": True,        # a viewer typing !clip triggers a clip
+    "sensitivity": "Medium",     # Low / Medium / High
+    "mic_input": "",             # OBS audio input to watch ("" = first mic found)
+    "seconds_before": 30,        # clip length before the moment
+    "seconds_after": 15,         # and after it (45 s clips)
+    "cooldown": 45,              # seconds between automatic clips
+    "max_per_hour": 12,
+    "layout": "Blur fill",       # see LAYOUTS
+    "cam_rect": [0.0, 0.0, 0.3, 0.3],   # facecam box as fractions of the frame: x, y, w, h
+    "out_dir": "",               # "" = Videos\FoxDen Clips
+    "ffmpeg": "",                # "" = find ffmpeg on PATH or next to the app
+    "keep_raw": True,            # keep OBS's own replay file after cutting
+    "scan_count": 8,             # clips to make from an old recording
+    "enabled_action": True,      # bursts of game sound (multi-kills, big fights) trigger clips
+    "game_input": "",            # OBS game/desktop audio input ("" = first desktop audio found)
+    "auto_start": True,          # start auto clipping by itself when OBS starts streaming
+    "auto_record": True,         # start an OBS recording when the stream starts (for long form + scanning)
+    "auto_scan": True,           # scan new stream recordings by itself when not live
+    "long_count": 6,             # long-form segments to cut from each recording
+}
+
+MOMENT_WEIGHT = {   # how much a live-logged moment boosts that spot when the recording is scanned
+    "manual": 15.0, "chat clip": 12.0, "close call": 10.0, "funny moment": 9.0, "chat hype": 8.0,
+    "action burst": 8.0, "loud moment": 5.0, "obs hotkey": 15.0,
+}
+
+LAYOUTS = {
+    "Blur fill": "Whole frame in the middle, blurred copy behind it. Works for everything.",
+    "Facecam top": "Your facecam on top, the middle of the game below. Set the facecam box first.",
+    "Center crop": "Cuts the middle of the frame to 9:16. Best when the action is in the center.",
+}
+
+SENSITIVITY = {
+    #          chat burst points, chat x baseline, mic jump dB, mic floor dBFS
+    "Low":    (8, 4.0, 15.0, -14.0),
+    "Medium": (5, 3.0, 12.0, -18.0),
+    "High":   (3, 2.2, 9.0, -22.0),
+}
+ACTION = {"Low": (4, 12.0), "Medium": (3, 10.0), "High": (2, 8.0)}   # game-sound peaks in 20 s, dB jump
+LAUGH_WORDS = ("lul", "lol", "lmao", "lmfao", "kekw", "omegalul", "haha", "xd", "icant", "dead",
+               "\U0001F602", "\U0001F480", "\U0001F923")
+
+HYPE_WORDS = ("lul", "lol", "lmao", "lmfao", "kekw", "omegalul", "pog", "poggers", "pogchamp", "clip",
+              "clipit", "no way", "nah", "wtf", "holy", "omg", "bruh", "gg", "insane", "haha", "w ",
+              "\U0001F602", "\U0001F480", "\U0001F525", "\U0001F923")
+CHAT_BOTS = {"nightbot", "streamelements", "streamlabs", "moobot", "fossabot", "wizebot", "sery_bot",
+             "soundalerts", "kofistreambot"}
+
+
+def merged_settings(saved):
+    out = dict(CLIPPER_DEFAULTS)
+    for key, value in (saved or {}).items():
+        if key in out:
+            out[key] = value
+    if out["sensitivity"] not in SENSITIVITY:
+        out["sensitivity"] = "Medium"
+    if out["layout"] not in LAYOUTS:
+        out["layout"] = "Blur fill"
+    return out
+
+
+# ------------------------------------------------------------ detection ----
+
+class ChatHeat:
+    """Spots moments when chat suddenly gets busier than usual."""
+
+    WINDOW = 8.0       # seconds counted as "right now"
+    HISTORY = 180.0    # seconds used for "usual"
+
+    def __init__(self, sensitivity="Medium"):
+        self.events = deque()     # (time, points, is_laugh)
+        self.set_sensitivity(sensitivity)
+
+    def set_sensitivity(self, sensitivity):
+        self.min_points, self.factor = SENSITIVITY.get(sensitivity, SENSITIVITY["Medium"])[:2]
+
+    @staticmethod
+    def points(text):
+        t = " " + text.lower() + " "
+        hype = any(w in t for w in HYPE_WORDS) or text.isupper() and len(text) >= 4
+        return 2 if hype else 1
+
+    def add(self, now, user, text):
+        if user.lower() in CHAT_BOTS or text.startswith("!") and not text.lower().startswith("!clip"):
+            return
+        t = " " + text.lower() + " "
+        self.events.append((now, self.points(text), any(w in t for w in LAUGH_WORDS)))
+
+    def check(self, now):
+        """Returns a short reason when chat is spiking right now, else None."""
+        while self.events and self.events[0][0] < now - self.HISTORY:
+            self.events.popleft()
+        recent_ev = [e for e in self.events if e[0] >= now - self.WINDOW]
+        recent = sum(e[1] for e in recent_ev)
+        older = [e[1] for e in self.events if e[0] < now - self.WINDOW]
+        span = max(30.0, min(self.HISTORY - self.WINDOW, now - (self.events[0][0] if self.events else now)))
+        usual = sum(older) / span * self.WINDOW
+        if recent >= max(self.min_points, usual * self.factor):
+            laughs = sum(1 for e in recent_ev if e[2])
+            self.events.clear()      # start counting fresh so one spike is one clip
+            return "funny moment" if laughs * 2 >= len(recent_ev) else "chat hype"
+        return None
+
+
+class LoudnessHeat:
+    """Spots moments when the mic suddenly gets much louder than usual (yelling, laughing)."""
+
+    BUCKET = 0.25      # seconds per level sample
+    HISTORY = 60.0
+
+    def __init__(self, sensitivity="Medium"):
+        self.history = deque()     # (time, dB) per bucket
+        self.bucket_start = None
+        self.bucket_peaks = []
+        self.hot = 0
+        self.set_sensitivity(sensitivity)
+
+    def set_sensitivity(self, sensitivity):
+        self.jump, self.floor = SENSITIVITY.get(sensitivity, SENSITIVITY["Medium"])[2:]
+
+    @staticmethod
+    def to_db(mul):
+        return 20.0 * math.log10(mul) if mul > 0.00001 else -100.0
+
+    def add(self, now, db):
+        """Feed a mic level (dBFS). Returns a reason when it spikes, else None."""
+        if self.bucket_start is None:
+            self.bucket_start = now
+        self.bucket_peaks.append(db)
+        if now - self.bucket_start < self.BUCKET:
+            return None
+        level = max(self.bucket_peaks)
+        self.bucket_start, self.bucket_peaks = now, []
+        while self.history and self.history[0][0] < now - self.HISTORY:
+            self.history.popleft()
+        usual = statistics.median([d for _, d in self.history]) if len(self.history) >= 20 else None
+        self.history.append((now, level))
+        if usual is None:
+            return None
+        if level >= max(self.floor, usual + self.jump):
+            self.hot += 1
+        else:
+            self.hot = 0
+        if self.hot >= 2:          # loud for at least half a second
+            self.hot = -12         # then ignore about 3 seconds so one yell is one clip
+            return "loud moment"
+        return None
+
+
+class ActionHeat:
+    """Spots action in the game sound: several big bangs close together (multi-kills, close fights)."""
+
+    BUCKET = 0.1
+    HISTORY = 60.0
+    WINDOW = 20.0
+
+    def __init__(self, sensitivity="Medium"):
+        self.history = deque()
+        self.peaks = deque()
+        self.bucket_start = None
+        self.bucket_peaks = []
+        self.last_peak = -1e9
+        self.set_sensitivity(sensitivity)
+
+    def set_sensitivity(self, sensitivity):
+        self.need, self.jump = ACTION.get(sensitivity, ACTION["Medium"])
+
+    def add(self, now, db):
+        """Feed a game-audio level (dBFS). Returns "action burst" when the action piles up, else None."""
+        if self.bucket_start is None:
+            self.bucket_start = now
+        self.bucket_peaks.append(db)
+        if now - self.bucket_start < self.BUCKET:
+            return None
+        level = max(self.bucket_peaks)
+        self.bucket_start, self.bucket_peaks = now, []
+        while self.history and self.history[0][0] < now - self.HISTORY:
+            self.history.popleft()
+        usual = statistics.median([d for _, d in self.history]) if len(self.history) >= 100 else None
+        self.history.append((now, level))
+        if usual is None:
+            return None
+        if level >= max(-24.0, usual + self.jump) and now - self.last_peak >= 0.6:
+            self.last_peak = now
+            self.peaks.append(now)
+        while self.peaks and self.peaks[0] < now - self.WINDOW:
+            self.peaks.popleft()
+        if len(self.peaks) >= self.need:
+            self.peaks.clear()
+            return "action burst"
+        return None
+
+
+class ClipGate:
+    """Cooldown and hourly limit for automatic clips (manual clips always go through)."""
+
+    def __init__(self, cooldown=45, max_per_hour=12):
+        self.cooldown, self.max_per_hour = cooldown, max_per_hour
+        self.times = deque()
+
+    def allow(self, now, manual=False):
+        while self.times and self.times[0] < now - 3600:
+            self.times.popleft()
+        if not manual:
+            if self.times and now - self.times[-1] < self.cooldown:
+                return False
+            if len(self.times) >= self.max_per_hour:
+                return False
+        self.times.append(now)
+        return True
+
+
+class ChatListener:
+    """Read-only Twitch chat (anonymous, no login). Calls on_message(user, text) from its own thread."""
+
+    def __init__(self, channel, on_message, on_status=None):
+        self.channel = channel.strip().lstrip("#").lower()
+        self.on_message = on_message
+        self.on_status = on_status or (lambda s: None)
+        self.stop_event = threading.Event()
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+
+    def run(self):
+        stop = self.stop_event
+        while not stop.is_set():
+            try:
+                sock = socket.create_connection(("irc.chat.twitch.tv", 6667), timeout=30)
+                sock.settimeout(30)
+                for line in ("CAP REQ :twitch.tv/tags", "NICK justinfan{}".format(int(time.time()) % 90000 + 10000),
+                             "JOIN #" + self.channel):
+                    sock.sendall((line + "\r\n").encode())
+                self.on_status("listening")
+                buf = ""
+                while not stop.is_set():
+                    try:
+                        data = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not data:
+                        break
+                    buf += data.decode("utf-8", "ignore")
+                    while "\r\n" in buf:
+                        line, buf = buf.split("\r\n", 1)
+                        if line.startswith("PING"):
+                            sock.sendall(("PONG" + line[4:] + "\r\n").encode())
+                            continue
+                        parsed = parse_privmsg(line)
+                        if parsed:
+                            self.on_message(*parsed)
+                sock.close()
+            except Exception:
+                pass
+            if not stop.is_set():
+                self.on_status("reconnecting")
+            stop.wait(5)
+
+
+def parse_privmsg(line):
+    """(user, text) from a raw Twitch IRC chat line, or None."""
+    if " PRIVMSG #" not in line:
+        return None
+    rest = line[1:] if line.startswith("@") else line
+    if line.startswith("@"):
+        rest = rest.split(" ", 1)[1] if " " in rest else ""
+    m = re.match(r":([^!\s]+)![^\s]* PRIVMSG #\S+ :(.*)", rest)
+    if not m:
+        return None
+    return m.group(1).lower(), m.group(2)
+
+
+# --------------------------------------------------------------- ffmpeg ----
+
+# no console window, and below-normal priority so clipping never steals CPU from the game or the stream
+NO_WINDOW = (0x08000000 | 0x00004000) if os.name == "nt" else 0
+_ENCODER = {}
+
+
+def find_ffmpeg(configured="", here=""):
+    """Path to ffmpeg.exe, or "" when it is not installed."""
+    candidates = [configured] if configured else []
+    if here:
+        candidates += [os.path.join(here, "ffmpeg.exe"), os.path.join(here, "ffmpeg", "bin", "ffmpeg.exe")]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    if os.name == "nt":   # winget puts it here and the app may have started before PATH changed
+        base = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Microsoft", "WinGet", "Packages")
+        if os.path.isdir(base):
+            for root, _dirs, files in os.walk(base):
+                if "ffmpeg.exe" in files:
+                    return os.path.join(root, "ffmpeg.exe")
+    return ""
+
+
+def _nice():
+    try:
+        os.nice(10)
+    except Exception:
+        pass
+
+
+def _run(cmd, timeout=None):
+    extra = {} if os.name == "nt" else {"preexec_fn": _nice}
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
+                          creationflags=NO_WINDOW, **extra)
+
+
+def video_encoder(ffmpeg):
+    """The graphics card's H.264 encoder when there is one (NVIDIA, AMD, Intel), else the CPU one."""
+    if ffmpeg in _ENCODER:
+        return _ENCODER[ffmpeg]
+    found = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21"]
+    for name, opts in (("h264_nvenc", ["-preset", "p4", "-cq", "23"]),
+                       ("h264_amf", ["-quality", "balanced", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23"]),
+                       ("h264_qsv", ["-global_quality", "23"])):
+        try:
+            res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+                        "color=c=black:s=1080x1920:d=0.2", "-c:v", name, "-f", "null", "-"], timeout=20)
+        except Exception:
+            continue
+        if res.returncode == 0:
+            found = ["-c:v", name] + opts
+            break
+    _ENCODER[ffmpeg] = found
+    return found
+
+
+def probe(ffmpeg, path):
+    """(width, height, duration seconds) of a video, read from ffmpeg's own report."""
+    err = _run([ffmpeg, "-hide_banner", "-i", path], timeout=60).stderr.decode("utf-8", "ignore")
+    w = h = 0
+    m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", err)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+    dur = 0.0
+    m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", err)
+    if m:
+        dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    if not w:
+        raise ValueError("ffmpeg could not read a video from {}".format(os.path.basename(path)))
+    return w, h, dur
+
+
+def _even(x):
+    return max(2, int(x) // 2 * 2)
+
+
+def vertical_filter(layout, w, h, cam_rect=None):
+    """ffmpeg filter that turns a w x h frame into a 1080x1920 frame. Output label: [v]."""
+    if layout == "Center crop":
+        cw = min(w, _even(h * 9 / 16))
+        return "[0:v]crop={}:{},scale={}:{},setsar=1[v]".format(cw, h, OUT_W, OUT_H)
+    if layout == "Facecam top":
+        x, y, cw, ch = cam_rect or CLIPPER_DEFAULTS["cam_rect"]
+        x, y = max(0.0, min(0.95, float(x))), max(0.0, min(0.95, float(y)))
+        cw, ch = max(0.05, min(1.0 - x, float(cw))), max(0.05, min(1.0 - y, float(ch)))
+        cam_h, game_h = 640, OUT_H - 640
+        gw = min(w, _even(h * OUT_W / game_h))
+        return ("[0:v]split=2[a][b];"
+                "[a]crop={}:{}:{}:{},scale={}:{}:force_original_aspect_ratio=increase,crop={}:{}[cam];"
+                "[b]crop={}:{},scale={}:{}[game];"
+                "[cam][game]vstack=inputs=2,setsar=1[v]").format(
+            _even(w * cw), _even(h * ch), int(w * x), int(h * y), OUT_W, cam_h, OUT_W, cam_h,
+            gw, h, OUT_W, game_h)
+    # Blur fill
+    return ("[0:v]split=2[bg][fg];"
+            "[bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=6:2,"
+            "eq=brightness=-0.08,scale={W}:{H}[bgb];"
+            "[fg]scale={W}:-2[fgs];"
+            "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[v]").format(W=OUT_W, H=OUT_H)
+
+
+def cut_vertical(ffmpeg, src, dst, start, length, layout="Blur fill", cam_rect=None, size=None):
+    """Cut [start, start+length] out of src and save it as a vertical clip at dst."""
+    w, h, dur = size or probe(ffmpeg, src)
+    start = max(0.0, float(start))
+    if dur:
+        length = min(float(length), max(1.0, dur - start))
+    tmp = dst + ".part.mp4"
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", "{:.2f}".format(start), "-i", src,
+           "-t", "{:.2f}".format(length), "-filter_complex", vertical_filter(layout, w, h, cam_rect),
+           "-map", "[v]", "-map", "0:a:0?"] + video_encoder(ffmpeg) + [
+           "-pix_fmt", "yuv420p", "-r", "60" if _fps_is_high(ffmpeg, src) else "30",
+           "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", tmp]
+    res = _run(cmd, timeout=900)
+    if res.returncode != 0 or not os.path.isfile(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeError("ffmpeg failed: " + res.stderr.decode("utf-8", "ignore").strip()[-400:])
+    os.replace(tmp, dst)
+    return dst
+
+
+def _fps_is_high(ffmpeg, src):
+    err = _run([ffmpeg, "-hide_banner", "-i", src], timeout=60).stderr.decode("utf-8", "ignore")
+    m = re.search(r"(\d+(?:\.\d+)?) fps", err)
+    return bool(m and float(m.group(1)) > 45)
+
+
+def loudness_series(ffmpeg, path, track=0, on_progress=None, stop=None):
+    """[(seconds, dB)] every half second over a whole recording's audio."""
+    duration = probe(ffmpeg, path)[2]
+    cmd = [ffmpeg, "-hide_banner", "-nostats", "-i", path, "-map", "0:a:{}".format(track), "-vn",
+           "-af", "aresample=8000,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
+                  "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-",
+           "-f", "null", "-"]
+    extra = {} if os.name == "nt" else {"preexec_fn": _nice}
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, **extra)
+    series, t = [], 0.0
+    for raw in proc.stdout:
+        line = raw.decode("utf-8", "ignore")
+        if line.startswith("frame:"):
+            m = re.search(r"pts_time:([\d.]+)", line)
+            if m:
+                t = float(m.group(1))
+        elif "RMS_level=" in line:
+            v = line.split("=", 1)[1].strip()
+            db = -100.0 if v in ("-inf", "inf", "nan") else max(-100.0, float(v))
+            series.append((t, db))
+            if on_progress and duration and len(series) % 200 == 0:
+                on_progress(min(0.99, t / duration))
+        if stop is not None and stop.is_set():
+            proc.kill()
+            break
+    proc.wait()
+    if not series and (stop is None or not stop.is_set()):
+        raise RuntimeError("No audio found in that recording (track {}).".format(track + 1))
+    return series
+
+
+def pick_highlights(series, count=8, min_gap=45.0, min_jump=6.0):
+    """The loudest moments compared with what was usual around them: [(seconds, score dB)], by time."""
+    if len(series) < 10:
+        return []
+    levels = [d for _, d in series]
+    n, half = len(levels), 60          # 30 s either side at 2 samples per second
+    scores = []
+    for i in range(n):
+        lo, hi = max(0, i - half), min(n, i + half)
+        window = levels[lo:hi:4]       # every 4th sample keeps this fast on 4-hour streams
+        usual = statistics.median(window)
+        near = levels[max(0, i - 1):min(n, i + 2)]
+        scores.append(sum(near) / len(near) - usual)
+    order = sorted(range(n), key=lambda i: scores[i], reverse=True)
+    picked = []
+    for i in order:
+        if scores[i] < min_jump or len(picked) >= count:
+            break
+        t = series[i][0]
+        if all(abs(t - p[0]) >= min_gap for p in picked):
+            picked.append((t, round(scores[i], 1)))
+    return sorted(picked)
+
+
+def score_recording(series, live=(), count=8, min_gap=45.0, min_jump=6.0):
+    """Best moments of a recording from its sound plus moments logged live (chat, mic, game, buttons).
+
+    series: [(seconds, dB)] from loudness_series. live: [(seconds into the recording, kind)].
+    Returns [{"t", "score", "kind"}] sorted by time."""
+    n = len(series)
+    if n < 10:
+        return []
+    levels = [d for _, d in series]
+    step = series[1][0] - series[0][0] if n > 1 and series[1][0] > series[0][0] else 0.5
+    half = max(2, int(30 / step))
+    usual = []
+    for i in range(n):
+        lo, hi = max(0, i - half), min(n, i + half)
+        usual.append(statistics.median(levels[lo:hi:4]))
+    spike = []
+    for i in range(n):
+        near = levels[max(0, i - 1):min(n, i + 2)]
+        spike.append(sum(near) / len(near) - usual[i])
+    hot = [1 if levels[i] - usual[i] >= 8 else 0 for i in range(n)]
+    span = max(1, int(10 / step))
+    density = []
+    for i in range(n):
+        lo, hi = i - span, i + span
+        density.append(sum(hot[max(0, lo):min(n, hi)]))
+    scores = [spike[i] + 1.5 * max(0, density[i] - 2) for i in range(n)]
+    kinds = ["action burst" if density[i] >= 6 else "loud moment" for i in range(n)]
+    for t, kind in live:
+        w = MOMENT_WEIGHT.get(kind.split(" by ")[0], 6.0)
+        lo, hi = int((t - 15) / step), int((t + 3) / step)
+        for i in range(max(0, lo), min(n, hi + 1)):
+            if w > 0:
+                scores[i] += w
+                kinds[i] = kind.split(" by ")[0]
+    order = sorted(range(n), key=lambda i: scores[i], reverse=True)
+    picked = []
+    for i in order:
+        if scores[i] < min_jump or len(picked) >= count:
+            break
+        t = series[i][0]
+        if all(abs(t - p["t"]) >= min_gap for p in picked):
+            picked.append({"t": t, "score": round(scores[i], 1), "kind": kinds[i]})
+    return sorted(picked, key=lambda p: p["t"])
+
+
+def long_segments(moments, duration, count=6, join=90.0, before=45.0, after=30.0, longest=240.0):
+    """Groups nearby moments into longer stretches for long-form editing: [(start, end, score, kinds)]."""
+    groups = []
+    for m in sorted(moments, key=lambda m: m["t"]):
+        if groups and m["t"] - groups[-1][-1]["t"] <= join:
+            groups[-1].append(m)
+        else:
+            groups.append([m])
+    segs = []
+    for g in groups:
+        start = max(0.0, g[0]["t"] - before)
+        end = min(duration or 1e12, g[-1]["t"] + after)
+        if end - start > longest:
+            end = start + longest
+        kinds = sorted({m["kind"] for m in g})
+        segs.append((start, end, round(sum(m["score"] for m in g), 1), kinds))
+    segs.sort(key=lambda s: s[2], reverse=True)
+    return sorted(segs[:count])
+
+
+def copy_cut(ffmpeg, src, dst, start, length):
+    """Cut a piece out without re-encoding (fast, full quality, all audio tracks). Starts on a keyframe."""
+    tmp = dst + ".part" + os.path.splitext(dst)[1]
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", "{:.2f}".format(max(0.0, start)), "-i", src,
+           "-t", "{:.2f}".format(length), "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+           "-avoid_negative_ts", "make_zero", tmp]
+    res = _run(cmd, timeout=900)
+    if res.returncode != 0 or not os.path.isfile(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeError("ffmpeg failed: " + res.stderr.decode("utf-8", "ignore").strip()[-400:])
+    os.replace(tmp, dst)
+    return dst
+
+
+VIDEO_EXT = (".mkv", ".mp4", ".flv", ".mov", ".ts")
+
+
+def find_new_recordings(folders, scanned, skip_dirs=(), min_bytes=300_000_000, max_age_days=3, quiet_for=120):
+    """Stream recordings in these folders (top level only) that are finished and not scanned yet."""
+    now = time.time()
+    found = []
+    skip = [os.path.normcase(os.path.abspath(d)) for d in skip_dirs if d]
+    for folder in folders:
+        if not folder or not os.path.isdir(folder):
+            continue
+        if any(os.path.normcase(os.path.abspath(folder)).startswith(d) for d in skip):
+            continue
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if not name.lower().endswith(VIDEO_EXT) or name.lower().startswith("replay"):
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if st.st_size < min_bytes or now - st.st_mtime < quiet_for or now - st.st_mtime > max_age_days * 86400:
+                continue
+            key = os.path.normcase(os.path.abspath(path))
+            if key in scanned:
+                continue
+            found.append(path)
+    return sorted(set(found), key=os.path.getmtime)
+
+
+def write_moments_csv(path, rows):
+    """rows: dicts with time, kind, score, short, highlight, long."""
+    import csv
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["time in recording", "kind", "score", "vertical short", "horizontal highlight", "long-form segment"])
+        for r in rows:
+            w.writerow([r.get("time", ""), r.get("kind", ""), r.get("score", ""), r.get("short", ""),
+                        r.get("highlight", ""), r.get("long", "")])
+
+
+# --------------------------------------------------------------- naming ----
+
+def slug(text, limit=28):
+    s = re.sub(r"[^a-z0-9]+", "-", str(text).lower()).strip("-")
+    return (s[:limit].strip("-")) or "stream"
+
+
+def clip_name(game, reason, when=None):
+    """2026-12-01_21-04-33_war-thunder_loud-moment.mp4"""
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(when or time.time()))
+    return "{}_{}_{}.mp4".format(stamp, slug(game), slug(reason, 20))
+
+
+def unique_path(folder, name):
+    path = os.path.join(folder, name)
+    base, ext = os.path.splitext(path)
+    n = 2
+    while os.path.exists(path):
+        path = "{}-{}{}".format(base, n, ext)
+        n += 1
+    return path
+
+
+def default_out_dir():
+    wip = os.path.join("D:\\", "Edits", "WIP")
+    if os.name == "nt" and os.path.isdir(wip):
+        return os.path.join(wip, "ForClaude", "Auto Clipper")
+    home = os.path.expanduser("~")
+    videos = os.path.join(home, "Videos")
+    return os.path.join(videos if os.path.isdir(videos) else home, "FoxDen Clips")
+
+
+def mmss(seconds):
+    seconds = int(seconds)
+    return "{}:{:02d}:{:02d}".format(seconds // 3600, seconds // 60 % 60, seconds % 60)
+
+
+# ================================================================== page ====
+
+class ClipperPage(ctk.CTkFrame):
+    """Auto Clipper: saves highlight moments from OBS and turns them into vertical clips. Never posts."""
+
+    MIC_KINDS = ("wasapi_input_capture", "coreaudio_input_capture", "pulse_input_capture", "alsa_input_capture")
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        s = clipper.merged_settings(app.cfg.get("clipper")) if clipper else {}
+        self.s = s
+        self.running = False
+        self.events = queue.Queue()      # from the OBS event thread, chat thread and clip worker
+        self.jobs = queue.Queue()        # clips waiting for ffmpeg
+        self.event_client = None
+        self.chat = None
+        self.chat_heat = self.loud_heat = self.gate = None
+        self.pending = None              # (save_at, reason, manual)
+        self.waiting_save = None         # (reason, asked_at)
+        self.made = []                   # (time text, reason, path)
+        self.mic_db = -100.0
+        self.mic_seen = 0.0
+        self.scan_stop = None
+        self.retry_at = 0.0
+        self.chat_state = "off"
+        self.action_heat = None
+        self.game_db = -100.0
+        self.streaming = None            # OBS stream state as last seen (None = unknown)
+        self.auto_started = False
+        self.started_record = False
+        self.stream_check_at = 0.0
+        self.scan_check_at = time.monotonic() + 30
+        self.scanning = False
+        self.record_dir = ""
+        threading.Thread(target=self.clip_worker, daemon=True).start()
+
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)
+        host.pack(fill="both", expand=True)
+        page_header(host, "Auto Clipper", "Catches your best moments by itself while you stream, then scans the "
+                                          "recording afterwards. Nothing is ever posted; clips only go to a folder.").pack(
+            fill="x", padx=24, pady=(20, 10))
+        if clipper is None:
+            card = make_card(host)
+            card.pack(fill="x", padx=24, pady=6)
+            make_label(card, "foxden_clipper.py is missing. Put it in the same folder as this app, then restart.",
+                       color=RED, wraplength=720, justify="left").pack(anchor="w", padx=14, pady=14)
+            return
+
+        # -- status + big buttons
+        c0 = make_card(host)
+        c0.pack(fill="x", padx=24, pady=6)
+        self.status_lbl = make_label(c0, "", size=12, color=MUTED, justify="left", wraplength=760)
+        self.status_lbl.pack(anchor="w", padx=14, pady=(12, 6))
+        row = ctk.CTkFrame(c0, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(2, 12))
+        self.start_btn = make_button(row, "Start auto clipping", self.toggle, kind="primary", width=190, height=42)
+        self.start_btn.pack(side="left")
+        make_button(row, "Clip that!", self.clip_now, width=130, height=42).pack(side="left", padx=10)
+        make_button(row, "Open clips folder", self.open_folder, width=150, height=42).pack(side="left")
+        self.mic_lbl = make_label(row, "", size=12, color=MUTED)
+        self.mic_lbl.pack(side="left", padx=14)
+
+        # -- fully automatic
+        ca = make_card(host)
+        ca.pack(fill="x", padx=24, pady=6)
+        make_label(ca, "Fully automatic", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        self.auto_start_var = tk.BooleanVar(value=s["auto_start"])
+        self.auto_record_var = tk.BooleanVar(value=s["auto_record"])
+        self.auto_scan_var = tk.BooleanVar(value=s["auto_scan"])
+        for text, var in (("Start auto clipping by itself when OBS starts streaming, and stop when the stream ends",
+                           self.auto_start_var),
+                          ("Also record the stream in OBS (needed for long-form and for the scan afterwards)",
+                           self.auto_record_var),
+                          ("After the stream, scan new recordings by itself (never while you're live)",
+                           self.auto_scan_var)):
+            ctk.CTkSwitch(ca, text=text, variable=var, command=self.save, progress_color=ACCENT,
+                          text_color=TEXT).pack(anchor="w", padx=14, pady=3)
+        arow = ctk.CTkFrame(ca, fg_color="transparent")
+        arow.pack(fill="x", padx=14, pady=(6, 12))
+        make_button(arow, "Scan new recordings now", self.scan_new_now, width=200).pack(side="left")
+        make_label(arow, "Leave the app open: closing the window just minimizes it while it watches OBS. Keep Remember ticked.",
+                   color=MUTED, size=12).pack(side="left", padx=10)
+
+        # -- triggers
+        c1 = make_card(host)
+        c1.pack(fill="x", padx=24, pady=6)
+        make_label(c1, "What makes a clip", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        self.chat_var = tk.BooleanVar(value=s["enabled_chat"])
+        self.audio_var = tk.BooleanVar(value=s["enabled_audio"])
+        self.cmd_var = tk.BooleanVar(value=s["chat_command"])
+        self.action_var = tk.BooleanVar(value=s["enabled_action"])
+        for text, var in (("Twitch chat suddenly gets busy or starts laughing (uses the Twitch name in Settings, read only)",
+                           self.chat_var),
+                          ("You suddenly get loud on your mic (yelling, laughing; a close call when the game just went bang)",
+                           self.audio_var),
+                          ("Game sound piles up: several big bangs close together (multi-kills, big fights)", self.action_var),
+                          ("A viewer types !clip in Twitch chat", self.cmd_var)):
+            ctk.CTkCheckBox(c1, text=text, variable=var, fg_color=ACCENT, hover_color=ACCENT_HOVER,
+                            text_color=TEXT, command=self.save).pack(anchor="w", padx=14, pady=3)
+        make_label(c1, "Your own OBS 'Save Replay' hotkey or Stream Deck button also makes a clip.",
+                   size=12, color=MUTED).pack(anchor="w", padx=14, pady=(2, 4))
+        g = ctk.CTkFrame(c1, fg_color="transparent")
+        g.pack(fill="x", padx=14, pady=(4, 12))
+        self.sens_var = tk.StringVar(value=s["sensitivity"])
+        self.mic_var = tk.StringVar(value=s["mic_input"] or "(first mic found)")
+        make_label(g, "Sensitivity", color=MUTED, size=12).grid(row=0, column=0, sticky="w", pady=3)
+        make_combo(g, self.sens_var, list(clipper.SENSITIVITY), width=160).grid(row=0, column=1, sticky="w", padx=10)
+        make_label(g, "Mic to watch", color=MUTED, size=12).grid(row=1, column=0, sticky="w", pady=3)
+        self.mic_combo = make_combo(g, self.mic_var, ["(first mic found)"], width=260)
+        self.mic_combo.grid(row=1, column=1, sticky="w", padx=10)
+        self.game_var = tk.StringVar(value=s["game_input"] or "(first desktop audio found)")
+        make_label(g, "Game sound to watch", color=MUTED, size=12).grid(row=2, column=0, sticky="w", pady=3)
+        self.game_combo = make_combo(g, self.game_var, ["(first desktop audio found)"], width=260)
+        self.game_combo.grid(row=2, column=1, sticky="w", padx=10)
+        self.game_lbl = make_label(g, "", color=MUTED, size=12)
+        self.game_lbl.grid(row=2, column=2, sticky="w", padx=6)
+        self.sens_var.trace_add("write", lambda *a: self.save())
+        self.mic_var.trace_add("write", lambda *a: self.save())
+        self.game_var.trace_add("write", lambda *a: self.save())
+
+        # -- clip shape
+        c2 = make_card(host)
+        c2.pack(fill="x", padx=24, pady=6)
+        make_label(c2, "Clip shape (1080 x 1920 vertical)", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        self.layout_var = tk.StringVar(value=s["layout"])
+        for name, hint in clipper.LAYOUTS.items():
+            ctk.CTkRadioButton(c2, text="{}: {}".format(name, hint), variable=self.layout_var, value=name,
+                               fg_color=ACCENT, text_color=TEXT, command=self.save).pack(anchor="w", padx=14, pady=3)
+        cam = ctk.CTkFrame(c2, fg_color="transparent")
+        cam.pack(fill="x", padx=14, pady=(6, 2))
+        make_label(cam, "Facecam box %", color=MUTED, size=12).pack(side="left")
+        self.cam_vars = []
+        for label, value in zip(("left", "top", "width", "height"), s["cam_rect"]):
+            var = tk.StringVar(value=str(round(float(value) * 100, 1)))
+            self.cam_vars.append(var)
+            make_label(cam, label, color=MUTED, size=11).pack(side="left", padx=(10, 2))
+            make_entry(cam, var, width=52).pack(side="left")
+        cam2 = ctk.CTkFrame(c2, fg_color="transparent")
+        cam2.pack(fill="x", padx=14, pady=(4, 2))
+        self.cam_src_var = tk.StringVar(value="")
+        self.cam_combo = make_combo(cam2, self.cam_src_var, [""], width=240)
+        self.cam_combo.pack(side="left")
+        make_button(cam2, "Read facecam box from OBS", self.read_cam, width=210).pack(side="left", padx=10)
+        make_label(cam2, "pick your camera source, it's read from the scene on air", color=MUTED,
+                   size=11).pack(side="left")
+        t = ctk.CTkFrame(c2, fg_color="transparent")
+        t.pack(fill="x", padx=14, pady=(8, 2))
+        self.before_var = tk.StringVar(value=str(s["seconds_before"]))
+        self.after_var = tk.StringVar(value=str(s["seconds_after"]))
+        self.cool_var = tk.StringVar(value=str(s["cooldown"]))
+        for label, var in (("Seconds before the moment", self.before_var), ("after", self.after_var),
+                           ("Min. seconds between auto clips", self.cool_var)):
+            make_label(t, label, color=MUTED, size=12).pack(side="left", padx=(0, 4))
+            make_entry(t, var, width=50).pack(side="left", padx=(0, 14))
+        f = ctk.CTkFrame(c2, fg_color="transparent")
+        f.pack(fill="x", padx=14, pady=(8, 12))
+        self.out_var = tk.StringVar(value=s["out_dir"] or clipper.default_out_dir())
+        make_label(f, "Clips folder", color=MUTED, size=12).pack(side="left", padx=(0, 6))
+        make_entry(f, self.out_var, width=420).pack(side="left")
+        make_button(f, "Browse", self.pick_folder, width=80).pack(side="left", padx=8)
+        make_button(f, "Save", self.save_clicked, width=70).pack(side="left")
+
+        # -- old recordings
+        c3 = make_card(host)
+        c3.pack(fill="x", padx=24, pady=6)
+        make_label(c3, "Clip a recording by hand", bold=True).pack(anchor="w", padx=14, pady=(12, 2))
+        make_label(c3, "Pick a stream recording (mp4, mkv, flv). Its best moments (sound, action, and anything chat or "
+                       "the mic flagged live) become vertical shorts, horizontal highlights and long-form pieces, "
+                       "with a moments.csv list. A 3-hour stream takes a few minutes.",
+                   color=MUTED, size=12, wraplength=760, justify="left").pack(anchor="w", padx=14)
+        r3 = ctk.CTkFrame(c3, fg_color="transparent")
+        r3.pack(fill="x", padx=14, pady=(8, 4))
+        self.rec_var = tk.StringVar(value="")
+        self.count_var = tk.StringVar(value=str(s["scan_count"]))
+        make_entry(r3, self.rec_var, width=420, placeholder="D:\\Videos\\2026-12-01 20-00-00.mkv").pack(side="left")
+        make_button(r3, "Browse", self.pick_recording, width=80).pack(side="left", padx=8)
+        make_label(r3, "Clips", color=MUTED, size=12).pack(side="left", padx=(6, 4))
+        make_entry(r3, self.count_var, width=44).pack(side="left")
+        self.scan_btn = make_button(r3, "Find highlights", self.scan, kind="primary", width=140)
+        self.scan_btn.pack(side="left", padx=10)
+        self.scan_bar = ctk.CTkProgressBar(c3, progress_color=ACCENT, width=560)
+        self.scan_bar.set(0)
+        self.scan_bar.pack(anchor="w", padx=14, pady=(6, 2))
+        self.scan_lbl = make_label(c3, "", color=MUTED, size=12, wraplength=760, justify="left")
+        self.scan_lbl.pack(anchor="w", padx=14, pady=(0, 12))
+
+        # -- clips made
+        c4 = make_card(host)
+        c4.pack(fill="x", padx=24, pady=(6, 20))
+        make_label(c4, "Clips made this session", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        self.list_box = ctk.CTkFrame(c4, fg_color="transparent")
+        self.list_box.pack(fill="x", padx=14, pady=(0, 12))
+        self.draw_list()
+        self.update_status()
+        self.after(200, self.poll)
+
+    # -- settings ---------------------------------------------------------------
+
+    def _num(self, var, default, lo, hi):
+        try:
+            return max(lo, min(hi, float(var.get())))
+        except (ValueError, tk.TclError):
+            return default
+
+    def collect(self):
+        s = self.s
+        s["enabled_chat"], s["enabled_audio"], s["chat_command"] = (
+            bool(self.chat_var.get()), bool(self.audio_var.get()), bool(self.cmd_var.get()))
+        s["sensitivity"] = self.sens_var.get() if self.sens_var.get() in clipper.SENSITIVITY else "Medium"
+        mic = self.mic_var.get()
+        s["mic_input"] = "" if mic.startswith("(") else mic
+        s["layout"] = self.layout_var.get()
+        s["cam_rect"] = [self._num(v, d * 100, 0, 100) / 100.0
+                         for v, d in zip(self.cam_vars, clipper.CLIPPER_DEFAULTS["cam_rect"])]
+        s["seconds_before"] = int(self._num(self.before_var, 30, 3, 120))
+        s["seconds_after"] = int(self._num(self.after_var, 15, 0, 60))
+        s["cooldown"] = int(self._num(self.cool_var, 45, 5, 3600))
+        s["scan_count"] = int(self._num(self.count_var, 8, 1, 40))
+        s["enabled_action"] = bool(self.action_var.get())
+        game = self.game_var.get()
+        s["game_input"] = "" if game.startswith("(") else game
+        s["auto_start"], s["auto_record"], s["auto_scan"] = (
+            bool(self.auto_start_var.get()), bool(self.auto_record_var.get()), bool(self.auto_scan_var.get()))
+        out = self.out_var.get().strip()
+        s["out_dir"] = "" if out == clipper.default_out_dir() else out
+        if self.chat_heat:
+            self.chat_heat.set_sensitivity(s["sensitivity"])
+            self.loud_heat.set_sensitivity(s["sensitivity"])
+            self.action_heat.set_sensitivity(s["sensitivity"])
+            self.gate.cooldown = s["cooldown"]
+        return s
+
+    def save(self):
+        self.app.cfg["clipper"] = dict(self.collect())
+        self.app.save_cfg()
+
+    def save_clicked(self):
+        self.save()
+        self.app.flash("Clipper settings saved")
+
+    def out_dir(self):
+        return self.s["out_dir"] or clipper.default_out_dir()
+
+    def ffmpeg(self):
+        return clipper.find_ffmpeg(self.s.get("ffmpeg", ""), HERE)
+
+    def refresh(self):
+        if clipper is None:
+            return
+        session = self.app.session
+        mics = [n for n, k in session.kinds.items() if k in self.MIC_KINDS] or list(session.kinds)
+        self.mic_combo.configure(values=["(first mic found)"] + mics)
+        games = [n for n, k in session.kinds.items() if "output_capture" in k or "game_capture" in k
+                 or "application_audio" in k]
+        self.game_combo.configure(values=["(first desktop audio found)"] + (games or list(session.kinds)))
+        others = [n for n, k in session.kinds.items() if k not in self.MIC_KINDS and "output_capture" not in k]
+        self.cam_combo.configure(values=others or [""])
+        if not self.cam_src_var.get():
+            cams = [n for n, k in session.kinds.items() if k in ("dshow_input", "av_capture_input", "v4l2_input")]
+            if cams:
+                self.cam_src_var.set(cams[0])
+        self.update_status()
+
+    def update_status(self):
+        lines = []
+        ff = self.ffmpeg()
+        if not ff:
+            lines.append("ffmpeg is not installed, so clips can't be cut yet. It's free: open PowerShell and run  "
+                         "winget install Gyan.FFmpeg  then restart this app.")
+        if not self.app.session.connected:
+            lines.append("Connect to OBS (top right) to clip live. 'Clip an old recording' works without OBS.")
+        if self.running:
+            parts = ["Auto clipping is ON."]
+            if self.s["enabled_chat"] or self.s["chat_command"]:
+                parts.append("Chat: {}.".format(self.chat_state))
+            if self.s["enabled_audio"]:
+                parts.append("Mic: {}.".format(self.mic_name() or "no mic found in OBS"))
+            if self.s["enabled_action"]:
+                parts.append("Game sound: {}.".format(self.game_name_input() or "no desktop audio found in OBS"))
+            if self.event_client is None:
+                parts.append("Waiting for OBS events...")
+            lines.append(" ".join(parts))
+        elif self.scanning:
+            lines.append("Scanning a recording for highlights (see below). Clips go to: " + self.out_dir())
+        elif not lines:
+            if self.s["auto_start"]:
+                lines.append("Ready. Auto clipping starts by itself when you go live. Clips go to: " + self.out_dir())
+            else:
+                lines.append("Ready. Click Start auto clipping when you go live. Clips go to: " + self.out_dir())
+        self.status_lbl.configure(text="\n".join(lines), text_color=AMBER if not ff else (GREEN if self.running else MUTED))
+        self.start_btn.configure(text="Stop auto clipping" if self.running else "Start auto clipping")
+
+    def game_name_input(self):
+        name = self.s["game_input"]
+        kinds = self.app.session.kinds
+        if name:
+            return name
+        for n, k in kinds.items():
+            if "output_capture" in k:
+                return n
+        return "Desktop Audio" if "Desktop Audio" in kinds else ""
+
+    def mic_name(self):
+        name = self.s["mic_input"]
+        kinds = self.app.session.kinds
+        if name:
+            return name
+        for n, k in kinds.items():
+            if k in self.MIC_KINDS:
+                return n
+        return "Mic/Aux" if "Mic/Aux" in kinds else ""
+
+    # -- start / stop -----------------------------------------------------------
+
+    def toggle(self):
+        if self.running:
+            self.stop()
+        else:
+            self.start()
+
+    def start(self, quiet=False):
+        self.save()
+        session = self.app.session
+        if not session.connected:
+            if not quiet:
+                messagebox.showinfo("Connect first", "Connect to OBS first (password box, top right).")
+            return
+        if not self.ffmpeg():
+            if quiet:
+                self.app.flash("Auto Clipper can't start: install ffmpeg (winget install Gyan.FFmpeg)", RED, 15000)
+            else:
+                messagebox.showinfo("ffmpeg needed", "ffmpeg (free) cuts the clips.\n\nOpen PowerShell and run:\n"
+                                    "winget install Gyan.FFmpeg\n\nThen close and reopen FoxDen Switcher.")
+            return
+        if not self.ensure_replay_buffer(quiet):
+            return
+        s = self.s
+        self.chat_heat = clipper.ChatHeat(s["sensitivity"])
+        self.loud_heat = clipper.LoudnessHeat(s["sensitivity"])
+        self.action_heat = clipper.ActionHeat(s["sensitivity"])
+        self.gate = clipper.ClipGate(s["cooldown"], s["max_per_hour"])
+        self.pending = self.waiting_save = None
+        self.chat_state = "off"
+        if s["enabled_chat"] or s["chat_command"]:
+            channel = str(self.app.cfg["settings"].get("twitch_name", "")).strip()
+            if channel:
+                self.chat_state = "connecting to #" + channel.lstrip("#").lower()
+                self.chat = clipper.ChatListener(
+                    channel, lambda u, t: self.events.put(("chat", time.monotonic(), u, t)),
+                    lambda st: self.events.put(("chat_status", st)))
+                self.chat.start()
+            else:
+                self.chat_state = "off (type your Twitch name in Settings)"
+        self.running = True
+        self.connect_events()
+        self.update_status()
+        self.app.flash("Auto clipping is on")
+
+    def ensure_replay_buffer(self, quiet=False):
+        client = self.app.session.client
+        try:
+            if client.get_replay_buffer_status().output_active:
+                return True
+            client.start_replay_buffer()
+            return True
+        except Exception as exc:
+            if quiet:
+                self.app.flash("Auto Clipper can't start: turn on the Replay Buffer in OBS (Settings > Output)",
+                               RED, 15000)
+                return False
+            messagebox.showinfo(
+                "Turn on the OBS Replay Buffer",
+                "OBS's Replay Buffer is off, and it keeps the last minute of your stream so it can be clipped.\n\n"
+                "In OBS: Settings > Output > Replay Buffer > tick Enable Replay Buffer, set Maximum Replay "
+                "Time to 60 seconds, click OK. Then click Start auto clipping again.\n\n(OBS said: {})".format(exc))
+            return False
+
+    def connect_events(self):
+        """Second OBS connection that only listens: replay saved + mic levels. Runs in its own thread."""
+        o = self.app.cfg["obs"]
+        password = self.app.session.password
+        meters = self.s["enabled_audio"] or self.s["enabled_action"]
+        subs = obs.Subs.OUTPUTS | (obs.Subs.INPUTVOLUMEMETERS if meters else 0)
+        self.retry_at = time.monotonic() + 8
+
+        def work():
+            try:
+                ec = obs.EventClient(host=o["host"], port=int(o["port"]), password=password, timeout=5, subs=subs)
+            except Exception as exc:
+                self.events.put(("ec_failed", str(exc)))
+                return
+
+            def on_replay_buffer_saved(data):
+                self.events.put(("saved", getattr(data, "saved_replay_path", "")))
+
+            def on_input_volume_meters(data):
+                self.events.put(("meters", time.monotonic(), getattr(data, "inputs", [])))
+            ec.callback.register([on_replay_buffer_saved, on_input_volume_meters])
+            self.events.put(("ec", ec))
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop(self):
+        self.running = False
+        if self.chat is not None:
+            self.chat.stop()
+            self.chat = None
+        ec, self.event_client = self.event_client, None
+        if ec is not None:
+            threading.Thread(target=lambda: self._close(ec), daemon=True).start()
+        self.pending = None
+        self.update_status()
+        self.app.flash("Auto clipping is off", MUTED)
+
+    @staticmethod
+    def _close(ec):
+        try:
+            ec.base_client.ws.close()
+        except Exception:
+            pass
+
+    # -- triggers ---------------------------------------------------------------
+
+    def clip_now(self):
+        if not self.app.session.connected:
+            messagebox.showinfo("Connect first", "Connect to OBS first (password box, top right).")
+            return
+        if not self.running and not self.ensure_replay_buffer():
+            return
+        self.trigger("manual", 0, manual=True)
+
+    def log_moment(self, reason):
+        """Every moment spotted live is remembered, so the scan of the recording afterwards uses it too."""
+        try:
+            folder = self.out_dir()
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, "live_moments.jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"wall": time.time(), "kind": reason}) + "\n")
+        except Exception:
+            pass
+
+    def trigger(self, reason, delay, manual=False):
+        now = time.monotonic()
+        self.log_moment(reason)
+        if self.pending is not None:
+            return                       # a save is already on its way and will include this moment
+        if self.gate is None:
+            self.gate = clipper.ClipGate(self.s["cooldown"], self.s["max_per_hour"])
+        if not self.gate.allow(now, manual):
+            return
+        self.pending = (now + delay, reason, manual)
+        self.app.flash("Clipping: {} (saving in {}s)".format(reason, int(delay)) if delay else "Clipping...", ACCENT)
+
+    def poll(self):
+        try:
+            self._poll()
+        except Exception:
+            traceback.print_exc()        # one bad event must never stop the clipper
+        self.after(200, self.poll)
+
+    def _poll(self):
+        now = time.monotonic()
+        while True:
+            try:
+                ev = self.events.get_nowait()
+            except queue.Empty:
+                break
+            kind = ev[0]
+            if kind == "ec":
+                if self.running:
+                    self.event_client = ev[1]
+                else:
+                    self._close(ev[1])
+                self.update_status()
+            elif kind == "ec_failed":
+                self.event_client = None
+            elif kind == "chat_status" and self.running:
+                channel = self.chat.channel if self.chat else ""
+                self.chat_state = ("listening to #" + channel) if ev[1] == "listening" else "reconnecting to chat"
+                self.update_status()
+            elif kind == "chat" and self.running:
+                _, t, user, text = ev
+                if self.s["chat_command"] and text.strip().lower().startswith("!clip"):
+                    self.trigger("chat clip by " + user, 3)
+                elif self.s["enabled_chat"]:
+                    self.chat_heat.add(t, user, text)
+            elif kind == "meters" and self.running:
+                self.on_meters(ev[1], ev[2])
+            elif kind == "saved":
+                self.on_saved(ev[1])
+            elif kind == "done":
+                self.made.insert(0, (time.strftime("%H:%M:%S"), ev[1], ev[2]))
+                self.draw_list()
+                self.app.flash("Clip saved: " + os.path.basename(ev[2]), GREEN, 8000)
+            elif kind == "failed":
+                self.app.flash("Clip failed: " + ev[1][:120], RED, 12000)
+            elif kind == "scan":
+                self.on_scan_event(ev[1:])
+            elif kind == "scanned":
+                self.mark_scanned(ev[1])
+
+        self.watch_stream(now)
+        if not self.running:
+            return
+        if self.s["enabled_chat"] and self.chat_heat is not None:
+            reason = self.chat_heat.check(now)
+            if reason:
+                self.trigger(reason, 3)
+        if self.pending and now >= self.pending[0]:
+            _, reason, _manual = self.pending
+            self.pending = None
+            if self.app.session.connected:
+                try:
+                    self.app.session.client.save_replay_buffer()
+                    self.waiting_save = (reason, now)
+                except Exception as exc:
+                    self.app.flash("OBS would not save the replay: {}".format(exc), RED, 10000)
+        if self.waiting_save and now - self.waiting_save[1] > 6:
+            # no 'saved' event came (event connection down): ask OBS for the file instead
+            try:
+                path = self.app.session.client.get_last_replay_buffer_replay().saved_replay_path
+                self.on_saved(path)
+            except Exception:
+                self.waiting_save = None
+        # the listening connection drops when OBS restarts: bring it back
+        ec = self.event_client
+        if (ec is None or not ec.worker.is_alive()) and now >= self.retry_at and self.app.session.connected:
+            self.event_client = None
+            self.connect_events()
+        if self.s["enabled_audio"] and now - self.mic_seen < 2:
+            self.mic_lbl.configure(text="Mic {:.0f} dB".format(self.mic_db))
+        elif self.s["enabled_audio"]:
+            self.mic_lbl.configure(text="")
+        if self.s["enabled_action"] and now - getattr(self, "game_seen", 0) < 2:
+            self.game_lbl.configure(text="{:.0f} dB".format(self.game_db))
+
+    def watch_stream(self, now):
+        """Goes live / stream ended: start or stop clipping and recording, and scan recordings when offline."""
+        session = self.app.session
+        if session.connected and now >= self.stream_check_at:
+            self.stream_check_at = now + 3
+            try:
+                live = bool(session.client.get_stream_status().output_active)
+            except Exception:
+                live = None
+            if not self.record_dir:
+                try:
+                    self.record_dir = session.client.get_record_directory().record_directory
+                except Exception:
+                    pass
+            if live and self.streaming is False or live and self.streaming is None:
+                self.went_live()
+            elif live is False and self.streaming:
+                self.stream_ended()
+            if live is not None:
+                self.streaming = live
+        if (self.s["auto_scan"] and not self.streaming and not self.scanning and self.scan_stop is None
+                and now >= self.scan_check_at):
+            self.scan_check_at = now + 180
+            self.scan_new(auto=True)
+
+    def went_live(self):
+        if self.scan_stop is not None:       # never scan while live: it would take CPU from the stream
+            self.scan_stop.set()
+            self.auto_paused_scan = True
+        if self.s["auto_record"]:
+            try:
+                if not self.app.session.client.get_record_status().output_active:
+                    self.app.session.client.start_record()
+                    self.started_record = True
+            except Exception as exc:
+                self.app.flash("Could not start the OBS recording: {}".format(exc), AMBER, 10000)
+        if self.s["auto_start"] and not self.running:
+            self.start(quiet=True)
+            self.auto_started = self.running
+        self.update_status()
+
+    def stream_ended(self):
+        if self.auto_started and self.running:
+            self.stop()
+        self.auto_started = False
+        if self.started_record:
+            try:
+                self.app.session.client.stop_record()
+            except Exception:
+                pass
+            self.started_record = False
+        self.scan_check_at = time.monotonic() + 45   # give OBS time to finish writing the file
+        if self.s["auto_scan"]:
+            self.app.flash("Stream over: the recording will be scanned for highlights in about a minute", ACCENT, 12000)
+
+    def scan_folders(self):
+        folders = [self.record_dir, self.s.get("record_dir", "")]
+        if os.name == "nt":
+            folders.append(os.path.join("D:\\", "Edits", "WIP"))
+        return [f for f in folders if f]
+
+    def scanned_list(self):
+        try:
+            with open(os.path.join(self.out_dir(), ".scanned.json"), "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def mark_scanned(self, path):
+        data = self.scanned_list()
+        data[os.path.normcase(os.path.abspath(path))] = time.strftime("%Y-%m-%d %H:%M")
+        try:
+            os.makedirs(self.out_dir(), exist_ok=True)
+            atomic_write_text(os.path.join(self.out_dir(), ".scanned.json"), json.dumps(data, indent=1))
+        except Exception:
+            pass
+
+    def scan_new(self, auto=False):
+        if not self.ffmpeg():
+            return 0
+        if self.record_dir and self.s.get("record_dir") != self.record_dir:
+            self.s["record_dir"] = self.record_dir
+        found = clipper.find_new_recordings(self.scan_folders(), self.scanned_list(), [self.out_dir()])
+        if found:
+            self.start_scan(found[0], auto=auto)
+        return len(found)
+
+    def scan_new_now(self):
+        if self.scan_stop is not None:
+            messagebox.showinfo("Busy", "A scan is already running.")
+            return
+        if self.streaming:
+            if not messagebox.askyesno("You're live", "Scanning takes CPU while you stream. Scan anyway?"):
+                return
+        if not self.ffmpeg():
+            messagebox.showinfo("ffmpeg needed", "Open PowerShell and run:\nwinget install Gyan.FFmpeg\n\n"
+                                "Then close and reopen FoxDen Switcher.")
+            return
+        n = self.scan_new()
+        if not n:
+            messagebox.showinfo("Nothing new", "No new stream recordings found (bigger than 300 MB, from the last 3 "
+                                "days) in:\n\n" + "\n".join(self.scan_folders() or ["(connect to OBS first)"]))
+
+    def on_meters(self, t, inputs):
+        mic, game = self.mic_name(), self.game_name_input()
+        for item in inputs or []:
+            name = item.get("inputName")
+            if name not in (mic, game):
+                continue
+            levels = item.get("inputLevelsMul") or []
+            peak = max([ch[1] for ch in levels if len(ch) > 1] or [0.0])
+            db = clipper.LoudnessHeat.to_db(peak)
+            if name == game and self.s["enabled_action"] and self.action_heat is not None:
+                self.game_db, self.game_seen = db, time.monotonic()
+                if self.action_heat.add(t, db):
+                    self.trigger("action burst", 8)
+            if name == mic and self.s["enabled_audio"] and self.loud_heat is not None:
+                self.mic_db, self.mic_seen = db, time.monotonic()
+                reason = self.loud_heat.add(t, db)
+                if reason:
+                    if self.action_heat is not None and t - self.action_heat.last_peak <= 4:
+                        reason = "close call"
+                    self.trigger(reason, self.s["seconds_after"])
+
+    def on_saved(self, path):
+        if not path:
+            return
+        if self.waiting_save:
+            reason, _ = self.waiting_save
+            self.waiting_save = None
+            length = self.s["seconds_before"] + self.s["seconds_after"]
+        else:
+            reason, length = "obs hotkey", self.s["seconds_before"] + self.s["seconds_after"]
+        self.jobs.put(("replay", path, reason, length, self.game_name(), dict(self.s)))
+
+    def game_name(self):
+        scene = self.app.session.active_scene
+        return scene or "stream"
+
+    # -- ffmpeg worker ----------------------------------------------------------
+
+    def clip_worker(self):
+        while True:
+            job = self.jobs.get()
+            try:
+                if job[0] == "replay":
+                    self.cut_replay(*job[1:])
+                elif job[0] == "scan":
+                    self.run_scan(*job[1:])
+            except Exception as exc:
+                self.events.put(("failed", str(exc)))
+                if job[0] == "scan":
+                    self.events.put(("scan", "error", str(exc)))
+                    self.events.put(("scanned", job[1]))     # don't retry a file that fails every time
+
+    def cut_replay(self, path, reason, length, game, s):
+        ff = clipper.find_ffmpeg(s.get("ffmpeg", ""), HERE)
+        if not ff:
+            raise RuntimeError("ffmpeg is not installed (see the Auto Clipper page).")
+        for _ in range(20):                 # OBS may still be finishing the file
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                break
+            time.sleep(0.5)
+        time.sleep(1.0)
+        size = clipper.probe(ff, path)
+        day = os.path.join(s["out_dir"] or clipper.default_out_dir(), time.strftime("%Y-%m-%d") + " live")
+        name = clipper.clip_name(game, reason)
+        start = max(0.0, size[2] - length) if size[2] else 0.0
+        for sub in ("shorts", "highlights"):
+            os.makedirs(os.path.join(day, sub), exist_ok=True)
+        dst = clipper.unique_path(os.path.join(day, "shorts"), name)
+        clipper.cut_vertical(ff, path, dst, start, length, s["layout"], s["cam_rect"], size)
+        try:   # the same moment, horizontal and full quality, for editing
+            clipper.copy_cut(ff, path, clipper.unique_path(os.path.join(day, "highlights"),
+                                                           name[:-4] + os.path.splitext(path)[1]), start, length)
+        except Exception:
+            pass
+        if not s["keep_raw"]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        self.events.put(("done", reason, dst))
+
+    # -- old recordings ---------------------------------------------------------
+
+    def pick_recording(self):
+        from tkinter import filedialog
+        path = filedialog.askopenfilename(title="Pick a stream recording", filetypes=[
+            ("Videos", "*.mp4 *.mkv *.flv *.mov *.ts"), ("All files", "*.*")])
+        if path:
+            self.rec_var.set(path)
+
+    def scan(self):
+        if self.scan_stop is not None:
+            self.scan_stop.set()
+            self.scan_check_at = time.monotonic() + 3600   # a scan stopped by hand isn't restarted right away
+            return
+        path = self.rec_var.get().strip().strip('"')
+        if not os.path.isfile(path):
+            messagebox.showinfo("Pick a recording", "Pick a stream recording file first.")
+            return
+        if not self.ffmpeg():
+            messagebox.showinfo("ffmpeg needed", "Open PowerShell and run:\nwinget install Gyan.FFmpeg\n\n"
+                                "Then close and reopen FoxDen Switcher.")
+            return
+        self.start_scan(path)
+
+    def start_scan(self, path, auto=False):
+        self.save()
+        self.scan_stop = threading.Event()
+        self.scanning = True
+        self.scan_btn.configure(text="Stop")
+        self.scan_bar.set(0)
+        self.scan_lbl.configure(text="{}Listening through {}...".format(
+            "New recording found. " if auto else "", os.path.basename(path)), text_color=MUTED)
+        self.update_status()
+        self.jobs.put(("scan", path, dict(self.s), self.scan_stop))
+
+    def live_moments(self, folder, start_wall, end_wall):
+        out = []
+        try:
+            with open(os.path.join(folder, "live_moments.jsonl"), "r", encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        m = json.loads(line)
+                    except ValueError:
+                        continue
+                    if start_wall <= m.get("wall", 0) <= end_wall:
+                        out.append((m["wall"] - start_wall, str(m.get("kind", ""))))
+        except OSError:
+            pass
+        return out
+
+    def run_scan(self, path, s, stop):
+        ff = clipper.find_ffmpeg(s.get("ffmpeg", ""), HERE)
+        size = clipper.probe(ff, path)
+        base = s["out_dir"] or clipper.default_out_dir()
+        end_wall = os.path.getmtime(path)
+        start_wall = end_wall - size[2]
+        series = clipper.loudness_series(ff, path, 0, lambda p: self.events.put(("scan", "progress", p * 0.4)), stop)
+        if stop.is_set():
+            self.events.put(("scan", "stopped", ""))
+            return
+        live = self.live_moments(base, start_wall, end_wall)
+        length = s["seconds_before"] + s["seconds_after"]
+        moments = clipper.score_recording(series, live, s["scan_count"], max(45.0, length))
+        if not moments:
+            self.events.put(("scan", "end", "No moments stood out in {}.".format(os.path.basename(path))))
+            self.events.put(("scanned", path))
+            return
+        folder = os.path.join(base, clipper.slug(os.path.splitext(os.path.basename(path))[0], 40))
+        for sub in ("shorts", "highlights", "long"):
+            os.makedirs(os.path.join(folder, sub), exist_ok=True)
+        ext = os.path.splitext(path)[1]
+        rows = []
+        segs = clipper.long_segments(clipper.score_recording(series, live, s["scan_count"] * 2, 30.0), size[2],
+                                     s["long_count"])
+        steps = len(moments) + len(segs)
+        for i, m in enumerate(moments):
+            if stop.is_set():
+                self.events.put(("scan", "stopped", ""))
+                return
+            self.events.put(("scan", "progress", 0.4 + 0.6 * i / steps))
+            t = m["t"]
+            name = clipper.clip_name(m["kind"], "at-" + clipper.mmss(t).replace(":", "-"), start_wall + t)
+            short = clipper.unique_path(os.path.join(folder, "shorts"), name)
+            clipper.cut_vertical(ff, path, short, t - s["seconds_before"], length, s["layout"], s["cam_rect"], size)
+            hl = clipper.unique_path(os.path.join(folder, "highlights"), name[:-4] + ext)
+            try:
+                clipper.copy_cut(ff, path, hl, t - s["seconds_before"], length)
+            except Exception:
+                hl = ""
+            rows.append({"time": clipper.mmss(t), "kind": m["kind"], "score": m["score"],
+                         "short": os.path.basename(short), "highlight": os.path.basename(hl)})
+            self.events.put(("done", "{} at {}".format(m["kind"], clipper.mmss(t)), short))
+        for j, (a, b, score, kinds) in enumerate(segs):
+            if stop.is_set():
+                self.events.put(("scan", "stopped", ""))
+                return
+            self.events.put(("scan", "progress", 0.4 + 0.6 * (len(moments) + j) / steps))
+            name = "{:02d}_{}-{}_{}{}".format(j + 1, clipper.mmss(a).replace(":", "-"), clipper.mmss(b).replace(":", "-"),
+                                              clipper.slug("-".join(kinds), 40), ext)
+            dst = clipper.unique_path(os.path.join(folder, "long"), name)
+            try:
+                clipper.copy_cut(ff, path, dst, a, b - a)
+            except Exception:
+                continue
+            rows.append({"time": "{} to {}".format(clipper.mmss(a), clipper.mmss(b)), "kind": ", ".join(kinds),
+                         "score": score, "long": os.path.basename(dst)})
+        clipper.write_moments_csv(os.path.join(folder, "moments.csv"), rows)
+        self.events.put(("scanned", path))
+        self.events.put(("scan", "end", "Made {} shorts and {} long-form pieces in {}".format(
+            len(moments), len(segs), folder)))
+
+    def on_scan_event(self, ev):
+        kind, value = ev
+        if kind == "progress":
+            self.scan_bar.set(value)
+            self.scan_lbl.configure(text="Working... {}%".format(int(value * 100)), text_color=MUTED)
+            return
+        self.scan_stop = None
+        self.scanning = False
+        self.scan_btn.configure(text="Find highlights")
+        self.update_status()
+        if kind == "end":
+            self.scan_check_at = time.monotonic() + 5     # look for the next new recording soon
+        if kind == "end":
+            self.scan_bar.set(1)
+            self.scan_lbl.configure(text=value, text_color=GREEN)
+        elif kind == "stopped":
+            self.scan_lbl.configure(text="Stopped.", text_color=MUTED)
+        else:
+            self.scan_lbl.configure(text="Could not finish: " + value[:300], text_color=RED)
+
+    # -- facecam box from OBS ---------------------------------------------------
+
+    def read_cam(self):
+        session = self.app.session
+        name = self.cam_src_var.get().strip()
+        if not session.connected or not name:
+            messagebox.showinfo("Facecam", "Connect to OBS and pick your camera source in the box first.")
+            return
+        client, scene = session.client, session.active_scene
+        try:
+            video = client.get_video_settings()
+            base_w, base_h = float(video.base_width), float(video.base_height)
+            items = client.get_scene_item_list(scene).scene_items
+            item = next((i for i in items if i.get("sourceName") == name), None)
+            if item is None:
+                messagebox.showinfo("Facecam", "'{}' is not in the scene on air ({}).".format(name, scene))
+                return
+            tr = client.get_scene_item_transform(scene, item["sceneItemId"]).scene_item_transform
+            x, y, w, h = item_rect(tr)
+        except Exception as exc:
+            messagebox.showerror("Facecam", "Could not read it from OBS:\n{}".format(exc))
+            return
+        x0, y0 = max(0.0, x), max(0.0, y)
+        x1, y1 = min(base_w, x + w), min(base_h, y + h)
+        rect = [x0 / base_w, y0 / base_h, max(0.0, x1 - x0) / base_w, max(0.0, y1 - y0) / base_h]
+        for var, value in zip(self.cam_vars, rect):
+            var.set(str(round(value * 100, 1)))
+        self.layout_var.set("Facecam top")
+        self.save()
+        self.app.flash("Facecam box read from OBS")
+
+    def stop_all(self):
+        if self.running:
+            self.stop()
+        if self.scan_stop is not None:
+            self.scan_stop.set()
+
+    # -- misc -------------------------------------------------------------------
+
+    def pick_folder(self):
+        from tkinter import filedialog
+        path = filedialog.askdirectory(title="Where should clips go?")
+        if path:
+            self.out_var.set(path)
+            self.save()
+
+    def open_folder(self):
+        self.open_path(self.out_dir(), make=True)
+
+    @staticmethod
+    def open_path(path, make=False):
+        try:
+            if make:
+                os.makedirs(path, exist_ok=True)
+            if hasattr(os, "startfile"):
+                os.startfile(path)
+        except Exception as exc:
+            messagebox.showerror("Could not open", str(exc))
+
+    def draw_list(self):
+        for child in self.list_box.winfo_children():
+            child.destroy()
+        if not self.made:
+            make_label(self.list_box, "No clips yet.", color=MUTED, size=12).pack(anchor="w")
+            return
+        for when, reason, path in self.made[:25]:
+            row = ctk.CTkFrame(self.list_box, fg_color="transparent")
+            row.pack(fill="x", pady=2)
+            make_label(row, when, color=MUTED, size=12, width=70, anchor="w").pack(side="left")
+            make_label(row, reason, size=12, width=190, anchor="w").pack(side="left")
+            make_label(row, os.path.basename(path), color=MUTED, size=12, anchor="w").pack(side="left", padx=6)
+            make_button(row, "Play", lambda p=path: self.open_path(p), width=60, height=26).pack(side="right")
+
+
+# ===================================================================== app ====
+
+class ClipperSettingsPage(ctk.CTkFrame):
+    """OBS connection details, Twitch name and updates."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.update_info = None
+        self._upd = None
+        host = ctk.CTkScrollableFrame(self, fg_color=BG)
+        host.pack(fill="both", expand=True)
+        page_header(host, "Settings", "Where OBS lives, your Twitch name, and updates.").pack(
+            fill="x", padx=24, pady=(20, 10))
+
+        c = make_card(host)
+        c.pack(fill="x", padx=24, pady=6)
+        make_label(c, "OBS and Twitch", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        make_label(c, "In OBS: Tools > WebSocket Server Settings > tick Enable. The password is typed at the top.",
+                   color=MUTED, size=12).pack(anchor="w", padx=14)
+        g = ctk.CTkFrame(c, fg_color="transparent")
+        g.pack(fill="x", padx=14, pady=(8, 12))
+        self.host_var = tk.StringVar(value=str(app.cfg["obs"]["host"]))
+        self.port_var = tk.StringVar(value=str(app.cfg["obs"]["port"]))
+        self.twitch_var = tk.StringVar(value=app.cfg["settings"].get("twitch_name", ""))
+        for r, (label, var, w) in enumerate((("OBS host", self.host_var, 200), ("OBS port", self.port_var, 100),
+                                             ("Twitch name", self.twitch_var, 200))):
+            make_label(g, label, color=MUTED, size=12).grid(row=r, column=0, sticky="w", pady=3)
+            make_entry(g, var, width=w).grid(row=r, column=1, sticky="w", padx=10, pady=3)
+        make_button(g, "Save", self.save, kind="primary", width=90).grid(row=3, column=1, sticky="w", padx=10, pady=6)
+
+        u = make_card(host)
+        u.pack(fill="x", padx=24, pady=6)
+        make_label(u, "Updates ({} channel)".format("beta" if CHANNEL == "beta" else "full release"),
+                   bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        make_label(u, "This is v{}. {}".format(APP_VERSION, "Beta gets new features first and may have bugs. The full "
+                                               "release only gets them once they've been tested."
+                                               if CHANNEL == "beta" else "Updates arrive after they've been tested "
+                                               "in the beta."), color=MUTED, size=12, wraplength=740,
+                   justify="left").pack(anchor="w", padx=14)
+        row = ctk.CTkFrame(u, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=(8, 4))
+        self.check_btn = make_button(row, "Check for updates", self.check_updates, width=160)
+        self.check_btn.pack(side="left")
+        self.install_btn = make_button(row, "Install update", self.install_update, kind="primary", width=150)
+        self.upd_status = make_label(u, "", color=MUTED, size=12, wraplength=740, justify="left")
+        self.upd_status.pack(anchor="w", padx=14, pady=(2, 12))
+
+    def refresh(self):
+        pass
+
+    def save(self):
+        cfg = self.app.cfg
+        cfg["obs"]["host"] = self.host_var.get().strip() or "localhost"
+        try:
+            cfg["obs"]["port"] = int(self.port_var.get().strip())
+        except ValueError:
+            messagebox.showerror("Port", "The OBS port must be a number (usually 4455).")
+            return
+        cfg["settings"]["twitch_name"] = self.twitch_var.get().strip().lstrip("@#")
+        if self.app.save_cfg():
+            self.app.flash("Settings saved")
+
+    @staticmethod
+    def ver_tuple(v):
+        out = []
+        for part in str(v).split("."):
+            try:
+                out.append(int(part))
+            except ValueError:
+                out.append(0)
+        return tuple(out)
+
+    def check_updates(self, silent=False):
+        self.check_btn.configure(state="disabled", text="Checking...")
+        self.install_btn.pack_forget()
+        self._upd = None
+
+        def work():
+            try:
+                req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "FoxDenAutoClipper/" + APP_VERSION})
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    data = json.loads(resp.read(1_000_000).decode("utf-8"))
+                if "version" not in data:
+                    raise ValueError("The update file has no version.")
+                self._upd = ("ok", data)
+            except Exception as exc:
+                self._upd = ("err", str(exc))
+        threading.Thread(target=work, daemon=True).start()
+        self.after(300, lambda: self.poll_check(silent))
+
+    def poll_check(self, silent):
+        if self._upd is None:
+            self.after(300, lambda: self.poll_check(silent))
+            return
+        self.check_btn.configure(state="normal", text="Check for updates")
+        kind, data = self._upd
+        if kind == "err":
+            if not silent:
+                self.upd_status.configure(text="Could not check: " + data, text_color=RED)
+            return
+        if self.ver_tuple(data["version"]) > self.ver_tuple(APP_VERSION):
+            self.update_info = data
+            notes = data.get("notes") or []
+            if isinstance(notes, str):
+                notes = [notes]
+            self.upd_status.configure(text="Update available: v{}\n".format(data["version"]) +
+                                      "\n".join("• " + str(n) for n in notes[:8]), text_color=GREEN)
+            self.install_btn.pack(side="left", padx=10)
+            if silent:
+                self.app.flash("Auto Clipper update available: v{} (Settings)".format(data["version"]), AMBER, 12000)
+        elif not silent:
+            self.upd_status.configure(text="You're up to date (v{}).".format(APP_VERSION), text_color=GREEN)
+
+    def install_update(self):
+        info = self.update_info
+        if not info:
+            return
+        base = Path(HERE).resolve()
+        plan = []
+        for f in info.get("files") or []:
+            rel = str(f.get("path", "")).replace("\\", "/")
+            target = (base / rel).resolve()
+            ok = (rel and "/" not in rel and target.parent == base and target.suffix.lower() in (".pyw", ".py")
+                  and str(f.get("url", "")).lower().startswith("https://") and len(str(f.get("sha256", ""))) == 64)
+            if not ok:
+                messagebox.showerror("Update refused", "The update lists a file this app won't install:\n" + rel)
+                return
+            plan.append((rel, target, f["url"], str(f["sha256"]).lower()))
+        if not plan or not messagebox.askyesno(
+                "Install update", "Install v{}?\n\nA copy of the current version is saved in backups\\v{} next to "
+                "the app. Your settings are not touched. The app closes when it's done; open it again.".format(
+                    info["version"], APP_VERSION)):
+            return
+        self.install_btn.configure(state="disabled")
+        self.upd_status.configure(text="Downloading...", text_color=MUTED)
+        self._dl = None
+
+        def work():
+            try:
+                blobs = []
+                for rel, target, url, digest in plan:
+                    req = urllib.request.Request(url, headers={"User-Agent": "FoxDenAutoClipper/" + APP_VERSION})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        data = resp.read(20_000_000)
+                    if hashlib.sha256(data).hexdigest() != digest:
+                        raise ValueError(rel + " did not match its fingerprint, nothing was changed.")
+                    blobs.append((target, data))
+                backup = base / "backups" / ("v" + APP_VERSION)
+                backup.mkdir(parents=True, exist_ok=True)
+                for target, _ in blobs:
+                    if target.exists():
+                        shutil.copy2(target, backup / target.name)
+                for target, data in blobs:
+                    tmp = str(target) + ".new"
+                    with open(tmp, "wb") as fh:
+                        fh.write(data)
+                    os.replace(tmp, target)
+                self._dl = ("ok", "")
+            except Exception as exc:
+                self._dl = ("err", str(exc))
+        threading.Thread(target=work, daemon=True).start()
+        self.after(300, self.poll_install)
+
+    def poll_install(self):
+        if self._dl is None:
+            self.after(300, self.poll_install)
+            return
+        kind, msg = self._dl
+        if kind == "err":
+            self.install_btn.configure(state="normal")
+            self.upd_status.configure(text="Update failed: " + msg, text_color=RED)
+            return
+        messagebox.showinfo("Updated", "Updated to v{}. The app will close now; open it again.".format(
+            self.update_info["version"]))
+        self.app.quit_app()
+
+
+class ClipperApp(ctk.CTk):
+    def __init__(self, cfg):
+        super().__init__()
+        ctk.set_appearance_mode("dark")
+        self.cfg = cfg
+        self.session = Session(cfg)
+        self.flash_job = None
+        self.title(APP_NAME)
+        self.geometry("1100x760")
+        self.minsize(960, 640)
+        self.configure(fg_color=BG)
+        self.password_var = tk.StringVar(value="")
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+        self.build_topbar()
+        self.build_sidebar()
+        self.container = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        self.container.grid(row=1, column=1, sticky="nsew")
+        self.container.grid_columnconfigure(0, weight=1)
+        self.container.grid_rowconfigure(0, weight=1)
+        self.pages = {
+            "Auto Clipper": ClipperPage(self.container, self),
+            "Settings": ClipperSettingsPage(self.container, self),
+        }
+        for page in self.pages.values():
+            page.grid(row=0, column=0, sticky="nsew")
+        self.show_page("Auto Clipper")
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.after(TICK_MS, self.tick)
+        self.after(5000, lambda: self.pages["Settings"].check_updates(silent=True))
+        saved = cred_load(CRED_TARGET) or (cred_load("FoxDenSwitcher/OBS") if self.remember_var.get() else None)
+        if self.remember_var.get() and saved is not None:
+            self.password_var.set(saved)
+            self.after(600, lambda: self.connect_clicked(quiet=True))
+
+    def build_topbar(self):
+        bar = ctk.CTkFrame(self, fg_color=SIDEBAR, height=60, corner_radius=0)
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        bar.grid_propagate(False)
+        make_label(bar, "FoxDen", size=20, bold=True, color=ACCENT).pack(side="left", padx=(20, 4))
+        make_label(bar, "Auto Clipper" + (" Beta" if CHANNEL == "beta" else ""), size=20, bold=True).pack(side="left")
+        self.status_chip = ctk.CTkLabel(bar, text="Not connected", text_color=MUTED, fg_color=CARD2, corner_radius=14,
+                                        font=ctk.CTkFont(size=12, weight="bold"), width=150, height=28)
+        self.status_chip.pack(side="left", padx=24)
+        self.flash_label = make_label(bar, "", size=12, color=GREEN)
+        self.flash_label.pack(side="left")
+        self.connect_button = make_button(bar, "Connect", self.connect_clicked, kind="primary", width=100)
+        self.connect_button.pack(side="right", padx=(8, 20))
+        self.remember_var = tk.BooleanVar(value=bool(self.cfg["settings"].get("remember_password", True)))
+        ctk.CTkCheckBox(bar, text="Remember", variable=self.remember_var, width=20, checkbox_width=18,
+                        checkbox_height=18, fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=MUTED,
+                        command=self.remember_toggled).pack(side="right", padx=(0, 10))
+        make_entry(bar, self.password_var, width=170, show="*").pack(side="right")
+        make_label(bar, "OBS password", size=12, color=MUTED).pack(side="right", padx=(0, 8))
+
+    def build_sidebar(self):
+        side = ctk.CTkFrame(self, fg_color=SIDEBAR, width=170, corner_radius=0)
+        side.grid(row=1, column=0, sticky="ns")
+        side.grid_propagate(False)
+        self.nav_buttons = {}
+        for name in ("Auto Clipper", "Settings"):
+            b = ctk.CTkButton(side, text=name, anchor="w", height=42, corner_radius=8, fg_color="transparent",
+                              hover_color=CARD2, text_color=TEXT, font=ctk.CTkFont(size=14),
+                              command=lambda n=name: self.show_page(n))
+            b.pack(fill="x", padx=12, pady=(14 if name == "Auto Clipper" else 2, 2))
+            self.nav_buttons[name] = b
+        make_label(side, "v{}{}".format(APP_VERSION, " beta" if CHANNEL == "beta" else ""), size=11,
+                   color=MUTED).pack(side="bottom", pady=(0, 12), padx=16)
+        make_button(side, "Quit", self.quit_app, kind="danger", height=34).pack(side="bottom", fill="x", padx=12,
+                                                                                 pady=(0, 6))
+
+    def show_page(self, name):
+        for key, b in self.nav_buttons.items():
+            b.configure(fg_color=ACCENT_SOFT if key == name else "transparent",
+                        text_color=ACCENT if key == name else TEXT)
+        self.pages[name].tkraise()
+        self.pages[name].refresh()
+
+    def flash(self, text, color=GREEN, ms=5000):
+        self.flash_label.configure(text=text[:90], text_color=color)
+        if self.flash_job is not None:
+            try:
+                self.after_cancel(self.flash_job)
+            except Exception:
+                pass
+        self.flash_job = self.after(ms, lambda: self.flash_label.configure(text=""))
+
+    def save_cfg(self):
+        try:
+            save_config(self.cfg)
+        except Exception as exc:
+            messagebox.showerror("Could not save", "Settings could not be saved:\n\n{}".format(exc))
+            return False
+        return True
+
+    def remember_toggled(self):
+        self.cfg["settings"]["remember_password"] = bool(self.remember_var.get())
+        if not self.remember_var.get():
+            cred_clear(CRED_TARGET)
+        elif self.session.password is not None:
+            cred_save(self.session.password, CRED_TARGET)
+        self.save_cfg()
+
+    def update_status_chip(self):
+        s = self.session
+        if s.connected:
+            self.status_chip.configure(text=("Connected  |  " + (s.active_scene or "-"))[:28], text_color=GREEN)
+            self.connect_button.configure(text="Reconnect")
+        elif s.reconnecting:
+            self.status_chip.configure(text="Reconnecting...", text_color=AMBER)
+        else:
+            self.status_chip.configure(text="Not connected", text_color=MUTED)
+            self.connect_button.configure(text="Connect")
+
+    def connect_clicked(self, quiet=False):
+        if obs is None:
+            messagebox.showerror("Missing package", "Open a command window and run:\npip install obsws-python")
+            return
+        password = self.password_var.get()
+        try:
+            self.session.disconnect()
+            self.session.connect(password)
+        except Exception as exc:
+            self.update_status_chip()
+            if quiet:
+                self.flash("Could not reach OBS yet. It will connect when you click Connect.", AMBER, 10000)
+                self.session.password = password       # keep trying in the background
+                self.session.reconnecting = True
+                self.session.tries = 0
+            else:
+                messagebox.showerror("Could not connect", "Could not connect to OBS:\n\n{}\n\nIs OBS open, with "
+                                     "Tools > WebSocket Server Settings > Enable ticked?".format(exc))
+            return
+        if self.remember_var.get():
+            cred_save(password, CRED_TARGET)
+        self.update_status_chip()
+        self.flash("Connected to OBS")
+        self.pages["Auto Clipper"].refresh()
+
+    def tick(self):
+        try:
+            for event in self.session.tick():
+                if event in ("lost", "reconnected", "gave_up", "scene"):
+                    self.update_status_chip()
+                if event == "reconnected":
+                    self.pages["Auto Clipper"].refresh()
+        finally:
+            self.after(TICK_MS, self.tick)
+
+    def on_close(self):
+        page = self.pages["Auto Clipper"]
+        if self.session.connected and (page.s.get("auto_start") or page.running):
+            self.iconify()        # keep watching for the stream; Quit in the sidebar really closes it
+        else:
+            self.quit_app()
+
+    def quit_app(self):
+        try:
+            self.pages["Auto Clipper"].stop_all()
+        except Exception:
+            pass
+        self.session.disconnect()
+        self.destroy()
+
+
+def claim_single_instance():
+    """Only one Auto Clipper (beta or full) may run, or every moment would be clipped twice."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
+        sock.listen(1)
+        return sock
+    except OSError:
+        sock.close()
+        return None
+
+
+def main():
+    if ctk is None:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("Missing package", "The Auto Clipper needs two free packages.\n\nOpen a command window "
+                             "and run:\npip install customtkinter obsws-python")
+        return
+    lock = claim_single_instance()
+    if lock is None:
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showinfo(APP_NAME, "The Auto Clipper is already running (check the taskbar).")
+        return
+    try:
+        app = ClipperApp(load_config())
+        app.report_callback_exception = lambda *exc: report_crash("".join(traceback.format_exception(*exc)))
+        app.mainloop()
+    except Exception:
+        report_crash(traceback.format_exc())
+
+
+def report_crash(text):
+    try:
+        with open(os.path.join(HERE, "auto_clipper_crash_log.txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
+    try:
+        messagebox.showerror(APP_NAME + " error", text[-1500:] + "\n\n(Also saved to auto_clipper_crash_log.txt)")
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    main()

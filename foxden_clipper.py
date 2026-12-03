@@ -41,6 +41,17 @@ CLIPPER_DEFAULTS = {
     "ffmpeg": "",                # "" = find ffmpeg on PATH or next to the app
     "keep_raw": True,            # keep OBS's own replay file after cutting
     "scan_count": 8,             # clips to make from an old recording
+    "enabled_action": True,      # bursts of game sound (multi-kills, big fights) trigger clips
+    "game_input": "",            # OBS game/desktop audio input ("" = first desktop audio found)
+    "auto_start": True,          # start auto clipping by itself when OBS starts streaming
+    "auto_record": True,         # start an OBS recording when the stream starts (for long form + scanning)
+    "auto_scan": True,           # scan new stream recordings by itself when not live
+    "long_count": 6,             # long-form segments to cut from each recording
+}
+
+MOMENT_WEIGHT = {   # how much a live-logged moment boosts that spot when the recording is scanned
+    "manual": 15.0, "chat clip": 12.0, "close call": 10.0, "funny moment": 9.0, "chat hype": 8.0,
+    "action burst": 8.0, "loud moment": 5.0, "obs hotkey": 15.0,
 }
 
 LAYOUTS = {
@@ -55,6 +66,9 @@ SENSITIVITY = {
     "Medium": (5, 3.0, 12.0, -18.0),
     "High":   (3, 2.2, 9.0, -22.0),
 }
+ACTION = {"Low": (4, 12.0), "Medium": (3, 10.0), "High": (2, 8.0)}   # game-sound peaks in 20 s, dB jump
+LAUGH_WORDS = ("lul", "lol", "lmao", "lmfao", "kekw", "omegalul", "haha", "xd", "icant", "dead",
+               "\U0001F602", "\U0001F480", "\U0001F923")
 
 HYPE_WORDS = ("lul", "lol", "lmao", "lmfao", "kekw", "omegalul", "pog", "poggers", "pogchamp", "clip",
               "clipit", "no way", "nah", "wtf", "holy", "omg", "bruh", "gg", "insane", "haha", "w ",
@@ -84,7 +98,7 @@ class ChatHeat:
     HISTORY = 180.0    # seconds used for "usual"
 
     def __init__(self, sensitivity="Medium"):
-        self.events = deque()     # (time, points)
+        self.events = deque()     # (time, points, is_laugh)
         self.set_sensitivity(sensitivity)
 
     def set_sensitivity(self, sensitivity):
@@ -99,19 +113,22 @@ class ChatHeat:
     def add(self, now, user, text):
         if user.lower() in CHAT_BOTS or text.startswith("!") and not text.lower().startswith("!clip"):
             return
-        self.events.append((now, self.points(text)))
+        t = " " + text.lower() + " "
+        self.events.append((now, self.points(text), any(w in t for w in LAUGH_WORDS)))
 
     def check(self, now):
         """Returns a short reason when chat is spiking right now, else None."""
         while self.events and self.events[0][0] < now - self.HISTORY:
             self.events.popleft()
-        recent = sum(p for t, p in self.events if t >= now - self.WINDOW)
-        older = [p for t, p in self.events if t < now - self.WINDOW]
+        recent_ev = [e for e in self.events if e[0] >= now - self.WINDOW]
+        recent = sum(e[1] for e in recent_ev)
+        older = [e[1] for e in self.events if e[0] < now - self.WINDOW]
         span = max(30.0, min(self.HISTORY - self.WINDOW, now - (self.events[0][0] if self.events else now)))
         usual = sum(older) / span * self.WINDOW
         if recent >= max(self.min_points, usual * self.factor):
+            laughs = sum(1 for e in recent_ev if e[2])
             self.events.clear()      # start counting fresh so one spike is one clip
-            return "chat spike"
+            return "funny moment" if laughs * 2 >= len(recent_ev) else "chat hype"
         return None
 
 
@@ -157,6 +174,50 @@ class LoudnessHeat:
         if self.hot >= 2:          # loud for at least half a second
             self.hot = -12         # then ignore about 3 seconds so one yell is one clip
             return "loud moment"
+        return None
+
+
+class ActionHeat:
+    """Spots action in the game sound: several big bangs close together (multi-kills, close fights)."""
+
+    BUCKET = 0.1
+    HISTORY = 60.0
+    WINDOW = 20.0
+
+    def __init__(self, sensitivity="Medium"):
+        self.history = deque()
+        self.peaks = deque()
+        self.bucket_start = None
+        self.bucket_peaks = []
+        self.last_peak = -1e9
+        self.set_sensitivity(sensitivity)
+
+    def set_sensitivity(self, sensitivity):
+        self.need, self.jump = ACTION.get(sensitivity, ACTION["Medium"])
+
+    def add(self, now, db):
+        """Feed a game-audio level (dBFS). Returns "action burst" when the action piles up, else None."""
+        if self.bucket_start is None:
+            self.bucket_start = now
+        self.bucket_peaks.append(db)
+        if now - self.bucket_start < self.BUCKET:
+            return None
+        level = max(self.bucket_peaks)
+        self.bucket_start, self.bucket_peaks = now, []
+        while self.history and self.history[0][0] < now - self.HISTORY:
+            self.history.popleft()
+        usual = statistics.median([d for _, d in self.history]) if len(self.history) >= 100 else None
+        self.history.append((now, level))
+        if usual is None:
+            return None
+        if level >= max(-24.0, usual + self.jump) and now - self.last_peak >= 0.6:
+            self.last_peak = now
+            self.peaks.append(now)
+        while self.peaks and self.peaks[0] < now - self.WINDOW:
+            self.peaks.popleft()
+        if len(self.peaks) >= self.need:
+            self.peaks.clear()
+            return "action burst"
         return None
 
 
@@ -433,6 +494,129 @@ def pick_highlights(series, count=8, min_gap=45.0, min_jump=6.0):
     return sorted(picked)
 
 
+def score_recording(series, live=(), count=8, min_gap=45.0, min_jump=6.0):
+    """Best moments of a recording from its sound plus moments logged live (chat, mic, game, buttons).
+
+    series: [(seconds, dB)] from loudness_series. live: [(seconds into the recording, kind)].
+    Returns [{"t", "score", "kind"}] sorted by time."""
+    n = len(series)
+    if n < 10:
+        return []
+    levels = [d for _, d in series]
+    step = series[1][0] - series[0][0] if n > 1 and series[1][0] > series[0][0] else 0.5
+    half = max(2, int(30 / step))
+    usual = []
+    for i in range(n):
+        lo, hi = max(0, i - half), min(n, i + half)
+        usual.append(statistics.median(levels[lo:hi:4]))
+    spike = []
+    for i in range(n):
+        near = levels[max(0, i - 1):min(n, i + 2)]
+        spike.append(sum(near) / len(near) - usual[i])
+    hot = [1 if levels[i] - usual[i] >= 8 else 0 for i in range(n)]
+    span = max(1, int(10 / step))
+    density = []
+    for i in range(n):
+        lo, hi = i - span, i + span
+        density.append(sum(hot[max(0, lo):min(n, hi)]))
+    scores = [spike[i] + 1.5 * max(0, density[i] - 2) for i in range(n)]
+    kinds = ["action burst" if density[i] >= 6 else "loud moment" for i in range(n)]
+    for t, kind in live:
+        w = MOMENT_WEIGHT.get(kind.split(" by ")[0], 6.0)
+        lo, hi = int((t - 15) / step), int((t + 3) / step)
+        for i in range(max(0, lo), min(n, hi + 1)):
+            if w > 0:
+                scores[i] += w
+                kinds[i] = kind.split(" by ")[0]
+    order = sorted(range(n), key=lambda i: scores[i], reverse=True)
+    picked = []
+    for i in order:
+        if scores[i] < min_jump or len(picked) >= count:
+            break
+        t = series[i][0]
+        if all(abs(t - p["t"]) >= min_gap for p in picked):
+            picked.append({"t": t, "score": round(scores[i], 1), "kind": kinds[i]})
+    return sorted(picked, key=lambda p: p["t"])
+
+
+def long_segments(moments, duration, count=6, join=90.0, before=45.0, after=30.0, longest=240.0):
+    """Groups nearby moments into longer stretches for long-form editing: [(start, end, score, kinds)]."""
+    groups = []
+    for m in sorted(moments, key=lambda m: m["t"]):
+        if groups and m["t"] - groups[-1][-1]["t"] <= join:
+            groups[-1].append(m)
+        else:
+            groups.append([m])
+    segs = []
+    for g in groups:
+        start = max(0.0, g[0]["t"] - before)
+        end = min(duration or 1e12, g[-1]["t"] + after)
+        if end - start > longest:
+            end = start + longest
+        kinds = sorted({m["kind"] for m in g})
+        segs.append((start, end, round(sum(m["score"] for m in g), 1), kinds))
+    segs.sort(key=lambda s: s[2], reverse=True)
+    return sorted(segs[:count])
+
+
+def copy_cut(ffmpeg, src, dst, start, length):
+    """Cut a piece out without re-encoding (fast, full quality, all audio tracks). Starts on a keyframe."""
+    tmp = dst + ".part" + os.path.splitext(dst)[1]
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", "{:.2f}".format(max(0.0, start)), "-i", src,
+           "-t", "{:.2f}".format(length), "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
+           "-avoid_negative_ts", "make_zero", tmp]
+    res = _run(cmd, timeout=900)
+    if res.returncode != 0 or not os.path.isfile(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeError("ffmpeg failed: " + res.stderr.decode("utf-8", "ignore").strip()[-400:])
+    os.replace(tmp, dst)
+    return dst
+
+
+VIDEO_EXT = (".mkv", ".mp4", ".flv", ".mov", ".ts")
+
+
+def find_new_recordings(folders, scanned, skip_dirs=(), min_bytes=300_000_000, max_age_days=3, quiet_for=120):
+    """Stream recordings in these folders (top level only) that are finished and not scanned yet."""
+    now = time.time()
+    found = []
+    skip = [os.path.normcase(os.path.abspath(d)) for d in skip_dirs if d]
+    for folder in folders:
+        if not folder or not os.path.isdir(folder):
+            continue
+        if any(os.path.normcase(os.path.abspath(folder)).startswith(d) for d in skip):
+            continue
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            if not name.lower().endswith(VIDEO_EXT) or name.lower().startswith("replay"):
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if st.st_size < min_bytes or now - st.st_mtime < quiet_for or now - st.st_mtime > max_age_days * 86400:
+                continue
+            key = os.path.normcase(os.path.abspath(path))
+            if key in scanned:
+                continue
+            found.append(path)
+    return sorted(set(found), key=os.path.getmtime)
+
+
+def write_moments_csv(path, rows):
+    """rows: dicts with time, kind, score, short, highlight, long."""
+    import csv
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["time in recording", "kind", "score", "vertical short", "horizontal highlight", "long-form segment"])
+        for r in rows:
+            w.writerow([r.get("time", ""), r.get("kind", ""), r.get("score", ""), r.get("short", ""),
+                        r.get("highlight", ""), r.get("long", "")])
+
+
 # --------------------------------------------------------------- naming ----
 
 def slug(text, limit=28):
@@ -457,6 +641,9 @@ def unique_path(folder, name):
 
 
 def default_out_dir():
+    wip = os.path.join("D:\\", "Edits", "WIP")
+    if os.name == "nt" and os.path.isdir(wip):
+        return os.path.join(wip, "ForClaude", "Auto Clipper")
     home = os.path.expanduser("~")
     videos = os.path.join(home, "Videos")
     return os.path.join(videos if os.path.isdir(videos) else home, "FoxDen Clips")
