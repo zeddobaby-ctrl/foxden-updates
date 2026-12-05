@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 # Apps do `from foxkit import BaseApp`; make that the same module when run as a script.
 sys.modules.setdefault("foxkit", sys.modules[__name__])
 
-KIT_VERSION = "1.0.0"
+KIT_VERSION = "1.0.1"
 ROOT = Path(__file__).resolve().parent
 APPS_DIR = ROOT / "apps"
 KIT_DIR = ROOT / "kit"

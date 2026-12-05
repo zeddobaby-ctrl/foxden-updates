@@ -71,31 +71,61 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.16.0"
+VERSION = "0.2.17.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
 APP_KIT_BASE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/app-kit/"
 
-# Look: dark, with the FoxDen orange accent (BetterTok-style dark cards and sidebar)
-BG = "#0b0b0d"
-SIDEBAR = "#101014"
-CARD = "#15151a"
-CARD2 = "#1d1d24"
-BORDER = "#2a2a33"
-ACCENT = "#FF8C00"
-ACCENT_HOVER = "#e07b00"
-ACCENT_SOFT = "#2a1a08"
-TEXT = "#ececf1"
-MUTED = "#8b8b96"
+# Look: deep plum night with FoxDen purple and a fox-coat sunset orange (russet -> sunset -> dusk purple grade)
+BG = "#120b1a"            # deep plum night, not plain black
+SIDEBAR = "#180e24"
+CARD = "#1f1430"
+CARD2 = "#2a1c40"
+BORDER = "#3d2a5a"
+ACCENT = "#F2793A"        # fox-coat sunset orange
+ACCENT_HOVER = "#D35F27"  # deeper russet
+ACCENT_SOFT = "#3b1e2a"
+ON_ACCENT = "#1c0f1f"     # dark text on orange buttons
+PURPLE = "#9B4DFF"        # ZEDDO fox logo purple
+PURPLE_HOVER = "#8436EE"
+PURPLE_SOFT = "#2f1a4f"
+LAVENDER = "#CDB4FF"
+TEXT = "#F4EEFB"
+MUTED = "#A898BE"
+# Sunset grade used for the strip under the top bar: russet fox coat -> sunset -> dusk purple
+SUNSET = ("#B8461C", "#E8692C", "#FF9A4A", "#F0607A", "#A24DE8", "#6E3BD9")
 GREEN = "#2ecc71"
 RED = "#e5484d"
 AMBER = "#f5a623"
 
+
+def _mix(c1, c2, t):
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#{:02x}{:02x}{:02x}".format(*[round(x + (y - x) * t) for x, y in zip(a, b)])
+
+
+def gradient_strip(parent, height=4, stops=SUNSET, bg=None):
+    """A thin left-to-right sunset grade that redraws itself when the window resizes."""
+    canvas = tk.Canvas(parent, height=height, highlightthickness=0, bd=0, bg=bg or stops[0])
+
+    def draw(_event=None):
+        width = max(canvas.winfo_width(), 2)
+        canvas.delete("all")
+        step = 2
+        for x in range(0, width, step):
+            pos = x / max(width - 1, 1) * (len(stops) - 1)
+            i = min(int(pos), len(stops) - 2)
+            canvas.create_rectangle(x, 0, x + step, height, width=0, fill=_mix(stops[i], stops[i + 1], pos - i))
+
+    canvas.bind("<Configure>", draw)
+    return canvas
+
 THEME_DEFAULTS = {
     "name": "",
     "scene": "",
-    "accent_color": "#FF8C00",
+    "accent_color": "#F2793A",
     "font": "",
     "title": "",
     "category": "",
@@ -134,13 +164,13 @@ BACKGROUND_PAGES = {"Just Chatting background", "Chill Time background", "War Th
 
 # One-click presets: what each game theme should look like
 PRESETS = {
-    "Forza Horizon 6": {"scene": "Forza Horizon 6", "accent": "#FF8C00", "category": "Forza Horizon 6",
+    "Forza Horizon 6": {"scene": "Forza Horizon 6", "accent": "#F2793A", "category": "Forza Horizon 6",
                         "title": "FOX HUNT | Forza Horizon 6 | FoxDen", "page": "Forza racing", "minutes": "0"},
     "Chill Den": {"scene": "Chill Time", "accent": "#7B68EE", "category": "Just Chatting",
                   "title": "Chill Time", "page": "Chill Time background", "minutes": "0"},
     "Chill Time": {"scene": "Just Chatting", "accent": "#7B68EE", "category": "Just Chatting",
                    "title": "FoxDen Hangout Time: chill and chat", "page": "Just Chatting background", "minutes": "0"},
-    "Starting Soon": {"scene": "Starting Soon", "accent": "#FF8C00", "category": "",
+    "Starting Soon": {"scene": "Starting Soon", "accent": "#F2793A", "category": "",
                       "title": "FOX HUNT", "page": "Fox embers", "minutes": "10"},
     "Starting Soon: Neon den": {"scene": "Starting Soon", "accent": "#FF3CAC", "category": "",
                                 "title": "FOX HUNT", "page": "Neon den", "minutes": "10"},
@@ -380,7 +410,7 @@ OVERLAY_KINDS = {
 AI_SYSTEM_PROMPT = """You design animated stream overlays for FoxDen, a Twitch and TikTok streaming brand.
 Each overlay is one self-contained HTML file that OBS loads as a 1920x1080 Browser source.
 
-Brand: the wordmark is "FoxDen" (one word). Default accent FoxDen Orange #FF8C00 on Den Black #0B0B0D.
+Brand: the wordmark is "FoxDen" (one word). Brand colors: FoxDen sunset orange #F2793A (fox-coat russet #B8461C to sunset #FF9A4A) plus ZEDDO purple #9B4DFF, on deep plum #120B1A; sunset-to-purple gradients welcome. Avoid plain black with bright orange.
 Mood accents: Chill Violet #7B68EE, Neon Pink #FF3CAC, Night Blue #6C8CFF. The voice is relaxed and cheeky.
 
 Technical rules for every page:
@@ -535,7 +565,7 @@ def ai_error_text(exc):
     return str(exc)
 
 
-def new_theme(scene, accent="#FF8C00"):
+def new_theme(scene, accent="#F2793A"):
     theme = {k: (list(v) if isinstance(v, list) else v) for k, v in THEME_DEFAULTS.items()}
     theme.update({"name": scene, "scene": scene, "accent_color": accent, "category": ""})
     return theme
@@ -872,10 +902,11 @@ def describe_theme(theme):
 
 def make_button(parent, text, command, kind="secondary", width=None, height=34, anchor="center"):
     styles = {
-        "primary": (ACCENT, ACCENT_HOVER, "#0b0b0d"),
-        "secondary": (CARD2, BORDER, TEXT),
+        "primary": (ACCENT, ACCENT_HOVER, ON_ACCENT),
+        "secondary": (CARD2, PURPLE_SOFT, TEXT),
         "danger": ("#3a1518", "#5a1d22", "#ff8a8f"),
-        "ghost": ("transparent", CARD2, TEXT),
+        "ghost": ("transparent", PURPLE_SOFT, TEXT),
+        "purple": (PURPLE, PURPLE_HOVER, "#ffffff"),
     }
     fg, hover, text_color = styles[kind]
     kwargs = {"width": width} if width else {}
@@ -913,7 +944,7 @@ def make_combo(parent, variable, values, width=240):
     return ctk.CTkComboBox(
         parent, variable=variable, values=list(values) or [""], width=width, height=34,
         corner_radius=8, fg_color=CARD2, border_color=BORDER, button_color=BORDER,
-        button_hover_color=ACCENT, text_color=TEXT, dropdown_fg_color=CARD2, dropdown_text_color=TEXT,
+        button_hover_color=PURPLE, text_color=TEXT, dropdown_fg_color=CARD2, dropdown_text_color=TEXT,
     )
 
 
@@ -1960,7 +1991,7 @@ class ThemesPage(ctk.CTkFrame):
         try:
             hex_to_obs_color(color)
         except ValueError:
-            messagebox.showwarning("Color problem", "The accent color must look like #FF8C00.")
+            messagebox.showwarning("Color problem", "The accent color must look like #F2793A.")
             return None
         for other in self.app.cfg["themes"]:
             if other is self.editing:
@@ -2136,7 +2167,7 @@ class BuilderPage(ctk.CTkFrame):
         mid.pack(fill="x", padx=24, pady=6)
         left = make_card(mid)
         left.pack(anchor="w")
-        self.canvas = tk.Canvas(left, width=self.CW, height=self.CH, bg="#050507", highlightthickness=0)
+        self.canvas = tk.Canvas(left, width=self.CW, height=self.CH, bg="#0d0716", highlightthickness=0)
         self.canvas.pack(padx=12, pady=(12, 6))
         self.canvas.bind("<ButtonPress-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_motion)
@@ -2258,7 +2289,7 @@ class BuilderPage(ctk.CTkFrame):
             x0, y0 = layer["x"] * s, layer["y"] * s
             x1, y1 = x0 + layer["w"] * s, y0 + layer["h"] * s
             chosen = i == self.sel
-            color = ACCENT if chosen else (GREEN if layer.get("page") else "#6c6cff")
+            color = ACCENT if chosen else (GREEN if layer.get("page") else PURPLE)
             c.create_rectangle(x0, y0, x1, y1, outline=color, width=3 if chosen else 1,
                                dash=() if layer.get("visible", True) else (4, 4),
                                fill=color if chosen else "", stipple="gray12" if chosen else "")
@@ -3573,7 +3604,7 @@ class OverlayStudioPage(ctk.CTkFrame):
         theme = theme_for_scene(self.app.cfg, scene) if scene else None
         theme = theme or {}
         return build_page_url(self.app.cfg["settings"], name, theme.get("title") or "FOX HUNT",
-                              theme.get("name", ""), theme.get("accent_color") or "#FF8C00",
+                              theme.get("name", ""), theme.get("accent_color") or "#F2793A",
                               theme.get("font", ""), "0")
 
     def preview(self):
@@ -3947,7 +3978,7 @@ class AppsPage(ctk.CTkFrame):
             self.kit_status.configure(text="Turning on...", text_color=AMBER)
         else:
             self.power_btn.configure(text="Turn on", state="normal", fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                                     text_color="#0b0b0d")
+                                     text_color=ON_ACCENT)
             self.kit_status.configure(
                 text="Off" if installed else "Off. Click Turn on to set up your stream apps.", text_color=MUTED)
 
@@ -5109,7 +5140,7 @@ class App(ctk.CTk):
         bar.grid(row=0, column=0, columnspan=2, sticky="ew")
         bar.grid_propagate(False)
         make_label(bar, "FoxDen", size=20, bold=True, color=ACCENT).pack(side="left", padx=(20, 4))
-        make_label(bar, "Switcher", size=20, bold=True).pack(side="left")
+        make_label(bar, "Switcher", size=20, bold=True, color=LAVENDER).pack(side="left")
         self.status_chip = ctk.CTkLabel(
             bar, text="Not connected", text_color=MUTED, fg_color=CARD2, corner_radius=14,
             font=ctk.CTkFont(size=12, weight="bold"), width=150, height=28)
@@ -5125,6 +5156,8 @@ class App(ctk.CTk):
                         text_color=MUTED, command=self.remember_toggled).pack(side="right", padx=(0, 10))
         make_entry(bar, self.password_var, width=190, show="*").pack(side="right")
         make_label(bar, "OBS password", size=12, color=MUTED).pack(side="right", padx=(0, 8))
+        # sunset grade along the bottom edge, drawn last so it sits on top
+        gradient_strip(bar, height=3).place(relx=0, rely=1, relwidth=1, anchor="sw")
 
     def build_sidebar(self):
         side = ctk.CTkFrame(self, fg_color=SIDEBAR, width=170, corner_radius=0)
@@ -5134,7 +5167,7 @@ class App(ctk.CTk):
         for name in ("Starting Soon", "Dashboard", "Scene Switcher", "Scene Builder", "Themes", "Reactions", "AI Overlays", "Stream Apps", "Auto Clipper", "Settings"):
             button = ctk.CTkButton(
                 side, text=name, anchor="w", height=42, corner_radius=8, fg_color="transparent",
-                hover_color=CARD2, text_color=TEXT, font=ctk.CTkFont(size=14),
+                hover_color=PURPLE_SOFT, text_color=TEXT, font=ctk.CTkFont(size=14),
                 command=lambda n=name: self.show_page(n))
             button.pack(fill="x", padx=12, pady=(14 if name == "Dashboard" else 2, 2))
             self.nav_buttons[name] = button
@@ -5146,7 +5179,7 @@ class App(ctk.CTk):
         self.current_page = name
         for key, button in self.nav_buttons.items():
             active = key == name
-            button.configure(fg_color=ACCENT_SOFT if active else "transparent",
+            button.configure(fg_color=PURPLE_SOFT if active else "transparent",
                              text_color=ACCENT if active else TEXT)
         page = self.pages[name]
         page.tkraise()

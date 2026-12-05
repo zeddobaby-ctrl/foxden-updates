@@ -1,15 +1,14 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "channel": "beta",
   "notes": [
-    "Clips now go to their own folder, D:\\FoxDen Clips, kept apart from D:\\Edits",
-    "If you picked a folder yourself in the app, it keeps using that one"
+    "New look: deep plum and purple with a fox-coat sunset orange, plus a sunset-to-purple glow under the top bar"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/140499ba606163636c2af66a7a49e0b05259de15/clipper/foxden_clipper_beta.pyw",
-      "sha256": "a4aef50ecc2177c52178edb4cbbbf0810674cd19b4ebcdc1b2438747d9fb7de5"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/ae82bad430714a8e3b90981495f963ed98ad3940/clipper/foxden_clipper_beta.pyw",
+      "sha256": "9ea9d32a4cfbca6960219309c612c0c8f2d290de7c4fbc4ade46b24e8b0c60a8"
     }
   ]
 }

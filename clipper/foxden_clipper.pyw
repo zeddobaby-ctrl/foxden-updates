@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.2"
 CHANNEL = "release"          # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -59,27 +59,58 @@ clipper = sys.modules[__name__]   # the clipper engine lives in this same file
 
 # ------------------------------------------------------------------- look ----
 
-BG = "#0b0b0d"
-SIDEBAR = "#101014"
-CARD = "#15151a"
-CARD2 = "#1d1d24"
-BORDER = "#2a2a33"
-ACCENT = "#FF8C00"
-ACCENT_HOVER = "#e07b00"
-ACCENT_SOFT = "#2a1a08"
-TEXT = "#ececf1"
-MUTED = "#8b8b96"
+BG = "#120b1a"            # deep plum night, not plain black
+SIDEBAR = "#180e24"
+CARD = "#1f1430"
+CARD2 = "#2a1c40"
+BORDER = "#3d2a5a"
+ACCENT = "#F2793A"        # fox-coat sunset orange
+ACCENT_HOVER = "#D35F27"  # deeper russet
+ACCENT_SOFT = "#3b1e2a"
+ON_ACCENT = "#1c0f1f"     # dark text on orange buttons
+PURPLE = "#9B4DFF"        # ZEDDO fox logo purple
+PURPLE_HOVER = "#8436EE"
+PURPLE_SOFT = "#2f1a4f"
+LAVENDER = "#CDB4FF"
+TEXT = "#F4EEFB"
+MUTED = "#A898BE"
+# Sunset grade used for the strip under the top bar: russet fox coat -> sunset -> dusk purple
+SUNSET = ("#B8461C", "#E8692C", "#FF9A4A", "#F0607A", "#A24DE8", "#6E3BD9")
 GREEN = "#2ecc71"
 RED = "#e5484d"
 AMBER = "#f5a623"
 
 
+def _mix(c1, c2, t):
+    a = [int(c1[i:i + 2], 16) for i in (1, 3, 5)]
+    b = [int(c2[i:i + 2], 16) for i in (1, 3, 5)]
+    return "#{:02x}{:02x}{:02x}".format(*[round(x + (y - x) * t) for x, y in zip(a, b)])
+
+
+def gradient_strip(parent, height=4, stops=SUNSET, bg=None):
+    """A thin left-to-right sunset grade that redraws itself when the window resizes."""
+    canvas = tk.Canvas(parent, height=height, highlightthickness=0, bd=0, bg=bg or stops[0])
+
+    def draw(_event=None):
+        width = max(canvas.winfo_width(), 2)
+        canvas.delete("all")
+        step = 2
+        for x in range(0, width, step):
+            pos = x / max(width - 1, 1) * (len(stops) - 1)
+            i = min(int(pos), len(stops) - 2)
+            canvas.create_rectangle(x, 0, x + step, height, width=0, fill=_mix(stops[i], stops[i + 1], pos - i))
+
+    canvas.bind("<Configure>", draw)
+    return canvas
+
+
 def make_button(parent, text, command, kind="secondary", width=None, height=34, anchor="center"):
     styles = {
-        "primary": (ACCENT, ACCENT_HOVER, "#0b0b0d"),
-        "secondary": (CARD2, BORDER, TEXT),
+        "primary": (ACCENT, ACCENT_HOVER, ON_ACCENT),
+        "secondary": (CARD2, PURPLE_SOFT, TEXT),
         "danger": ("#3a1518", "#5a1d22", "#ff8a8f"),
-        "ghost": ("transparent", CARD2, TEXT),
+        "ghost": ("transparent", PURPLE_SOFT, TEXT),
+        "purple": (PURPLE, PURPLE_HOVER, "#ffffff"),
     }
     fg, hover, text_color = styles[kind]
     kwargs = {"width": width} if width else {}
@@ -117,7 +148,7 @@ def make_combo(parent, variable, values, width=240):
     return ctk.CTkComboBox(
         parent, variable=variable, values=list(values) or [""], width=width, height=34,
         corner_radius=8, fg_color=CARD2, border_color=BORDER, button_color=BORDER,
-        button_hover_color=ACCENT, text_color=TEXT, dropdown_fg_color=CARD2, dropdown_text_color=TEXT,
+        button_hover_color=PURPLE, text_color=TEXT, dropdown_fg_color=CARD2, dropdown_text_color=TEXT,
     )
 
 
@@ -980,9 +1011,8 @@ def unique_path(folder, name):
 
 
 def default_out_dir():
-    wip = os.path.join("D:\\", "Edits", "WIP")
-    if os.name == "nt" and os.path.isdir(wip):
-        return os.path.join(wip, "ForClaude", "Auto Clipper")
+    if os.name == "nt" and os.path.isdir("D:\\"):
+        return os.path.join("D:\\", "FoxDen Clips")      # its own folder, kept apart from D:\\Edits
     home = os.path.expanduser("~")
     videos = os.path.join(home, "Videos")
     return os.path.join(videos if os.path.isdir(videos) else home, "FoxDen Clips")
@@ -2136,7 +2166,7 @@ class ClipperApp(ctk.CTk):
         bar.grid(row=0, column=0, columnspan=2, sticky="ew")
         bar.grid_propagate(False)
         make_label(bar, "FoxDen", size=20, bold=True, color=ACCENT).pack(side="left", padx=(20, 4))
-        make_label(bar, "Auto Clipper" + (" Beta" if CHANNEL == "beta" else ""), size=20, bold=True).pack(side="left")
+        make_label(bar, "Auto Clipper" + (" Beta" if CHANNEL == "beta" else ""), size=20, bold=True, color=LAVENDER).pack(side="left")
         self.status_chip = ctk.CTkLabel(bar, text="Not connected", text_color=MUTED, fg_color=CARD2, corner_radius=14,
                                         font=ctk.CTkFont(size=12, weight="bold"), width=150, height=28)
         self.status_chip.pack(side="left", padx=24)
@@ -2150,6 +2180,8 @@ class ClipperApp(ctk.CTk):
                         command=self.remember_toggled).pack(side="right", padx=(0, 10))
         make_entry(bar, self.password_var, width=170, show="*").pack(side="right")
         make_label(bar, "OBS password", size=12, color=MUTED).pack(side="right", padx=(0, 8))
+        # sunset grade along the bottom edge, drawn last so it sits on top
+        gradient_strip(bar, height=3).place(relx=0, rely=1, relwidth=1, anchor="sw")
 
     def build_sidebar(self):
         side = ctk.CTkFrame(self, fg_color=SIDEBAR, width=170, corner_radius=0)
@@ -2158,7 +2190,7 @@ class ClipperApp(ctk.CTk):
         self.nav_buttons = {}
         for name in ("Auto Clipper", "Settings"):
             b = ctk.CTkButton(side, text=name, anchor="w", height=42, corner_radius=8, fg_color="transparent",
-                              hover_color=CARD2, text_color=TEXT, font=ctk.CTkFont(size=14),
+                              hover_color=PURPLE_SOFT, text_color=TEXT, font=ctk.CTkFont(size=14),
                               command=lambda n=name: self.show_page(n))
             b.pack(fill="x", padx=12, pady=(14 if name == "Auto Clipper" else 2, 2))
             self.nav_buttons[name] = b
@@ -2169,7 +2201,7 @@ class ClipperApp(ctk.CTk):
 
     def show_page(self, name):
         for key, b in self.nav_buttons.items():
-            b.configure(fg_color=ACCENT_SOFT if key == name else "transparent",
+            b.configure(fg_color=PURPLE_SOFT if key == name else "transparent",
                         text_color=ACCENT if key == name else TEXT)
         self.pages[name].tkraise()
         self.pages[name].refresh()
