@@ -33,4 +33,4 @@ The two files are the same app except for the `CHANNEL` line near the top. Each 
   - `highlights/`: horizontal clips at full quality
   - `long/`: 1 to 4 minute stretches for long-form editing
   - `moments.csv`: the list of moments
-- **Where clips go:** `D:\Edits\WIP\ForClaude\Auto Clipper\`, or `Videos\FoxDen Clips` when there is no `D:\Edits\WIP`.
+- **Where clips go:** `D:\FoxDen Clips\` (beta 1.0.1 and later), kept apart from `D:\Edits`. The full release still uses `D:\Edits\WIP\ForClaude\Auto Clipper\` until it's promoted.

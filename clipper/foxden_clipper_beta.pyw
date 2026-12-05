@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -980,9 +980,8 @@ def unique_path(folder, name):
 
 
 def default_out_dir():
-    wip = os.path.join("D:\\", "Edits", "WIP")
-    if os.name == "nt" and os.path.isdir(wip):
-        return os.path.join(wip, "ForClaude", "Auto Clipper")
+    if os.name == "nt" and os.path.isdir("D:\\"):
+        return os.path.join("D:\\", "FoxDen Clips")      # its own folder, kept apart from D:\\Edits
     home = os.path.expanduser("~")
     videos = os.path.join(home, "Videos")
     return os.path.join(videos if os.path.isdir(videos) else home, "FoxDen Clips")
