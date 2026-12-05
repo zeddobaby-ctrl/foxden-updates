@@ -1,21 +1,20 @@
 {
-  "version": "0.2.16.0",
+  "version": "0.2.17.0",
   "notes": [
-    "New Auto Clipper page: catches your best moments and saves them as 45-second vertical clips for TikTok",
-    "Clips are made when Twitch chat gets busy, when you get loud on your mic, when a viewer types !clip, or when you press Clip that!",
-    "Can also find the best moments in an old stream recording",
-    "Needs the OBS Replay Buffer turned on and free ffmpeg (winget install Gyan.FFmpeg). Nothing is ever posted"
+    "New look: deep plum and purple with a fox-coat sunset orange, plus a sunset-to-purple glow under the top bar",
+    "No more plain black with bright orange",
+    "Nothing else changed: all your themes and settings stay the same"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/8bdc2fa4ea80736989255e81e15dbacc68d803de/switcher.pyw",
-      "sha256": "5dd2e4fff8637272faa151f4e00711037ed4dc4ba40559065b5bf0b0b1effb2e"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/ae82bad430714a8e3b90981495f963ed98ad3940/switcher.pyw",
+      "sha256": "6dbbc32ac567be52359e8eefdc61c6e0ba31a7ae6fac7587558bc5b1bb9fe411"
     },
     {
       "path": "foxden_clipper.py",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/8bdc2fa4ea80736989255e81e15dbacc68d803de/foxden_clipper.py",
-      "sha256": "08ec14545c047d29951035c179a29a2d05fcea462413f824beb9b5fd8266ef25"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/ae82bad430714a8e3b90981495f963ed98ad3940/foxden_clipper.py",
+      "sha256": "bae66a1951ff326a71745a4a547ed8de62e2902099d090dd1a089991774caddc"
     }
   ]
 }

@@ -1,17 +1,15 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.2",
   "channel": "release",
   "notes": [
-    "First version of FoxDen Auto Clipper as its own app",
-    "Starts by itself when you go live, can record the stream, and stops when the stream ends",
-    "Catches chat hype, funny moments, close calls and multi-kills, and makes 45-second vertical shorts plus horizontal highlights",
-    "After the stream it scans the recording and makes shorts, highlights, long-form pieces and a moments list in D:\\Edits\\WIP\\ForClaude\\Auto Clipper"
+    "New look: deep plum and purple with a fox-coat sunset orange, plus a sunset-to-purple glow under the top bar",
+    "Clips now go to their own folder, D:\\FoxDen Clips, kept apart from D:\\Edits (if you picked a folder yourself, it keeps using that one)"
   ],
   "files": [
     {
       "path": "foxden_clipper.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/31787ac1cce923afa398165a2589c3723c5db4af/clipper/foxden_clipper.pyw",
-      "sha256": "9fa86b8c1b8f6d111bdf5e9950f8e5909a30df310b5f2e20322022ee6faac210"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/ae82bad430714a8e3b90981495f963ed98ad3940/clipper/foxden_clipper.pyw",
+      "sha256": "323d6e2fb42c50cdaa8c7054ac2c1cf0971040647b0c5457e6c88a354a77fabd"
     }
   ]
 }
