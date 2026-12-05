@@ -5,23 +5,25 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>FoxDen Stream Apps</title>
 <style>
-  :root { --bg:#17110d; --card:#231a14; --line:#3a2b20; --text:#f6eadc; --muted:#b9a593; --fox:#ff8c00; --ok:#5ad17a; --warn:#f5a623; --bad:#ff6b6b; }
+  :root { --bg:#120b1a; --card:#1f1430; --line:#3d2a5a; --text:#f4eefb; --muted:#a898be; --fox:#f2793a; --purple:#9b4dff; --grade:linear-gradient(90deg,#b8461c,#e8692c,#ff9a4a,#f0607a,#a24de8,#6e3bd9); --ok:#5ad17a; --warn:#f5a623; --bad:#ff6b6b; }
   * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.5 "Segoe UI", system-ui, sans-serif; }
+  body { margin:0; border-top:4px solid transparent; border-image:var(--grade) 1; background:radial-gradient(1200px 500px at 50% -200px, #2f1a4f, transparent), var(--bg); background-attachment:fixed; color:var(--text); font:16px/1.5 "Segoe UI", system-ui, sans-serif; }
   .wrap { max-width: 760px; margin: 0 auto; padding: 24px 16px 40px; }
   h1 { margin:0; font-size:24px; color:var(--fox); }
+  h1 span { background:linear-gradient(90deg,#ffb066,#f2793a 45%,#c77dff); -webkit-background-clip:text; background-clip:text; -webkit-text-fill-color:transparent; }
   #state { margin:4px 0 20px; color:var(--muted); }
   #state.ok { color:var(--ok); } #state.warn { color:var(--warn); }
   .card { background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; margin-bottom:14px; }
   .card h2 { margin:0 0 2px; font-size:18px; }
   .muted { color:var(--muted); }
   .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:12px; }
-  button { background:#3a2b20; color:var(--text); border:1px solid #4a3828; border-radius:10px; padding:8px 14px; cursor:pointer; font:inherit; font-size:14px; }
-  button:hover { border-color:var(--fox); }
-  button.primary { background:var(--fox); border-color:var(--fox); color:#1b1410; font-weight:700; }
-  input { background:#0f0b08; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:9px 12px; font:inherit; flex:1; min-width:0; }
+  button { background:#2a1c40; color:var(--text); border:1px solid #3d2a5a; border-radius:10px; padding:8px 14px; cursor:pointer; font:inherit; font-size:14px; }
+  button:hover { border-color:var(--purple); background:#2f1a4f; }
+  button.primary { background:linear-gradient(135deg,#ff9a4a,#f2793a 55%,#d35f27); border-color:var(--fox); color:#1c0f1f; font-weight:700; }
+  button.primary:hover { border-color:var(--purple); }
+  input { background:#160d22; color:var(--text); border:1px solid var(--line); border-radius:10px; padding:9px 12px; font:inherit; flex:1; min-width:0; }
   .err { color:var(--bad); font-size:14px; margin-top:8px; }
-  #feed div { padding:4px 0; border-bottom:1px solid #2c211a; font-size:14px; }
+  #feed div { padding:4px 0; border-bottom:1px solid #2a1c40; font-size:14px; }
   #feed:empty::before { content:"Nothing yet. Try typing !hunt above."; color:var(--muted); font-size:14px; }
   ol { margin:0; padding-left:22px; }
   details summary { cursor:pointer; color:var(--muted); font-size:14px; margin-top:10px; }
@@ -29,7 +31,7 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>🦊 FoxDen Stream Apps</h1>
+  <h1>🦊 <span>FoxDen Stream Apps</span></h1>
   <div id="state">Checking...</div>
 
   <div class="card">

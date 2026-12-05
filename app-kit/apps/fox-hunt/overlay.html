@@ -17,9 +17,9 @@
   .catch .what { font-family: var(--display); font-size: 34px; color: var(--ring); line-height: 1.05; }
   .catch .meta { font-size: 18px; opacity: .85; }
   .tag { display: inline-block; font-size: 14px; font-weight: 800; padding: 2px 9px; border-radius: 99px;
-         background: var(--ring); color: #1b1410; margin-left: 6px; vertical-align: 3px; text-transform: uppercase; }
-  .common    { --ring: #ff8c00; }
-  .uncommon  { --ring: #ffb347; }
+         background: var(--ring); color: #1a0f26; margin-left: 6px; vertical-align: 3px; text-transform: uppercase; }
+  .common    { --ring: #f2793a; }
+  .uncommon  { --ring: #ff9a4a; }
   .rare      { --ring: var(--rare); }
   .epic      { --ring: var(--epic); }
   .legendary { --ring: var(--legend); }
@@ -35,13 +35,14 @@
   #board h2 { margin: 0 0 8px; font-size: 30px; }
   #board ol { margin: 0; padding: 0; list-style: none; counter-reset: r; }
   #board li { display: flex; justify-content: space-between; font-size: 21px; font-weight: 800; padding: 5px 0;
-              border-top: 1px solid #ff8c0033; counter-increment: r; }
+              border-top: 1px solid #9b4dff40; counter-increment: r; }
   #board li::before { content: counter(r); width: 30px; color: var(--fox); font-family: var(--display); }
   #board li .n { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #board li .p { color: var(--gold); margin-left: 10px; }
 
-  #storm { position: absolute; top: 34px; left: 50%; transform: translateX(-50%); font-size: 36px; white-space: nowrap; padding: 10px 34px;
-           border-color: var(--gold); display: none; }
+  #storm { position: absolute; top: 34px; left: 0; right: 0; margin: 0 auto; width: fit-content; font-size: 36px; white-space: nowrap; padding: 10px 34px;
+           background: linear-gradient(var(--panel), var(--panel)) padding-box, linear-gradient(90deg, var(--gold), var(--sunset), var(--purple)) border-box;
+           display: none; }
   #storm.on { display: block; animation: foxPop .45s cubic-bezier(.2,1.6,.4,1) both, pulse 1s ease-in-out infinite alternate .45s; }
   @keyframes pulse { to { box-shadow: 0 0 40px var(--gold); } }
 </style>

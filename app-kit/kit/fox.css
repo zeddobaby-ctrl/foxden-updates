@@ -2,11 +2,16 @@
 @import url("https://fonts.googleapis.com/css2?family=Lilita+One&family=Nunito:wght@600;800&display=swap");
 
 :root {
-  --fox: #ff8c00;
-  --fox-deep: #e0601a;
-  --cream: #fff4e6;
-  --night: #1b1410;
-  --panel: rgba(27, 20, 16, 0.82);
+  --fox: #f2793a;          /* fox-coat sunset orange */
+  --fox-deep: #b8461c;     /* russet */
+  --sunset: #ff9a4a;
+  --purple: #9b4dff;       /* ZEDDO logo purple */
+  --lavender: #cdb4ff;
+  --cream: #fff4ec;
+  --night: #1a0f26;        /* deep plum, not black */
+  --panel: rgba(26, 15, 38, 0.86);
+  --grade: linear-gradient(90deg, #b8461c, #e8692c, #ff9a4a, #f0607a, #a24de8, #6e3bd9);
+  --title-grade: linear-gradient(90deg, #ffb066, #f2793a 45%, #c77dff);
   --gold: #ffd24a;
   --rare: #58b4ff;
   --epic: #c27bff;
@@ -19,17 +24,22 @@ html, body { margin: 0; background: transparent; overflow: hidden; }
 body { font-family: var(--body); color: var(--cream); }
 
 .fox-panel {
-  background: var(--panel);
-  border: 3px solid var(--fox);
+  /* panel with a sunset-to-purple graded border */
+  background: linear-gradient(var(--panel), var(--panel)) padding-box, var(--grade) border-box;
+  border: 3px solid transparent;
   border-radius: 18px;
-  box-shadow: 0 8px 28px rgba(0,0,0,.45);
+  box-shadow: 0 8px 28px rgba(20, 6, 40, .55), 0 0 22px rgba(155, 77, 255, .18);
   padding: 14px 18px;
 }
 .fox-title {
   font-family: var(--display);
   color: var(--fox);
+  background: var(--title-grade);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
   letter-spacing: .5px;
-  text-shadow: 0 3px 0 rgba(0,0,0,.35);
+  filter: drop-shadow(0 3px 0 rgba(20, 6, 40, .45));
 }
 .fox-pop { animation: foxPop .45s cubic-bezier(.2,1.6,.4,1) both; }
 .fox-out { animation: foxOut .35s ease-in both; }
@@ -38,3 +48,10 @@ body { font-family: var(--body); color: var(--cream); }
 
 /* Hidden when the kit isn't running, so a dead overlay never shows on stream. */
 html.foxkit-offline .fox-hide-offline { display: none !important; }
+
+/* A panel that is also a title (like a banner) keeps its panel look and solid sunset text */
+.fox-panel.fox-title {
+  background: linear-gradient(var(--panel), var(--panel)) padding-box, var(--grade) border-box;
+  -webkit-text-fill-color: var(--sunset);
+  color: var(--sunset);
+}

@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.1",
   "files": [
     {
       "path": "README.md",
@@ -15,19 +15,19 @@
     },
     {
       "path": "apps/fox-hunt/overlay.html",
-      "sha256": "51107cef5bb61a17ac4656888986dc10a74ed687261ef6583d5a9f567434cca2"
+      "sha256": "6ba48877b76b976cb95cd9bbf4c9067458dd96001df882a9b0f6db1389f59de6"
     },
     {
       "path": "foxkit.py",
-      "sha256": "74bc41a9090e425b0ab580fc367a2759a4f519810c7da7206c5c34586f8e49b3"
+      "sha256": "9ec77339e1b2bfe6dabdaa10e38e5b165b7ef49a58e408725a32d59ac3285840"
     },
     {
       "path": "kit/dashboard.html",
-      "sha256": "da9bf3520a6b3b93f5173d337d6c716194a55cded351a9cc4d082c4370825551"
+      "sha256": "b87c9bce0e716f9cced4fda709bb11202c034ce56b7925b6acb99a5c42112a07"
     },
     {
       "path": "kit/fox.css",
-      "sha256": "69a6d0eb481c8b6b81654c00b1de0fe38fb5c757e9b92bee67ce56f33f8d08f5"
+      "sha256": "9200e9f2a1138771f9a18805eb988b7ea6a489a74ebc4949667ac5f8f235c050"
     },
     {
       "path": "kit/foxkit.js",
