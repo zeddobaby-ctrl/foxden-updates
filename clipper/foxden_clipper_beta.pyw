@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.1.0"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -452,6 +452,8 @@ CLIPPER_DEFAULTS = {
     "long_count": 6,             # long-form segments to cut from each recording
     "hide_cam": True,            # keep the facecam out of clips from the scan (game-only shorts and highlights)
     "scan_layout": "Game only",  # vertical shape for clips from the scan
+    "watch_screen": True,        # look at the game picture live: skip menus, clip on 'Target destroyed'
+    "enabled_kills": True,       # a kill or hit on screen ('Target destroyed', players or AI) makes a clip
 }
 
 MOMENT_WEIGHT = {   # how much a live-logged moment boosts that spot when the recording is scanned
@@ -644,6 +646,59 @@ class ClipGate:
                 return False
         self.times.append(now)
         return True
+
+
+class ScreenWatcher:
+    """Looks at the picture on air about every 1.5 s (an OBS screenshot, small and local) and reports whether
+    War Thunder shows a menu or the match, and how much 'Target destroyed' text is on screen. Runs on its own
+    OBS connection so the app never waits on it."""
+
+    def __init__(self, host, port, password, on_state, every=1.5):
+        self.host, self.port, self.password = host, int(port), password
+        self.on_state, self.every = on_state, every
+        self.stop_flag = threading.Event()
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_flag.set()
+
+    def run(self):
+        import base64
+        client = None
+        while not self.stop_flag.is_set():
+            try:
+                if client is None:
+                    client = obs.ReqClient(host=self.host, port=self.port, password=self.password, timeout=3)
+                    formats = [f.lower() for f in (getattr(client.get_version(), "supported_image_formats", None)
+                                                   or ["bmp"])]
+                    if "bmp" not in formats:
+                        self.on_state(time.monotonic(), "unsupported", 0.0)
+                        return
+                resp = client.get_current_program_scene()
+                scene = getattr(resp, "current_program_scene_name", None) or getattr(resp, "scene_name", "")
+                shot = client.get_source_screenshot(scene, "bmp", 960, 540, -1)
+                data = base64.b64decode(shot.image_data.split(",", 1)[-1])
+                state, pct = screen_state(data)
+                self.on_state(time.monotonic(), state, pct)
+            except Exception:
+                try:
+                    if client is not None:
+                        client.base_client.ws.close()
+                except Exception:
+                    pass
+                client = None
+                self.stop_flag.wait(5)
+                continue
+            self.stop_flag.wait(self.every)
+        try:
+            if client is not None:
+                client.base_client.ws.close()
+        except Exception:
+            pass
 
 
 class ChatListener:
@@ -839,7 +894,7 @@ def hide_cam_filter(w, h, cam_rect):
     x, y, cw, ch = (float(v) for v in cam_rect)
     bx, by, bw, bh = int(w * x) // 2 * 2, int(h * y) // 2 * 2, max(16, _even(w * cw)), max(16, _even(h * ch))
     bw, bh = min(bw, w - bx), min(bh, h - by)
-    return ("[0:v]split=2[m][c];[c]crop={bw}:{bh}:{bx}:{by},scale=iw/12:-2,boxblur=4:2,scale={bw}:{bh}[b];"
+    return ("[0:v]split=2[m][c];[c]crop={bw}:{bh}:{bx}:{by},scale=w='max(32,iw/12)':h=-2,boxblur=4:2,scale={bw}:{bh}[b];"
             "[m][b]overlay={bx}:{by},setsar=1[v]").format(bw=bw, bh=bh, bx=bx, by=by)
 
 
@@ -959,12 +1014,26 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
              "ametadata=print:key=lavfi.astats.Overall.Peak_level:file=bass.txt[o2];"
              "[a3]highpass=f=300,lowpass=f=3000,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
              "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=voice.txt[o3];"
-             "[1:v]scale=96:54,format=gray,tblend=all_mode=difference,split[m1][m2];"
+             "[1:v]scale=1920:1080,format=yuv420p,split=3[v1][v2][v3];"
+             "[v1]scale=96:54,format=gray,tblend=all_mode=difference,split[m1][m2];"
              "[m1]signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=motion.txt[o4];"
              "[m2]lut=y='if(gt(val,16),255,0)',signalstats,"
-             "metadata=print:key=lavfi.signalstats.YAVG:file=spread.txt[o5]").format(tr=track)
+             "metadata=print:key=lavfi.signalstats.YAVG:file=spread.txt[o5];"
+             # War Thunder's menus (hangar, respawn map, spectator, scoreboard, results, loading) all have a
+             # flat dark panel in the bottom-right corner; a match never does
+             "[v2]crop={tw}:{th}:{tx}:{ty},format=gray,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YAVG:file=tray_avg.txt,"
+             "metadata=print:key=lavfi.signalstats.YLOW:file=tray_low.txt,"
+             "metadata=print:key=lavfi.signalstats.YHIGH:file=tray_high.txt[o6];"
+             # red award text near the top middle: 'Target destroyed' (players and AI/bot targets alike)
+             "[v3]crop={kw}:{kh}:{kx}:{ky},scale={kw2}:{kh2},format=gbrp,"
+             "geq=g='{red}':b='{red}':r='{red}',format=gray,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YAVG:file=kill.txt[o7]").format(
+                 tr=track, tw=TRAY_BOX[2], th=TRAY_BOX[3], tx=TRAY_BOX[0], ty=TRAY_BOX[1],
+                 kw=KILL_BOX[2], kh=KILL_BOX[3], kx=KILL_BOX[0], ky=KILL_BOX[1],
+                 kw2=KILL_BOX[2] // 2, kh2=KILL_BOX[3] // 2, red=RED_TEXT_EXPR)
     cmd = [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
-           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 6)), []) + ["-f", "null", "-"]
+           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 8)), []) + ["-f", "null", "-"]
     extra = {} if os.name == "nt" else {"preexec_fn": _nice}
     try:
         proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -986,6 +1055,9 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
         voice = _read_meta(os.path.join(work, "voice.txt"), "RMS_level")
         motion = _read_meta(os.path.join(work, "motion.txt"), "YAVG")
         spread = _read_meta(os.path.join(work, "spread.txt"), "YAVG")
+        tray = [_read_meta(os.path.join(work, "tray_%s.txt" % k), key)
+                for k, key in (("avg", "YAVG"), ("low", "YLOW"), ("high", "YHIGH"))]
+        kill = _read_meta(os.path.join(work, "kill.txt"), "YAVG")
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if not full and (stop is None or not stop.is_set()):
@@ -1002,9 +1074,67 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
             out.append(last)
         return out
     mot = carry(motion)
+    menu_kf = [(tray[0][i][0], 1.0 if is_menu_panel(tray[0][i][1], tray[1][i][1], tray[2][i][1]) else 0.0)
+               for i in range(min(len(x) for x in tray))] if all(tray) else []
     return {"t": times, "full": [full[i][1] for i in range(n)], "bass": [bass[i][1] for i in range(n)],
             "voice": [voice[i][1] for i in range(n)], "motion": mot,
-            "spread": [v / 2.55 for v in carry(spread)], "has_motion": bool(motion)}
+            "spread": [v / 2.55 for v in carry(spread)], "has_motion": bool(motion),
+            "menu": [v >= 0.5 for v in carry(menu_kf)] if menu_kf else [False] * n,
+            "kill": [v / 2.55 for v in carry(kill)] if kill else [0.0] * n}
+
+
+# Screen regions on a 1920x1080 War Thunder frame (x, y, w, h), found on Zeddo's recordings.
+TRAY_BOX = (1790, 1030, 110, 30)     # right of the social icons in every menu; plain dark panel there
+KILL_BOX = (700, 120, 520, 200)      # where 'Target destroyed' / 'Critical hit' pop up
+RED_TEXT_EXPR = "if(gt(r(X,Y),170)*lt(g(X,Y),110)*lt(b(X,Y),120)*gt(r(X,Y)-g(X,Y),80),255,0)"
+KILL_TEXT_PCT = 0.25                 # % of KILL_BOX that is bright red text when an award shows
+
+
+def is_menu_panel(avg, low, high):
+    """True when the bottom-right corner is War Thunder's flat dark menu panel (about 28 of 255, no texture)."""
+    return 16 <= avg <= 42 and high - low <= 8
+
+
+def is_red_text(r, g, b):
+    return r > 170 and g < 110 and b < 120 and r - g > 80
+
+
+def read_bmp(data):
+    """Tiny BMP reader for OBS screenshots (24/32 bit). Returns (w, h, pixel(x, y) -> (r, g, b))."""
+    import struct
+    if data[:2] != b"BM":
+        raise ValueError("not a BMP")
+    off = struct.unpack_from("<I", data, 10)[0]
+    w, h = struct.unpack_from("<ii", data, 18)
+    bpp = struct.unpack_from("<H", data, 28)[0]
+    if bpp not in (24, 32):
+        raise ValueError("unsupported BMP")
+    bpr = bpp // 8
+    stride = (w * bpr + 3) & ~3
+    top_down = h < 0
+    h = abs(h)
+
+    def pixel(x, y):
+        row = y if top_down else h - 1 - y
+        i = off + row * stride + x * bpr
+        return data[i + 2], data[i + 1], data[i]
+    return w, h, pixel
+
+
+def screen_state(bmp):
+    """What a War Thunder screenshot shows: ('menu' | 'game', kill text %). Works at any size."""
+    w, h, px = read_bmp(bmp)
+    sx, sy = w / 1920.0, h / 1080.0
+    x0, y0, bw, bh = TRAY_BOX
+    vals = sorted(sum(px(int((x0 + i * bw / 12.0) * sx), int((y0 + j * bh / 4.0) * sy))) / 3.0
+                  for i in range(12) for j in range(4))
+    n = len(vals)
+    menu = is_menu_panel(sum(vals) / n, vals[n // 10], vals[n * 9 // 10])
+    x0, y0, bw, bh = KILL_BOX
+    cols, rows = max(8, int(bw * sx / 2)), max(4, int(bh * sy / 2))
+    red = sum(1 for i in range(cols) for j in range(rows)
+              if is_red_text(*px(int((x0 + i * bw / cols) * sx), int((y0 + j * bh / rows) * sy))))
+    return ("menu" if menu else "game"), 100.0 * red / (cols * rows)
 
 
 def _rolling_median(vals, half, stride=4):
@@ -1041,6 +1171,12 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     # the rumble must also have been there for the last 6 s, so a short burst of sound in a menu doesn't count
     back = max(1, int(6 / step))
     in_game = [in_game[i] and rumble[i] >= -42 and min(rumble[max(0, i - back):i + 1]) >= -45 for i in range(n)]
+    # the game's own menu panel on screen = not playing (hangar, respawn map, spectating, scoreboard, results)
+    menu = a.get("menu") or [False] * n
+    in_game = [in_game[i] and not menu[i] for i in range(n)]
+    # 'Target destroyed' / award text on screen = you got a kill or a hit (players, AI and bots alike)
+    killtxt = a.get("kill") or [0.0] * n
+    kill = [1 if killtxt[i] >= KILL_TEXT_PCT and not menu[i] else 0 for i in range(n)]
     # a boom is a sharp, loud bass hit well above the usual game rumble (top few % of a War Thunder match);
     # engines and steady gunfire stay under it
     one = max(1, int(1 / step))
@@ -1061,17 +1197,21 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             peak = hit = 0.0
         talk = max(0.0, voice[i] - bass[i] - 6)          # loud voice without booms = talking
         sc = min(booms, 6) * 6.0 + peak * 0.6 + min(hit, 40) * 0.4 - talk * 0.5
-        kinds.append("big fight" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
+        # the award text shows a beat after the shot: count it from 2 s before to 3 s after this point
+        kills = 1 if any(kill[max(0, i - 2 * one):min(n, i + 3 * one + 1)]) else 0
+        sc += 50.0 * kills
+        kinds.append("kill" if kills else ("big fight" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment")))
         if not in_game[i] or (a.get("has_motion") and motion[i] <= 3):   # still screen: respawn map, menu
             sc *= 0.1
         scores.append(sc)
     for lt, kind in live:
         base = kind.split(" by ")[0]
-        w = {"manual": 30.0, "obs hotkey": 30.0, "chat clip": 20.0, "close call": 12.0, "action burst": 10.0,
+        w = {"manual": 30.0, "obs hotkey": 30.0, "kill": 30.0, "chat clip": 20.0, "close call": 12.0, "action burst": 10.0,
              "funny moment": 6.0, "chat hype": 6.0, "loud moment": 1.0}.get(base, 3.0)
         lo, hi = int((lt - t[0] - 15) / step), int((lt - t[0] + 3) / step)
         for i in range(max(0, lo), min(n, hi + 1)):
             add = w if in_game[i] or base in ("manual", "obs hotkey", "chat clip") else w * 0.1
+            add *= 1.0 - 0.01 * abs(t[i] - lt)       # strongest right at the logged moment
             scores[i] += add
             if add >= 10 and kinds[i] == "loud moment":
                 kinds[i] = base
@@ -1084,23 +1224,33 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
     for p in picked:
         end = life_ends(a, p["t"])
-        if end is not None:      # the fight ended your life: end the clip there and show the run before it
+        if end is not None:      # play ended soon after: end the clip there and show the run before it
             p["end"] = end
-            p["kind"] = "last stand"
+            if p["kind"] != "kill":
+                p["kind"] = "last stand"
     return sorted(picked, key=lambda p: p["t"]), in_game
 
 
-def life_ends(a, t0, within=20.0):
-    """When a fight is followed by your death, War Thunder mutes the battle (the 'Destroyed by' card) and then
-    shows the still respawn map. Returns the time that happens if it's within a few seconds after t0, else None."""
-    t, bass, motion = a["t"], a["bass"], a.get("motion") or []
+def life_ends(a, t0, within=25.0):
+    """When a fight ends your life, War Thunder shows the 'Destroyed by' card for a few seconds and then a menu
+    (respawn map, spectator or hangar); a match ending goes to the results the same way. Returns the time the
+    clip should end (just after the card, before the menu) if that happens within 'within' s after t0."""
+    t, menu = a["t"], a.get("menu")
+    if menu and any(menu):
+        if any(menu[i] for i in range(len(t)) if t0 - 3 <= t[i] <= t0):
+            return None          # already in a menu at the moment itself: nothing to end
+        for i in range(len(t)):
+            if t0 < t[i] <= t0 + within and menu[i]:
+                return max(t0 + 3.0, t[i] - 2.5)
+        return None
+    # older analyses without the menu check: the battle goes quiet behind the card
+    bass, motion = a["bass"], a.get("motion") or []
     for i in range(len(t)):
         if t[i] <= t0 + 1.5:
             continue
         if t[i] > t0 + within:
             break
         if bass[i] <= -50 or (motion and a.get("has_motion") and motion[i] <= 3):
-            # the battle goes quiet a few seconds after the 'Destroyed by' card shows up: end just after the card
             return max(t0 + 4.0, t[i] - 2.0)
     return None
 
@@ -1142,15 +1292,19 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
         name = clip_name(m["kind"], "at-" + mmss(t).replace(":", "-"), start_wall + t)
         short = unique_path(os.path.join(folder, "shorts"), name)
         cut_vertical(ff, path, short, start, length, layout, s.get("cam_rect"), size)
-        try:
-            if cam:
+        hl = ""
+        if cam:
+            try:
                 hl = cut_horizontal(ff, path, unique_path(os.path.join(folder, "highlights"), name), start,
                                     length, cam, size)
-            else:
+            except Exception:
+                hl = ""
+        if not hl:               # no facecam blur wanted, or it failed: a plain full-quality cut
+            try:
                 hl = copy_cut(ff, path, unique_path(os.path.join(folder, "highlights"), name[:-4] + ext),
                               start, length)
-        except Exception:
-            hl = ""
+            except Exception:
+                hl = ""
         rows.append({"time": mmss(t), "kind": m["kind"], "score": m["score"],
                      "short": os.path.basename(short), "highlight": os.path.basename(hl)})
         if on_clip:
@@ -1253,6 +1407,8 @@ def long_segments(moments, duration, count=6, join=90.0, before=45.0, after=30.0
     for g in groups:
         start = max(0.0, g[0]["t"] - before)
         end = min(duration or 1e12, g[-1]["t"] + after)
+        if g[-1].get("end") is not None:          # play ended there (death, match over): stop before the menus
+            end = min(end, g[-1]["end"] + 1.0)
         if end - start > longest:
             end = start + longest
         kinds = sorted({m["kind"] for m in g})
@@ -1451,7 +1607,12 @@ class ClipperPage(ctk.CTkFrame):
         self.audio_var = tk.BooleanVar(value=s["enabled_audio"])
         self.cmd_var = tk.BooleanVar(value=s["chat_command"])
         self.action_var = tk.BooleanVar(value=s["enabled_action"])
-        for text, var in (("Chat gets hyped or starts laughing", self.chat_var),
+        self.kills_var = tk.BooleanVar(value=s["enabled_kills"])
+        self.screen_var = tk.BooleanVar(value=s["watch_screen"])
+        for text, var in (("I get a kill or a hit ('Target destroyed' on screen, players and AI)", self.kills_var),
+                          ("Skip clips while I'm in menus, the hangar, spectating or the respawn map",
+                           self.screen_var),
+                          ("Chat gets hyped or starts laughing", self.chat_var),
                           ("I get loud on the mic (yelling, laughing, close calls)", self.audio_var),
                           ("Big fights in the game (several explosions close together)", self.action_var),
                           ("A viewer types !clip in chat", self.cmd_var)):
@@ -1581,6 +1742,8 @@ class ClipperPage(ctk.CTkFrame):
         s["cooldown"] = int(self._num(self.cool_var, 45, 5, 3600))
         s["scan_count"] = int(self._num(self.count_var, 8, 1, 40))
         s["enabled_action"] = bool(self.action_var.get())
+        s["enabled_kills"] = bool(self.kills_var.get())
+        s["watch_screen"] = bool(self.screen_var.get())
         game = self.game_var.get()
         s["game_input"] = "" if game.startswith("(") else game
         s["auto_start"], s["auto_record"], s["auto_scan"] = (
@@ -1704,7 +1867,7 @@ class ClipperPage(ctk.CTkFrame):
                 self.app.flash("Auto Clipper can't start: install ffmpeg (winget install Gyan.FFmpeg)", RED, 15000)
             else:
                 messagebox.showinfo("ffmpeg needed", "ffmpeg (free) cuts the clips.\n\nOpen PowerShell and run:\n"
-                                    "winget install Gyan.FFmpeg\n\nThen close and reopen FoxDen Switcher.")
+                                    "winget install Gyan.FFmpeg\n\nThen close and reopen the Auto Clipper.")
             return
         if not self.ensure_replay_buffer(quiet):
             return
@@ -1726,6 +1889,13 @@ class ClipperPage(ctk.CTkFrame):
             else:
                 self.chat_state = "off (type your Twitch name in Settings)"
         self.running = True
+        self.screen_log = []
+        self.kill_on = False
+        if (s["watch_screen"] or s["enabled_kills"]) and session.password is not None:
+            o = self.app.cfg["obs"]
+            self.screen = clipper.ScreenWatcher(o["host"], o["port"], session.password,
+                                                lambda t, st, pct: self.events.put(("screen", t, st, pct)))
+            self.screen.start()
         self.connect_events()
         self.update_status()
         self.app.flash("Auto clipping is on")
@@ -1778,6 +1948,9 @@ class ClipperPage(ctk.CTkFrame):
         if self.chat is not None:
             self.chat.stop()
             self.chat = None
+        if getattr(self, "screen", None) is not None:
+            self.screen.stop()
+            self.screen = None
         ec, self.event_client = self.event_client, None
         if ec is not None:
             threading.Thread(target=lambda: self._close(ec), daemon=True).start()
@@ -1812,8 +1985,28 @@ class ClipperPage(ctk.CTkFrame):
         except Exception:
             pass
 
+    def in_menus(self, now, span=8.0):
+        """True when every look at the screen in the last few seconds showed a War Thunder menu."""
+        recent = [st for t, st in getattr(self, "screen_log", []) if now - t <= span]
+        return bool(recent) and all(st == "menu" for st in recent)
+
+    def on_screen(self, t, state, pct):
+        if state == "unsupported":
+            self.app.flash("This OBS can't take screenshots, so menu and kill checks are off.", AMBER, 10000)
+            return
+        log = self.screen_log
+        log.append((t, state))
+        del log[:-40]
+        killing = state == "game" and pct >= clipper.KILL_TEXT_PCT
+        if killing and not self.kill_on and self.s["enabled_kills"]:
+            self.trigger("kill", self.s["seconds_after"])
+        self.kill_on = killing
+
     def trigger(self, reason, delay, manual=False):
         now = time.monotonic()
+        if (not manual and self.s["watch_screen"] and not reason.startswith("chat clip")
+                and self.in_menus(now)):
+            return                       # hangar, respawn map, spectating: not a moment worth a clip
         self.log_moment(reason)
         if self.pending is not None:
             return                       # a save is already on its way and will include this moment
@@ -1859,6 +2052,8 @@ class ClipperPage(ctk.CTkFrame):
                     self.chat_heat.add(t, user, text)
             elif kind == "meters" and self.running:
                 self.on_meters(ev[1], ev[2])
+            elif kind == "screen" and self.running:
+                self.on_screen(ev[1], ev[2], ev[3])
             elif kind == "saved":
                 self.on_saved(ev[1])
             elif kind == "done":
