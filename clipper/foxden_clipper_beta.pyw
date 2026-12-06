@@ -277,6 +277,21 @@ def item_rect(tr):
 
 # ---------------------------------------------------------------- config ----
 
+def switcher_configs():
+    """FoxDen Switcher config files to borrow settings from, best first (beta Switcher first for the beta)."""
+    found = [SWITCHER_CONFIG]
+    parent = os.path.dirname(HERE)
+    try:
+        names = sorted(os.listdir(parent), key=lambda n: (("beta" in n.lower()) != (CHANNEL == "beta"), n))
+    except OSError:
+        names = []
+    for name in names:
+        path = os.path.join(parent, name, "config.json")
+        if os.path.join(parent, name) != HERE and os.path.isfile(os.path.join(parent, name, "switcher.pyw")):
+            found.append(path)
+    return found
+
+
 def load_config():
     cfg = None
     for path in (CONFIG_PATH, CONFIG_PATH + ".bak"):
@@ -288,15 +303,19 @@ def load_config():
             continue
     if cfg is None:
         cfg = {}
-        try:   # first run next to FoxDen Switcher: borrow its OBS, Twitch and clipper settings
-            with open(SWITCHER_CONFIG, "r", encoding="utf-8") as f:
-                old = json.load(f)
-            cfg["obs"] = old.get("obs") or {}
-            cfg["settings"] = {"twitch_name": (old.get("settings") or {}).get("twitch_name", "")}
-            if isinstance(old.get("clipper"), dict):
-                cfg["clipper"] = old["clipper"]
-        except (OSError, ValueError):
-            pass
+        # first run: borrow OBS, Twitch and clipper settings from FoxDen Switcher, next to this file or in a
+        # sibling app folder (each app lives in its own folder)
+        for path in switcher_configs():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    old = json.load(f)
+                cfg["obs"] = old.get("obs") or {}
+                cfg["settings"] = {"twitch_name": (old.get("settings") or {}).get("twitch_name", "")}
+                if isinstance(old.get("clipper"), dict):
+                    cfg["clipper"] = old["clipper"]
+                break
+            except (OSError, ValueError, AttributeError):
+                continue
     cfg.setdefault("obs", {})
     cfg["obs"].setdefault("host", "localhost")
     cfg["obs"].setdefault("port", 4455)
@@ -1027,7 +1046,9 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
              "metadata=print:key=lavfi.signalstats.YHIGH:file=tray_high.txt[o6];"
              # red award text near the top middle: 'Target destroyed' (players and AI/bot targets alike)
              "[v3]crop={kw}:{kh}:{kx}:{ky},scale={kw2}:{kh2},format=gbrp,"
-             "geq=g='{red}':b='{red}':r='{red}',format=gray,signalstats,"
+             "geq=g='{red}':b='{red}':r='{red}',format=gray,"
+             # only long horizontal runs of red survive (words), not small red markers on enemies
+             "avgblur=sizeX=20:sizeY=1,lut=y='if(gt(val,76),255,0)',signalstats,"
              "metadata=print:key=lavfi.signalstats.YAVG:file=kill.txt[o7]").format(
                  tr=track, tw=TRAY_BOX[2], th=TRAY_BOX[3], tx=TRAY_BOX[0], ty=TRAY_BOX[1],
                  kw=KILL_BOX[2], kh=KILL_BOX[3], kx=KILL_BOX[0], ky=KILL_BOX[1],
@@ -1087,7 +1108,7 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
 TRAY_BOX = (1790, 1030, 110, 30)     # right of the social icons in every menu; plain dark panel there
 KILL_BOX = (700, 120, 520, 200)      # where 'Target destroyed' / 'Critical hit' pop up
 RED_TEXT_EXPR = "if(gt(r(X,Y),170)*lt(g(X,Y),110)*lt(b(X,Y),120)*gt(r(X,Y)-g(X,Y),80),255,0)"
-KILL_TEXT_PCT = 0.25                 # % of KILL_BOX that is bright red text when an award shows
+KILL_TEXT_PCT = 0.08                 # % of KILL_BOX covered by long red runs (words) when an award shows
 
 
 def is_menu_panel(avg, low, high):
@@ -1131,10 +1152,20 @@ def screen_state(bmp):
     n = len(vals)
     menu = is_menu_panel(sum(vals) / n, vals[n // 10], vals[n * 9 // 10])
     x0, y0, bw, bh = KILL_BOX
-    cols, rows = max(8, int(bw * sx / 2)), max(4, int(bh * sy / 2))
-    red = sum(1 for i in range(cols) for j in range(rows)
-              if is_red_text(*px(int((x0 + i * bw / cols) * sx), int((y0 + j * bh / rows) * sy))))
-    return ("menu" if menu else "game"), 100.0 * red / (cols * rows)
+    cols, rows = bw // 2, bh // 2           # same 260 x 100 grid as the recording scan
+    hits = 0
+    for j in range(rows):
+        y = int((y0 + j * 2) * sy)
+        row = [1 if is_red_text(*px(min(w - 1, int((x0 + i * 2) * sx)), y)) else 0 for i in range(cols)]
+        run = sum(row[:20])
+        for i in range(cols):                   # 41-wide moving average, like avgblur=sizeX=20
+            if i + 20 < cols:
+                run += row[i + 20]
+            if i - 21 >= 0:
+                run -= row[i - 21]
+            if run * 255 > 76 * 41:
+                hits += 1
+    return ("menu" if menu else "game"), 100.0 * hits / (cols * rows)
 
 
 def _rolling_median(vals, half, stride=4):
@@ -1176,7 +1207,11 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     in_game = [in_game[i] and not menu[i] for i in range(n)]
     # 'Target destroyed' / award text on screen = you got a kill or a hit (players, AI and bots alike)
     killtxt = a.get("kill") or [0.0] * n
-    kill = [1 if killtxt[i] >= KILL_TEXT_PCT and not menu[i] else 0 for i in range(n)]
+    raw = [1 if killtxt[i] >= KILL_TEXT_PCT and not menu[i] else 0 for i in range(n)]
+    # award text comes and goes; red that stays on screen (a marker, a HUD element) is not a kill
+    half20 = max(2, int(20 / step))
+    kill = [raw[i] if raw[i] and sum(raw[max(0, i - half20):i + half20 + 1]) <= 0.35 * len(raw[max(0, i - half20):i + half20 + 1]) else 0
+            for i in range(n)]
     # a boom is a sharp, loud bass hit well above the usual game rumble (top few % of a War Thunder match);
     # engines and steady gunfire stay under it
     one = max(1, int(1 / step))
@@ -2198,7 +2233,7 @@ class ClipperPage(ctk.CTkFrame):
                 return
         if not self.ffmpeg():
             messagebox.showinfo("ffmpeg needed", "Open PowerShell and run:\nwinget install Gyan.FFmpeg\n\n"
-                                "Then close and reopen FoxDen Switcher.")
+                                "Then close and reopen the Auto Clipper.")
             return
         n = self.scan_new()
         if not n:
@@ -2306,7 +2341,7 @@ class ClipperPage(ctk.CTkFrame):
             return
         if not self.ffmpeg():
             messagebox.showinfo("ffmpeg needed", "Open PowerShell and run:\nwinget install Gyan.FFmpeg\n\n"
-                                "Then close and reopen FoxDen Switcher.")
+                                "Then close and reopen the Auto Clipper.")
             return
         self.start_scan(path)
 

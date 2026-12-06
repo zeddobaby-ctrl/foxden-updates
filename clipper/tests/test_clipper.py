@@ -130,6 +130,25 @@ class Helpers(unittest.TestCase):
             f.write("{ broken")
         self.assertEqual(ac.load_config()["clipper"]["cooldown"], 33)
 
+    def test_borrows_switcher_settings_from_a_sibling_folder(self):
+        parent = tempfile.mkdtemp(dir=TMP)
+        sw = os.path.join(parent, "Stream Assistant App Beta")
+        me = os.path.join(parent, "FoxDen Auto Clipper Beta")
+        os.makedirs(sw)
+        os.makedirs(me)
+        open(os.path.join(sw, "switcher.pyw"), "w").close()
+        with open(os.path.join(sw, "config.json"), "w") as f:
+            json.dump({"obs": {"host": "localhost", "port": 4999}, "settings": {"twitch_name": "zeddobaby"}}, f)
+        old = (ac.HERE, ac.CONFIG_PATH, ac.SWITCHER_CONFIG)
+        try:
+            ac.HERE, ac.CONFIG_PATH = me, os.path.join(me, "auto_clipper_beta_config.json")
+            ac.SWITCHER_CONFIG = os.path.join(me, "config.json")
+            cfg = ac.load_config()
+        finally:
+            ac.HERE, ac.CONFIG_PATH, ac.SWITCHER_CONFIG = old
+        self.assertEqual(cfg["obs"]["port"], 4999)
+        self.assertEqual(cfg["settings"]["twitch_name"], "zeddobaby")
+
     def test_find_new_recordings(self):
         d = tempfile.mkdtemp(dir=TMP)
         old = time.time() - 600
