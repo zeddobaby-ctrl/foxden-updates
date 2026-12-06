@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -417,6 +417,8 @@ CLIPPER_DEFAULTS = {
     "auto_record": True,         # start an OBS recording when the stream starts (for long form + scanning)
     "auto_scan": True,           # scan new stream recordings by itself when not live
     "long_count": 6,             # long-form segments to cut from each recording
+    "hide_cam": True,            # keep the facecam out of clips from the scan (game-only shorts and highlights)
+    "scan_layout": "Game only",  # vertical shape for clips from the scan
 }
 
 MOMENT_WEIGHT = {   # how much a live-logged moment boosts that spot when the recording is scanned
@@ -428,6 +430,7 @@ LAYOUTS = {
     "Blur fill": "Whole frame in the middle, blurred copy behind it. Works for everything.",
     "Facecam top": "Your facecam on top, the middle of the game below. Set the facecam box first.",
     "Center crop": "Cuts the middle of the frame to 9:16. Best when the action is in the center.",
+    "Game only": "A 9:16 slice of the game picked to stay clear of your facecam. No facecam, B-roll style.",
 }
 
 SENSITIVITY = {
@@ -760,6 +763,9 @@ def vertical_filter(layout, w, h, cam_rect=None):
     if layout == "Center crop":
         cw = min(w, _even(h * 9 / 16))
         return "[0:v]crop={}:{},scale={}:{},setsar=1[v]".format(cw, h, OUT_W, OUT_H)
+    if layout == "Game only":
+        cw = min(w, _even(h * 9 / 16))
+        return "[0:v]crop={}:{}:{}:0,scale={}:{},setsar=1[v]".format(cw, h, game_slice_x(w, cw, cam_rect), OUT_W, OUT_H)
     if layout == "Facecam top":
         x, y, cw, ch = cam_rect or CLIPPER_DEFAULTS["cam_rect"]
         x, y = max(0.0, min(0.95, float(x))), max(0.0, min(0.95, float(y)))
@@ -778,6 +784,49 @@ def vertical_filter(layout, w, h, cam_rect=None):
             "eq=brightness=-0.08,scale={W}:{H}[bgb];"
             "[fg]scale={W}:-2[fgs];"
             "[bgb][fgs]overlay=(W-w)/2:(H-h)/2,setsar=1[v]").format(W=OUT_W, H=OUT_H)
+
+
+def game_slice_x(w, cw, cam_rect):
+    """Left edge of a cw-wide slice of a w-wide frame: as central as possible, but clear of the facecam box."""
+    center = (w - cw) // 2
+    if not cam_rect:
+        return center
+    cx0, cx1 = float(cam_rect[0]) * w, (float(cam_rect[0]) + float(cam_rect[2])) * w
+    best, best_cost = center, None
+    for x in range(0, w - cw + 1, max(2, (w - cw) // 40 or 2)):
+        overlap = max(0.0, min(x + cw, cx1) - max(x, cx0))
+        cost = overlap * 10 + abs(x - center)
+        if best_cost is None or cost < best_cost:
+            best, best_cost = x, cost
+    return int(best) // 2 * 2
+
+
+def hide_cam_filter(w, h, cam_rect):
+    """Blurs the facecam box out of a horizontal frame. Output label: [v]."""
+    x, y, cw, ch = (float(v) for v in cam_rect)
+    bx, by, bw, bh = int(w * x) // 2 * 2, int(h * y) // 2 * 2, max(16, _even(w * cw)), max(16, _even(h * ch))
+    bw, bh = min(bw, w - bx), min(bh, h - by)
+    return ("[0:v]split=2[m][c];[c]crop={bw}:{bh}:{bx}:{by},scale=iw/12:-2,boxblur=4:2,scale={bw}:{bh}[b];"
+            "[m][b]overlay={bx}:{by},setsar=1[v]").format(bw=bw, bh=bh, bx=bx, by=by)
+
+
+def cut_horizontal(ffmpeg, src, dst, start, length, cam_rect, size=None):
+    """Full-size horizontal cut with the facecam blurred out (re-encoded)."""
+    w, h, dur = size or probe(ffmpeg, src)
+    tmp = dst + ".part.mp4"
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", "{:.2f}".format(max(0.0, start)), "-i", src,
+           "-t", "{:.2f}".format(length), "-filter_complex", hide_cam_filter(w, h, cam_rect),
+           "-map", "[v]", "-map", "0:a:0?"] + video_encoder(ffmpeg) + [
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", tmp]
+    res = _run(cmd, timeout=900)
+    if res.returncode != 0 or not os.path.isfile(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise RuntimeError("ffmpeg failed: " + res.stderr.decode("utf-8", "ignore").strip()[-400:])
+    os.replace(tmp, dst)
+    return dst
 
 
 def cut_vertical(ffmpeg, src, dst, start, length, layout="Blur fill", cam_rect=None, size=None):
@@ -838,6 +887,203 @@ def loudness_series(ffmpeg, path, track=0, on_progress=None, stop=None):
     if not series and (stop is None or not stop.is_set()):
         raise RuntimeError("No audio found in that recording (track {}).".format(track + 1))
     return series
+
+
+def _read_meta(path, key):
+    out, t = [], None
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("frame:"):
+                    m = re.search(r"pts_time:([-\d.]+)", line)
+                    t = float(m.group(1)) if m else None
+                elif key in line and t is not None:
+                    v = line.split("=", 1)[1].strip()
+                    try:
+                        val = float(v)
+                    except ValueError:
+                        val = -100.0
+                    if val != val or val in (float("inf"), float("-inf")):
+                        val = -100.0
+                    out.append((t, val))
+    except OSError:
+        pass
+    return out
+
+
+def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
+    """One pass over a recording: per half second, the deep boom level (explosions, shots), the voice level
+    (talking) and how much the picture moves (menus, hangar and loading screens barely move).
+    Returns {"t": [...], "bass": [...], "voice": [...], "full": [...], "motion": [...]}."""
+    import tempfile
+    path = os.path.abspath(path)
+    duration = probe(ffmpeg, path)[2]
+    work = tempfile.mkdtemp(prefix="foxden_scan_")
+    graph = ("[0:a:{tr}]aresample=8000,asplit=3[a1][a2][a3];"
+             "[a1]asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
+             "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=full.txt[o1];"
+             "[a2]lowpass=f=140,lowpass=f=140,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
+             "ametadata=print:key=lavfi.astats.Overall.Peak_level:file=bass.txt[o2];"
+             "[a3]highpass=f=300,lowpass=f=3000,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
+             "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=voice.txt[o3];"
+             "[1:v]scale=96:54,format=gray,tblend=all_mode=difference,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YAVG:file=motion.txt[o4]").format(tr=track)
+    cmd = [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
+           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 5)), []) + ["-f", "null", "-"]
+    extra = {} if os.name == "nt" else {"preexec_fn": _nice}
+    try:
+        proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                creationflags=NO_WINDOW, **extra)
+        for raw in proc.stdout:
+            line = raw.decode("utf-8", "ignore")
+            if line.startswith("out_time_us=") and on_progress and duration:
+                try:
+                    on_progress(min(0.99, int(line.split("=")[1]) / 1e6 / duration))
+                except ValueError:
+                    pass
+            if stop is not None and stop.is_set():
+                proc.kill()
+                break
+        err = proc.stderr.read().decode("utf-8", "ignore")
+        proc.wait()
+        full = _read_meta(os.path.join(work, "full.txt"), "RMS_level")
+        bass = _read_meta(os.path.join(work, "bass.txt"), "Peak_level")
+        voice = _read_meta(os.path.join(work, "voice.txt"), "RMS_level")
+        motion = _read_meta(os.path.join(work, "motion.txt"), "YAVG")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    if not full and (stop is None or not stop.is_set()):
+        raise RuntimeError("Could not read the recording's audio: " + err.strip()[-300:])
+    n = min(len(full), len(bass), len(voice))
+    times = [full[i][0] for i in range(n)]
+    mot, j, last = [], 0, 0.0
+    for t in times:      # motion is measured on keyframes (every few seconds): carry the latest value forward
+        while j < len(motion) and motion[j][0] <= t + 0.25:
+            last = motion[j][1]
+            j += 1
+        mot.append(last)
+    return {"t": times, "full": [full[i][1] for i in range(n)], "bass": [bass[i][1] for i in range(n)],
+            "voice": [voice[i][1] for i in range(n)], "motion": mot, "has_motion": bool(motion)}
+
+
+def _rolling_median(vals, half, stride=4):
+    n = len(vals)
+    out = []
+    for i in range(n):
+        out.append(statistics.median(vals[max(0, i - half):min(n, i + half + 1):stride] or [0.0]))
+    return out
+
+
+def score_combat(a, live=(), count=8, min_gap=45.0):
+    """Best fight moments: deep booms piling up while the picture moves. Menus, hangar and loading screens
+    (still picture) and plain talking score low. Returns [{"t", "score", "kind"}] by time, and an
+    'in_game' list (True per half second) for long segments."""
+    t, bass, voice, motion = a["t"], a["bass"], a["voice"], a["motion"]
+    n = len(t)
+    if n < 20:
+        return [], []
+    step = (t[-1] - t[0]) / (n - 1) if n > 1 else 0.5
+    half30, half10 = max(2, int(30 / step)), max(2, int(10 / step))
+    bass_usual = _rolling_median(bass, half30)
+    # still picture = menu / hangar / loading: judge by the typical movement over 20 s
+    if a.get("has_motion"):
+        mot_med = _rolling_median(motion, half10, 1)
+        moving = sorted(m for m in mot_med if m > 0)
+        ref = moving[len(moving) // 2] if moving else 0.0
+        limit = max(1.5, ref * 0.45)
+        in_game = [m >= limit for m in mot_med]
+    else:
+        in_game = [True] * n
+    boom = [1 if bass[i] - bass_usual[i] >= 9 and bass[i] > -30 else 0 for i in range(n)]
+    span = max(1, int(8 / step))
+    scores, kinds = [], []
+    for i in range(n):
+        lo, hi = max(0, i - span), min(n, i + span + 1)
+        booms = sum(boom[lo:hi])
+        peak = max(bass[j] - bass_usual[j] for j in range(lo, hi))
+        talk = max(0.0, voice[i] - bass[i] - 6)          # loud voice without booms = talking
+        sc = booms * 6.0 + max(0.0, peak) * 0.8 - talk * 0.5
+        kinds.append("multi-kill" if booms >= 4 else ("explosion" if booms >= 1 else "loud moment"))
+        if not in_game[i]:
+            sc *= 0.1
+        scores.append(sc)
+    for lt, kind in live:
+        base = kind.split(" by ")[0]
+        w = {"manual": 30.0, "obs hotkey": 30.0, "chat clip": 20.0, "close call": 12.0, "action burst": 10.0,
+             "funny moment": 6.0, "chat hype": 6.0, "loud moment": 1.0}.get(base, 3.0)
+        lo, hi = int((lt - t[0] - 15) / step), int((lt - t[0] + 3) / step)
+        for i in range(max(0, lo), min(n, hi + 1)):
+            add = w if in_game[i] or base in ("manual", "obs hotkey", "chat clip") else w * 0.1
+            scores[i] += add
+            if add >= 10 and kinds[i] == "loud moment":
+                kinds[i] = base
+    order = sorted(range(n), key=lambda i: scores[i], reverse=True)
+    picked = []
+    for i in order:
+        if scores[i] < 10 or len(picked) >= count:
+            break
+        if all(abs(t[i] - p["t"]) >= min_gap for p in picked):
+            picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
+    return sorted(picked, key=lambda p: p["t"]), in_game
+
+
+def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_clip=None):
+    """Finds the fights in one recording and cuts them. Returns (shorts, long pieces, folder), or None if stopped."""
+    prog = on_progress or (lambda p: None)
+    size = probe(ff, path)
+    start_wall = os.path.getmtime(path) - size[2]
+    a = combat_analysis(ff, path, 0, lambda p: prog(p * 0.4), stop)
+    if stop is not None and stop.is_set():
+        return None
+    length = s["seconds_before"] + s["seconds_after"]
+    moments, in_game = score_combat(a, live, s["scan_count"], max(45.0, length))
+    folder = os.path.join(base, slug(os.path.splitext(os.path.basename(path))[0], 40))
+    if not moments:
+        return 0, 0, folder
+    for sub in ("shorts", "highlights", "long"):
+        os.makedirs(os.path.join(folder, sub), exist_ok=True)
+    ext = os.path.splitext(path)[1]
+    cam = s.get("cam_rect") if s.get("hide_cam") else None
+    layout = s.get("scan_layout") or s["layout"]
+    rows = []
+    segs = long_segments(score_combat(a, live, s["scan_count"] * 2, 30.0)[0], size[2], s["long_count"])
+    steps = len(moments) + len(segs)
+    for i, m in enumerate(moments):
+        if stop is not None and stop.is_set():
+            return None
+        prog(0.4 + 0.6 * i / steps)
+        t = m["t"]
+        name = clip_name(m["kind"], "at-" + mmss(t).replace(":", "-"), start_wall + t)
+        short = unique_path(os.path.join(folder, "shorts"), name)
+        cut_vertical(ff, path, short, t - s["seconds_before"], length, layout, s.get("cam_rect"), size)
+        try:
+            if cam:
+                hl = cut_horizontal(ff, path, unique_path(os.path.join(folder, "highlights"), name), t - s["seconds_before"],
+                                    length, cam, size)
+            else:
+                hl = copy_cut(ff, path, unique_path(os.path.join(folder, "highlights"), name[:-4] + ext),
+                              t - s["seconds_before"], length)
+        except Exception:
+            hl = ""
+        rows.append({"time": mmss(t), "kind": m["kind"], "score": m["score"],
+                     "short": os.path.basename(short), "highlight": os.path.basename(hl)})
+        if on_clip:
+            on_clip(m["kind"], t, short)
+    for j, (sa, sb, score, kinds) in enumerate(segs):
+        if stop is not None and stop.is_set():
+            return None
+        prog(0.4 + 0.6 * (len(moments) + j) / steps)
+        name = "{:02d}_{}-{}_{}{}".format(j + 1, mmss(sa).replace(":", "-"), mmss(sb).replace(":", "-"),
+                                          slug("-".join(kinds), 40), ext)
+        dst = unique_path(os.path.join(folder, "long"), name)
+        try:
+            copy_cut(ff, path, dst, sa, sb - sa)
+        except Exception:
+            continue
+        rows.append({"time": "{} to {}".format(mmss(sa), mmss(sb)), "kind": ", ".join(kinds), "score": score,
+                     "long": os.path.basename(dst)})
+    write_moments_csv(os.path.join(folder, "moments.csv"), rows)
+    return len(moments), len(segs), folder
 
 
 def pick_highlights(series, count=8, min_gap=45.0, min_jump=6.0):
@@ -1823,61 +2069,20 @@ class ClipperPage(ctk.CTkFrame):
         ff = clipper.find_ffmpeg(s.get("ffmpeg", ""), HERE)
         size = clipper.probe(ff, path)
         end_wall = os.path.getmtime(path)
-        start_wall = end_wall - size[2]
-        series = clipper.loudness_series(ff, path, 0, lambda p: self.events.put(("scan", "progress", p * 0.4)), stop)
-        if stop.is_set():
+        live = self.live_moments(base, end_wall - size[2], end_wall)
+        res = clipper.scan_recording(
+            ff, path, s, base, live, stop=stop,
+            on_progress=lambda p: self.events.put(("scan", "progress", p)),
+            on_clip=lambda kind, t, short: self.events.put(("done", "{} at {}".format(kind, clipper.mmss(t)), short)))
+        if res is None:
             self.events.put(("scan", "stopped", ""))
             return
-        live = self.live_moments(base, start_wall, end_wall)
-        length = s["seconds_before"] + s["seconds_after"]
-        moments = clipper.score_recording(series, live, s["scan_count"], max(45.0, length))
-        if not moments:
-            self.events.put(("scan", "end", "No moments stood out in {}.".format(os.path.basename(path))))
-            self.events.put(("scanned", path))
-            return
-        folder = os.path.join(base, clipper.slug(os.path.splitext(os.path.basename(path))[0], 40))
-        for sub in ("shorts", "highlights", "long"):
-            os.makedirs(os.path.join(folder, sub), exist_ok=True)
-        ext = os.path.splitext(path)[1]
-        rows = []
-        segs = clipper.long_segments(clipper.score_recording(series, live, s["scan_count"] * 2, 30.0), size[2],
-                                     s["long_count"])
-        steps = len(moments) + len(segs)
-        for i, m in enumerate(moments):
-            if stop.is_set():
-                self.events.put(("scan", "stopped", ""))
-                return
-            self.events.put(("scan", "progress", 0.4 + 0.6 * i / steps))
-            t = m["t"]
-            name = clipper.clip_name(m["kind"], "at-" + clipper.mmss(t).replace(":", "-"), start_wall + t)
-            short = clipper.unique_path(os.path.join(folder, "shorts"), name)
-            clipper.cut_vertical(ff, path, short, t - s["seconds_before"], length, s["layout"], s["cam_rect"], size)
-            hl = clipper.unique_path(os.path.join(folder, "highlights"), name[:-4] + ext)
-            try:
-                clipper.copy_cut(ff, path, hl, t - s["seconds_before"], length)
-            except Exception:
-                hl = ""
-            rows.append({"time": clipper.mmss(t), "kind": m["kind"], "score": m["score"],
-                         "short": os.path.basename(short), "highlight": os.path.basename(hl)})
-            self.events.put(("done", "{} at {}".format(m["kind"], clipper.mmss(t)), short))
-        for j, (a, b, score, kinds) in enumerate(segs):
-            if stop.is_set():
-                self.events.put(("scan", "stopped", ""))
-                return
-            self.events.put(("scan", "progress", 0.4 + 0.6 * (len(moments) + j) / steps))
-            name = "{:02d}_{}-{}_{}{}".format(j + 1, clipper.mmss(a).replace(":", "-"), clipper.mmss(b).replace(":", "-"),
-                                              clipper.slug("-".join(kinds), 40), ext)
-            dst = clipper.unique_path(os.path.join(folder, "long"), name)
-            try:
-                clipper.copy_cut(ff, path, dst, a, b - a)
-            except Exception:
-                continue
-            rows.append({"time": "{} to {}".format(clipper.mmss(a), clipper.mmss(b)), "kind": ", ".join(kinds),
-                         "score": score, "long": os.path.basename(dst)})
-        clipper.write_moments_csv(os.path.join(folder, "moments.csv"), rows)
         self.events.put(("scanned", path))
-        self.events.put(("scan", "end", "Made {} shorts and {} long-form pieces in {}".format(
-            len(moments), len(segs), folder)))
+        shorts, segs, folder = res
+        if not shorts:
+            self.events.put(("scan", "end", "No fights stood out in {}.".format(os.path.basename(path))))
+        else:
+            self.events.put(("scan", "end", "Made {} shorts and {} long-form pieces in {}".format(shorts, segs, folder)))
 
     def on_scan_event(self, ev):
         kind, value = ev
