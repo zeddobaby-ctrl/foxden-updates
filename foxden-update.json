@@ -1,13 +1,17 @@
 {
-  "version": "0.2.18.2",
+  "version": "0.2.19.0",
   "notes": [
-    "Fixes an error popup when you click Connect (from 0.2.18.0)"
+    "An Update button now stays in the top bar until you install, and the app restarts itself afterwards",
+    "If OBS refuses something (missing source or plugin) you stay connected and get a plain-words tip",
+    "Missing scenes can be created for you in one click",
+    "The countdown runs even before a Starting Soon screen is in OBS",
+    "Fixed links for themes with two or more overlays"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/691008e29d1f35e2e9b51b056351daf1fac8e7e7/switcher.pyw",
-      "sha256": "306d2159a40ced5edafbe0b82cacb92ce70749be1e413795b92e7abdf2cb4130"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/b2ead3f913df1f246d1832393c66aa3017e9824b/switcher.pyw",
+      "sha256": "8c468a59fd25194d7b7b2b08c28eed42cac03975777b72f8a0f19dd5edf571e9"
     }
   ]
 }
