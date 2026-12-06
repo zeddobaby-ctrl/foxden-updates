@@ -926,10 +926,12 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
              "ametadata=print:key=lavfi.astats.Overall.Peak_level:file=bass.txt[o2];"
              "[a3]highpass=f=300,lowpass=f=3000,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
              "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=voice.txt[o3];"
-             "[1:v]scale=96:54,format=gray,tblend=all_mode=difference,signalstats,"
-             "metadata=print:key=lavfi.signalstats.YAVG:file=motion.txt[o4]").format(tr=track)
+             "[1:v]scale=96:54,format=gray,tblend=all_mode=difference,split[m1][m2];"
+             "[m1]signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=motion.txt[o4];"
+             "[m2]lut=y='if(gt(val,16),255,0)',signalstats,"
+             "metadata=print:key=lavfi.signalstats.YAVG:file=spread.txt[o5]").format(tr=track)
     cmd = [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
-           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 5)), []) + ["-f", "null", "-"]
+           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 6)), []) + ["-f", "null", "-"]
     extra = {} if os.name == "nt" else {"preexec_fn": _nice}
     try:
         proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -950,20 +952,26 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
         bass = _read_meta(os.path.join(work, "bass.txt"), "Peak_level")
         voice = _read_meta(os.path.join(work, "voice.txt"), "RMS_level")
         motion = _read_meta(os.path.join(work, "motion.txt"), "YAVG")
+        spread = _read_meta(os.path.join(work, "spread.txt"), "YAVG")
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if not full and (stop is None or not stop.is_set()):
         raise RuntimeError("Could not read the recording's audio: " + err.strip()[-300:])
     n = min(len(full), len(bass), len(voice))
     times = [full[i][0] for i in range(n)]
-    mot, j, last = [], 0, 0.0
-    for t in times:      # motion is measured on keyframes (every few seconds): carry the latest value forward
-        while j < len(motion) and motion[j][0] <= t + 0.25:
-            last = motion[j][1]
-            j += 1
-        mot.append(last)
+
+    def carry(series):   # motion is measured on keyframes (every few seconds): carry the latest value forward
+        out, j, last = [], 0, 0.0
+        for t in times:
+            while j < len(series) and series[j][0] <= t + 0.25:
+                last = series[j][1]
+                j += 1
+            out.append(last)
+        return out
+    mot = carry(motion)
     return {"t": times, "full": [full[i][1] for i in range(n)], "bass": [bass[i][1] for i in range(n)],
-            "voice": [voice[i][1] for i in range(n)], "motion": mot, "has_motion": bool(motion)}
+            "voice": [voice[i][1] for i in range(n)], "motion": mot,
+            "spread": [v / 2.55 for v in carry(spread)], "has_motion": bool(motion)}
 
 
 def _rolling_median(vals, half, stride=4):
@@ -999,7 +1007,9 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     one = max(1, int(1 / step))
     onset = [bass[i] - min(bass[max(0, i - one):i] or [bass[i]]) for i in range(n)]
     jump = [bass[i] - bass_usual[i] for i in range(n)]
-    boom = [1 if jump[i] >= 14 and onset[i] >= 10 and bass[i] > -26 else 0 for i in range(n)]
+    # ...and much stronger than the voice band, so yelling, laughing and menu music (strong mids) are not booms
+    boom = [1 if jump[i] >= 14 and onset[i] >= 10 and bass[i] > -26 and bass[i] - voice[i] >= 8 else 0
+            for i in range(n)]
     span = max(1, int(6 / step))
     scores, kinds = [], []
     for i in range(n):
