@@ -406,7 +406,7 @@ CLIPPER_DEFAULTS = {
     "cooldown": 45,              # seconds between automatic clips
     "max_per_hour": 12,
     "layout": "Blur fill",       # see LAYOUTS
-    "cam_rect": [0.0, 0.0, 0.3, 0.3],   # facecam box as fractions of the frame: x, y, w, h
+    "cam_rect": [0.78, 0.30, 0.22, 0.27],   # facecam box (with its border) as fractions of the frame: x, y, w, h
     "out_dir": "",               # "" = Videos\FoxDen Clips
     "ffmpeg": "",                # "" = find ffmpeg on PATH or next to the app
     "keep_raw": True,            # keep OBS's own replay file after cutting
@@ -994,16 +994,25 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
         in_game = [m >= limit for m in mot_med]
     else:
         in_game = [True] * n
-    boom = [1 if bass[i] - bass_usual[i] >= 9 and bass[i] > -30 else 0 for i in range(n)]
-    span = max(1, int(8 / step))
+    # a boom is a sharp, loud bass hit well above the usual game rumble (top few % of a War Thunder match);
+    # engines and steady gunfire stay under it
+    one = max(1, int(1 / step))
+    onset = [bass[i] - min(bass[max(0, i - one):i] or [bass[i]]) for i in range(n)]
+    jump = [bass[i] - bass_usual[i] for i in range(n)]
+    boom = [1 if jump[i] >= 14 and onset[i] >= 10 and bass[i] > -26 else 0 for i in range(n)]
+    span = max(1, int(6 / step))
     scores, kinds = [], []
     for i in range(n):
         lo, hi = max(0, i - span), min(n, i + span + 1)
         booms = sum(boom[lo:hi])
-        peak = max(bass[j] - bass_usual[j] for j in range(lo, hi))
+        if booms:
+            peak = max(jump[j] for j in range(lo, hi) if boom[j])
+            hit = max(onset[j] for j in range(lo, hi) if boom[j])
+        else:
+            peak = hit = 0.0
         talk = max(0.0, voice[i] - bass[i] - 6)          # loud voice without booms = talking
-        sc = booms * 6.0 + max(0.0, peak) * 0.8 - talk * 0.5
-        kinds.append("multi-kill" if booms >= 4 else ("explosion" if booms >= 1 else "loud moment"))
+        sc = min(booms, 6) * 6.0 + peak * 0.6 + min(hit, 40) * 0.4 - talk * 0.5
+        kinds.append("multi-kill" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
         if not in_game[i]:
             sc *= 0.1
         scores.append(sc)
@@ -1020,7 +1029,7 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     order = sorted(range(n), key=lambda i: scores[i], reverse=True)
     picked = []
     for i in order:
-        if scores[i] < 10 or len(picked) >= count:
+        if scores[i] < 20 or len(picked) >= count:
             break
         if all(abs(t[i] - p["t"]) >= min_gap for p in picked):
             picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
