@@ -1,14 +1,17 @@
 {
-  "version": "0.2.18.1",
+  "version": "0.2.19.0",
   "notes": [
-    "The Auto Clipper is its own app in its own folder now: this page just opens it",
-    "Cleaner, easier look from 0.2.18.0 (grouped sidebar, bigger text, tidy top bar)"
+    "An Update button now stays in the top bar until you install, and the app restarts itself afterwards",
+    "If OBS refuses something (missing source or plugin) you stay connected and get a plain-words tip",
+    "Missing scenes can be created for you in one click",
+    "The countdown runs even before a Starting Soon screen is in OBS",
+    "Fixed links for themes with two or more overlays"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/e7979f75fe4b3ea854ecc1ea07ac4bf8e50c4cca/switcher.pyw",
-      "sha256": "39b534ce898ef51dd7e660cfdce10df3f4a29e5439de727042b7b7a3dc8e37dd"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/b2ead3f913df1f246d1832393c66aa3017e9824b/switcher.pyw",
+      "sha256": "8c468a59fd25194d7b7b2b08c28eed42cac03975777b72f8a0f19dd5edf571e9"
     }
   ]
 }
