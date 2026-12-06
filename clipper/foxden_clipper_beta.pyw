@@ -1029,7 +1029,7 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
         talk = max(0.0, voice[i] - bass[i] - 6)          # loud voice without booms = talking
         sc = min(booms, 6) * 6.0 + peak * 0.6 + min(hit, 40) * 0.4 - talk * 0.5
         kinds.append("big fight" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
-        if not in_game[i]:
+        if not in_game[i] or (a.get("has_motion") and motion[i] <= 3):   # still screen: respawn map, menu
             sc *= 0.1
         scores.append(sc)
     for lt, kind in live:
@@ -1057,7 +1057,7 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     return sorted(picked, key=lambda p: p["t"]), in_game
 
 
-def life_ends(a, t0, within=16.0):
+def life_ends(a, t0, within=20.0):
     """When a fight is followed by your death, War Thunder mutes the battle (the 'Destroyed by' card) and then
     shows the still respawn map. Returns the time that happens if it's within a few seconds after t0, else None."""
     t, bass, motion = a["t"], a["bass"], a.get("motion") or []
@@ -1067,7 +1067,8 @@ def life_ends(a, t0, within=16.0):
         if t[i] > t0 + within:
             break
         if bass[i] <= -50 or (motion and a.get("has_motion") and motion[i] <= 3):
-            return t[i]
+            # the battle goes quiet a few seconds after the 'Destroyed by' card shows up: end just after the card
+            return max(t0 + 4.0, t[i] - 2.0)
     return None
 
 
