@@ -174,6 +174,82 @@ class Helpers(unittest.TestCase):
         self.assertGreater(vt("1.1.0"), vt("1.0.99"))
 
 
+# ------------------------------------------------------------------------ gallery
+
+class Gallery(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp(dir=TMP)
+        self.now = time.time()
+        self.deleted = []
+
+    def clip(self, rel, age_days):
+        p = os.path.join(self.root, *rel.split("/"))
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(b"x" * 100)
+        t = self.now - age_days * ac.DAY
+        os.utime(p, (t, t))
+        return p
+
+    def tidy(self, days_later=0):
+        return ac.gallery_tidy(self.root, now=self.now + days_later * ac.DAY,
+                               delete=lambda p: (self.deleted.append(p), os.remove(p)))
+
+    def test_lifecycle(self):
+        new = self.clip("rec1/shorts/new.mp4", 0.5)
+        old = self.clip("rec1/shorts/old.mp4", 31)
+        kept = self.clip("rec1/shorts/kept.mp4", 200)
+        self.clip("_calib/skip.mp4", 400)                     # tool folders are ignored
+        open(os.path.join(self.root, "notes.txt"), "w").close()
+        ac.gallery_set(self.root, [i for i in ac.gallery_items(self.root) if i["path"] == kept][0], kept=True)
+        self.assertEqual(self.tidy(), (1, 0, []))
+        self.assertTrue(os.path.exists(new) and os.path.exists(kept) and not os.path.exists(old))
+        arch = os.path.join(self.root, "Archive", "rec1", "shorts", "old.mp4")
+        self.assertTrue(os.path.exists(arch))
+        self.assertEqual(self.tidy(29), (0, 0, []))           # archived 29 days ago: still there
+        self.assertTrue(os.path.exists(arch))
+        a, d, e = self.tidy(30.1)                             # 30 days in the archive: gone
+        self.assertEqual((a, d), (1, 1))                      # ...and the newer clip is now 30 days old
+        self.assertEqual(self.deleted, [arch])
+        self.assertTrue(os.path.exists(kept))                 # kept clips are never touched
+        self.assertTrue(os.path.exists(os.path.join(self.root, "_calib", "skip.mp4")))
+        self.tidy(61)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "Archive", "rec1")))   # empty folders cleaned
+
+    def test_keep_in_archive_and_restore(self):
+        self.clip("live/a.mp4", 40)
+        self.tidy()
+        it = [i for i in ac.gallery_items(self.root) if i["archived"]][0]
+        ac.gallery_set(self.root, it, kept=True)
+        self.assertEqual(self.tidy(100)[1], 0)                # kept while archived: never deleted
+        it = [i for i in ac.gallery_items(self.root) if i["archived"]][0]
+        self.assertTrue(it["kept"])
+        dst = ac.gallery_restore(self.root, it)
+        self.assertEqual(dst, os.path.join(self.root, "live", "a.mp4"))
+        back = [i for i in ac.gallery_items(self.root) if i["path"] == dst][0]
+        self.assertFalse(back["archived"])
+        self.assertTrue(back["kept"])
+
+    def test_days_left(self):
+        it = {"kept": False, "archived": False, "mtime": self.now - 10 * ac.DAY, "archived_at": None}
+        self.assertAlmostEqual(ac.days_left(it, self.now), 20, delta=0.01)
+        it.update(archived=True, archived_at=self.now - 25 * ac.DAY)
+        self.assertAlmostEqual(ac.days_left(it, self.now), 5, delta=0.01)
+        it["kept"] = True
+        self.assertIsNone(ac.days_left(it, self.now))
+
+    def test_broken_gallery_file(self):
+        with open(os.path.join(self.root, ac.GALLERY_FILE), "w") as f:
+            f.write("not json")
+        self.clip("x.mp4", 1)
+        self.assertEqual(len(ac.gallery_items(self.root)), 1)
+
+    def test_thumbnail(self):
+        src = media.make_recording(FF, os.path.join(self.root, "t.mkv"), [("game", 6, [])])
+        dst = ac.make_thumb(FF, src, os.path.join(self.root, ".thumbs", "t.png"))
+        self.assertTrue(dst and os.path.getsize(dst) > 100)
+
+
 # ----------------------------------------------------------- screen reading (BMP)
 
 class Screens(unittest.TestCase):
@@ -182,7 +258,8 @@ class Screens(unittest.TestCase):
         d = tempfile.mkdtemp(dir=TMP)
         cls.shots = {k: media.read(media.make_screenshot(FF, os.path.join(d, k + ".bmp"), *v))
                      for k, v in {"menu": ("menu", False), "game": ("game", False), "kill": ("game", True),
-                                  "card": ("card", False)}.items()}
+                                  "card": ("card", False), "warn": ("game", "warn"),
+                                  "strip": ("game", "strip")}.items()}
 
     def test_menu(self):
         self.assertEqual(ac.screen_state(self.shots["menu"])[0], "menu")
@@ -196,6 +273,12 @@ class Screens(unittest.TestCase):
         state, pct = ac.screen_state(self.shots["kill"])
         self.assertEqual(state, "game")
         self.assertGreaterEqual(pct, ac.KILL_TEXT_PCT)
+
+    def test_red_warning_and_scoreboard_strip_are_not_kills(self):
+        for k in ("warn", "strip"):
+            state, pct = ac.screen_state(self.shots[k])
+            self.assertEqual(state, "game")
+            self.assertLess(pct, ac.KILL_TEXT_PCT, k)
 
     def test_death_card_is_not_a_menu(self):
         self.assertEqual(ac.screen_state(self.shots["card"])[0], "game")
@@ -216,7 +299,8 @@ class Screens(unittest.TestCase):
 # --------------------------------------------------------------- recording scan
 
 #  0- 40  hangar (menu, quiet)
-# 40-140  match: a loud talking bit at 60, 3 booms at 70, a kill at 100 (red text, no booms: AI target)
+# 40-140  match: a loud talking bit at 60, 3 booms at 70, a red warning at 85 and a wide red strip at 90
+#         (neither is a kill), a kill at 100 (red text, no booms: AI target)
 # 140-170 match: big fight at 150-153 ...
 # 170-176 ... ending in the 'Destroyed by' card
 # 176-206 respawn map (menu)
@@ -224,7 +308,7 @@ class Screens(unittest.TestCase):
 # 246-286 spectating after the last life: menu panel, game sound, moving picture
 SEGMENTS = [
     ("menu", 40, []),
-    ("game", 100, [(30, "boom"), (31.5, "boom"), (33, "boom"), (60, "kill")]),
+    ("game", 100, [(30, "boom"), (31.5, "boom"), (33, "boom"), (45, "warn"), (50, "strip"), (60, "kill")]),
     ("game", 30, [(18, "boom"), (19, "boom"), (20, "boom"), (21, "boom"), (22, "boom")]),
     ("card", 6, []),
     ("menu", 30, []),
@@ -259,6 +343,43 @@ class Scan(unittest.TestCase):
     def test_kill_text_found(self):
         self.assertGreaterEqual(self.at("kill", 101), ac.KILL_TEXT_PCT)
         self.assertLess(self.at("kill", 120), ac.KILL_TEXT_PCT)
+        self.assertLess(self.at("kill", 86.5), ac.KILL_TEXT_PCT)     # dark red warning
+        self.assertLess(self.at("kill", 91.5), ac.KILL_TEXT_PCT)     # wide strip
+
+    def test_clip_windows_fit_the_fight(self):
+        moments, _ = ac.score_combat(self.a, count=8)
+        dur = self.a["t"][-1]
+        for m in moments:
+            start, stop = ac.action_window(self.a, m["t"], m.get("end"), 15, 45, duration=dur)
+            self.assertGreaterEqual(stop - start, 15 - 0.01, m)
+            self.assertLessEqual(stop - start, 45 + 0.01, m)
+            self.assertLessEqual(start, m["t"])
+            self.assertGreater(stop, m["t"])
+            # never opens on the hangar / respawn map
+            self.assertFalse(any(self.at("menu", x) for x in (start + 1.5, start + 3)), (m, start))
+        fight = [m for m in moments if 105 <= m["t"] <= 115]
+        if fight:   # the 3-boom fight at 70-73 is short: build-up first, ends a few s after the last boom
+            start, stop = ac.action_window(self.a, fight[0]["t"], None, 15, 45, duration=dur)
+            self.assertTrue(start <= 106 and stop <= 125, (start, stop))
+        last = [m for m in moments if 150 <= m["t"] <= 165][0]
+        start, stop = ac.action_window(self.a, last["t"], last.get("end"), 15, 45, duration=dur)
+        self.assertTrue(170 <= stop <= 177, stop)      # ends on the death card
+        self.assertLessEqual(start, 158)                # shows the fight (booms from 158)
+
+    def test_window_is_clamped(self):
+        t = [i * 0.5 for i in range(600)]
+        n = len(t)
+        a = {"t": t, "boom": [1 if 60 <= x <= 160 and x % 6 == 0 else 0 for x in t], "kill_on": [0] * n,
+             "menu": [x < 50 for x in t]}
+        start, stop = ac.action_window(a, 150.0, None, 15, 45, duration=300)
+        self.assertTrue(40 <= stop - start <= 45.01, (start, stop))   # looks back at most 30 s for the start
+        start, stop = ac.action_window(a, 150.0, None, 15, 30, duration=300)
+        self.assertAlmostEqual(stop - start, 30, delta=0.01)
+        self.assertTrue(start < 150 and stop >= 159, (start, stop))   # run-up trimmed, the end of the fight kept
+        a["boom"] = [0] * n
+        start, stop = ac.action_window(a, 52.0, None, 15, 45, duration=300)
+        self.assertGreaterEqual(start, 50.0)           # not on the menu before
+        self.assertAlmostEqual(stop - start, 15, delta=0.01)
 
     def test_picks(self):
         moments, in_game = ac.score_combat(self.a, count=8)
@@ -274,6 +395,16 @@ class Scan(unittest.TestCase):
         self.assertTrue(170 <= end <= 177, end)
         # nothing from the hangar, the respawn map or spectating
         self.assertFalse(any(t < 40 or 176 <= t <= 206 or t >= 246 for t in times), kinds)
+
+    def test_kill_streak(self):
+        t = [i * 0.5 for i in range(400)]
+        kill = [100.0 if any(k <= x < k + 2 for k in (100, 106, 111)) else 0.0 for x in t]
+        a = {"t": t, "bass": [-30.0] * 400, "voice": [-50.0] * 400, "motion": [20.0] * 400, "has_motion": True,
+             "menu": [False] * 400, "kill": kill}
+        m, _ = ac.score_combat(a)
+        self.assertEqual(len(m), 1)
+        self.assertEqual(m[0]["kind"], "triple kill")
+        self.assertTrue(98 <= m[0]["t"] <= 113)
 
     def test_live_moments_count(self):
         quiet = ac.score_combat(self.a, count=8)[0]
@@ -293,7 +424,11 @@ class Scan(unittest.TestCase):
         for p in made:
             w, h, dur = probe_wh_dur(p)
             self.assertEqual((w, h), (1080, 1920))
-            self.assertAlmostEqual(dur, 45, delta=1.5)
+            self.assertTrue(14 <= dur <= 46.5, dur)    # fitted to the fight
+        # the first frame fades up from black
+        first = subprocess.run([FF, "-v", "error", "-i", made[0], "-frames:v", "1", "-vf", "scale=8:8,format=gray",
+                                "-f", "rawvideo", "-"], capture_output=True).stdout
+        self.assertLess(sum(first) / max(1, len(first)), 20)
         hl = os.listdir(os.path.join(folder, "highlights"))
         self.assertEqual(len(hl), shorts)
         with open(os.path.join(folder, "moments.csv"), newline="", encoding="utf-8") as f:
@@ -409,7 +544,13 @@ class Live(unittest.TestCase):
             obs.mic = 0.01
             log["saves_after_yell"] = len(obs.saves)
 
-        plan = [step("connect", connect, 3000), step("kill", kill_on_screen, 4000 + 15000 + 2000),
+        def gallery():
+            app.show_page("Gallery")
+            app.update()
+            log["gallery_rows"] = len(app.pages["Gallery"].items)
+            app.show_page("Auto Clipper")
+
+        plan = [step("gallery", gallery, 500), step("connect", connect, 3000), step("kill", kill_on_screen, 4000 + 15000 + 2000),
                 step("game", back_to_game, 6000), step("menus", menus_and_yelling, 10000),
                 step("yell", yell, 3000), step("quiet", quiet, 12000)]
 

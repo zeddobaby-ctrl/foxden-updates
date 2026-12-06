@@ -24,9 +24,14 @@ def _seg(ff, kind, secs, events, dst):
             W, H, FPS)
     draws = []
     for off, ev in events:
-        if ev == "kill":
-            draws.append("drawbox=x={}:y={}:w={}:h={}:c=0xe03030:t=fill:enable='between(t,{},{})'".format(
-                int(860 * sx), int(250 * sx), int(200 * sx), int(16 * sx), off, off + 3))
+        # kill: 'Target destroyed' line, light red, centred; warn: a centred dark crimson warning (OVERLOAD);
+        # strip: a wide light red bar (scoreboard team strip). Only 'kill' is a kill.
+        box = {"kill": (865, 200, 190, 24, "0xc05a5a"), "warn": (880, 140, 160, 22, "0x861830"),
+               "strip": (700, 260, 520, 16, "0xc05a5a")}.get(ev)
+        if box:
+            x, y, bw, bh, col = box
+            draws.append("drawbox=x={}:y={}:w={}:h={}:c={}:t=fill:enable='between(t,{},{})'".format(
+                int(x * sx), int(y * sx), int(bw * sx), max(2, int(bh * sx)), col, off, off + 3))
     if draws:
         v += "," + ",".join(draws)
     vol = 0.08 if kind in ("game", "spect") else 0.0
@@ -57,9 +62,10 @@ def make_recording(ff, dst, segments):
 
 
 def make_screenshot(ff, dst, kind="game", kill=False, size=(960, 540)):
-    """One OBS-style BMP screenshot of a fake War Thunder screen."""
-    src = os.path.join(os.path.dirname(dst), "_shot_src_%s_%d.mkv" % (kind, int(kill)))
-    _seg(ff, kind, 2, [(0, "kill")] if kill else [], src)
+    """One OBS-style BMP screenshot of a fake War Thunder screen. kill: True / "kill" / "warn" / "strip"."""
+    ev = "kill" if kill is True else kill
+    src = os.path.join(os.path.dirname(dst), "_shot_src_%s_%s.mkv" % (kind, ev))
+    _seg(ff, kind, 2, [(0, ev)] if ev else [], src)
     subprocess.run([ff, "-v", "error", "-y", "-ss", "1", "-i", src, "-frames:v", "1", "-s", "%dx%d" % size,
                     "-pix_fmt", "bgr24", dst], check=True)
     os.remove(src)
