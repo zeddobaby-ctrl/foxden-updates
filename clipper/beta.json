@@ -1,16 +1,16 @@
 {
-  "version": "1.0.4",
+  "version": "1.0.5",
   "channel": "beta",
   "notes": [
-    "When a fight ends with your death, the clip now ends on the 'Destroyed by' card and shows the run before it ('last stand' clips)",
-    "Still screens (respawn map, menus) and short bursts of sound in menus no longer make clips",
-    "Scans skip the hangar, menus, loading and results screens, and keep the facecam out (from 1.0.3)"
+    "Cleaner, easier look: a big on/off status at the top, shorter wording, bigger text",
+    "Set-once settings (clip shape, facecam, length, folder) fold away under 'Show clip settings'",
+    "Clip detection is the same as 1.0.4"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/f0304b281cb50c64358bdffb0fc7e9a8b3c21a25/clipper/foxden_clipper_beta.pyw",
-      "sha256": "2c12d2292596895c6d65c570076837c9952ae92fa49925888a371a16811a7c16"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/8e25ae60f8a619a7568568be9c290014c2905811/clipper/foxden_clipper_beta.pyw",
+      "sha256": "bbd3ab4e74201cafada4f7863ef243048ddd8c78bb9c4a27d06627c21f77268c"
     }
   ]
 }
