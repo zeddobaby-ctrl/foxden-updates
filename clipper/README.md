@@ -33,4 +33,8 @@ The two files are the same app except for the `CHANNEL` line near the top. Each 
   - `highlights/`: horizontal clips at full quality
   - `long/`: 1 to 4 minute stretches for long-form editing
   - `moments.csv`: the list of moments
+- **Beta 1.1.0 and later:**
+  - **Reads the game screen.** It knows the hangar, respawn map, spectator view, scoreboard and results screens, and never clips them. A kill line ("Target destroyed", "Aircraft destroyed") in the middle of the screen makes a clip live and boosts that spot in the scan. Several kills close together become a double, triple or multi-kill.
+  - **Clips fit the fight.** Each clip starts about 4 seconds before the first shot of the fight and ends a few seconds after the last one (or on the "Destroyed by" card). Clips run 15 to 45 seconds and never open on a menu. Vertical clips fade in and out. Turn this off in the config with `"smart_length": false`.
+  - **Gallery page.** Every clip shows up with a thumbnail. Tap **Keep** to keep a clip for good. Clips you don't keep move to `Archive\` after 30 days, and 30 days after that they go to the Recycle Bin, so they can still be restored from there. Kept clips are never touched.
 - **Where clips go:** `D:\FoxDen Clips\` (beta 1.0.1 and later), kept apart from `D:\Edits`. The full release still uses `D:\Edits\WIP\ForClaude\Auto Clipper\` until it's promoted.

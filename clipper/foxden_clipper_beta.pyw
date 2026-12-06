@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.1.0"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -277,6 +277,21 @@ def item_rect(tr):
 
 # ---------------------------------------------------------------- config ----
 
+def switcher_configs():
+    """FoxDen Switcher config files to borrow settings from, best first (beta Switcher first for the beta)."""
+    found = [SWITCHER_CONFIG]
+    parent = os.path.dirname(HERE)
+    try:
+        names = sorted(os.listdir(parent), key=lambda n: (("beta" in n.lower()) != (CHANNEL == "beta"), n))
+    except OSError:
+        names = []
+    for name in names:
+        path = os.path.join(parent, name, "config.json")
+        if os.path.join(parent, name) != HERE and os.path.isfile(os.path.join(parent, name, "switcher.pyw")):
+            found.append(path)
+    return found
+
+
 def load_config():
     cfg = None
     for path in (CONFIG_PATH, CONFIG_PATH + ".bak"):
@@ -288,15 +303,19 @@ def load_config():
             continue
     if cfg is None:
         cfg = {}
-        try:   # first run next to FoxDen Switcher: borrow its OBS, Twitch and clipper settings
-            with open(SWITCHER_CONFIG, "r", encoding="utf-8") as f:
-                old = json.load(f)
-            cfg["obs"] = old.get("obs") or {}
-            cfg["settings"] = {"twitch_name": (old.get("settings") or {}).get("twitch_name", "")}
-            if isinstance(old.get("clipper"), dict):
-                cfg["clipper"] = old["clipper"]
-        except (OSError, ValueError):
-            pass
+        # first run: borrow OBS, Twitch and clipper settings from FoxDen Switcher, next to this file or in a
+        # sibling app folder (each app lives in its own folder)
+        for path in switcher_configs():
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    old = json.load(f)
+                cfg["obs"] = old.get("obs") or {}
+                cfg["settings"] = {"twitch_name": (old.get("settings") or {}).get("twitch_name", "")}
+                if isinstance(old.get("clipper"), dict):
+                    cfg["clipper"] = old["clipper"]
+                break
+            except (OSError, ValueError, AttributeError):
+                continue
     cfg.setdefault("obs", {})
     cfg["obs"].setdefault("host", "localhost")
     cfg["obs"].setdefault("port", 4455)
@@ -452,6 +471,14 @@ CLIPPER_DEFAULTS = {
     "long_count": 6,             # long-form segments to cut from each recording
     "hide_cam": True,            # keep the facecam out of clips from the scan (game-only shorts and highlights)
     "scan_layout": "Game only",  # vertical shape for clips from the scan
+    "watch_screen": True,        # look at the game picture live: skip menus, clip on 'Target destroyed'
+    "enabled_kills": True,       # a kill or hit on screen ('Target destroyed', players or AI) makes a clip
+    "auto_tidy": True,           # gallery: archive clips after archive_days, delete archived ones after delete_days
+    "archive_days": 30,
+    "delete_days": 30,
+    "smart_length": True,        # fit each clip to its fight: starts a beat before the first shot, ends after the last
+    "min_seconds": 15,           # shortest clip when the fight is short (longest = seconds before + after)
+    "fades": True,               # quick fade in and out on vertical clips so they start and end smoothly
 }
 
 MOMENT_WEIGHT = {   # how much a live-logged moment boosts that spot when the recording is scanned
@@ -644,6 +671,60 @@ class ClipGate:
                 return False
         self.times.append(now)
         return True
+
+
+class ScreenWatcher:
+    """Looks at the picture on air about every 1.5 s (an OBS screenshot, small and local) and reports whether
+    War Thunder shows a menu or the match, and how much 'Target destroyed' text is on screen. Runs on its own
+    OBS connection so the app never waits on it."""
+
+    def __init__(self, host, port, password, on_state, every=1.5):
+        self.host, self.port, self.password = host, int(port), password
+        self.on_state, self.every = on_state, every
+        self.stop_flag = threading.Event()
+        self.thread = None
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_flag.set()
+
+    def run(self):
+        import base64
+        client = None
+        while not self.stop_flag.is_set():
+            try:
+                if client is None:
+                    client = obs.ReqClient(host=self.host, port=self.port, password=self.password, timeout=3)
+                    formats = [f.lower() for f in (getattr(client.get_version(), "supported_image_formats", None)
+                                                   or ["bmp"])]
+                    if "bmp" not in formats:
+                        self.on_state(time.monotonic(), "unsupported", 0.0, False)
+                        return
+                resp = client.get_current_program_scene()
+                scene = getattr(resp, "current_program_scene_name", None) or getattr(resp, "scene_name", "")
+                shot = client.get_source_screenshot(scene, "bmp", 960, 540, -1)
+                data = base64.b64decode(shot.image_data.split(",", 1)[-1])
+                state, pct = screen_state(data)
+                player = state == "game" and feed_state(data)
+                self.on_state(time.monotonic(), state, pct, player)
+            except Exception:
+                try:
+                    if client is not None:
+                        client.base_client.ws.close()
+                except Exception:
+                    pass
+                client = None
+                self.stop_flag.wait(5)
+                continue
+            self.stop_flag.wait(self.every)
+        try:
+            if client is not None:
+                client.base_client.ws.close()
+        except Exception:
+            pass
 
 
 class ChatListener:
@@ -839,7 +920,7 @@ def hide_cam_filter(w, h, cam_rect):
     x, y, cw, ch = (float(v) for v in cam_rect)
     bx, by, bw, bh = int(w * x) // 2 * 2, int(h * y) // 2 * 2, max(16, _even(w * cw)), max(16, _even(h * ch))
     bw, bh = min(bw, w - bx), min(bh, h - by)
-    return ("[0:v]split=2[m][c];[c]crop={bw}:{bh}:{bx}:{by},scale=iw/12:-2,boxblur=4:2,scale={bw}:{bh}[b];"
+    return ("[0:v]split=2[m][c];[c]crop={bw}:{bh}:{bx}:{by},scale=w='max(32,iw/12)':h=-2,boxblur=4:2,scale={bw}:{bh}[b];"
             "[m][b]overlay={bx}:{by},setsar=1[v]").format(bw=bw, bh=bh, bx=bx, by=by)
 
 
@@ -862,17 +943,26 @@ def cut_horizontal(ffmpeg, src, dst, start, length, cam_rect, size=None):
     return dst
 
 
-def cut_vertical(ffmpeg, src, dst, start, length, layout="Blur fill", cam_rect=None, size=None):
-    """Cut [start, start+length] out of src and save it as a vertical clip at dst."""
+def cut_vertical(ffmpeg, src, dst, start, length, layout="Blur fill", cam_rect=None, size=None, fades=True):
+    """Cut [start, start+length] out of src and save it as a vertical clip at dst. With fades, the picture
+    fades up from black over a quarter second and down over the last 0.4 s, and the sound does the same."""
     w, h, dur = size or probe(ffmpeg, src)
     start = max(0.0, float(start))
     if dur:
         length = min(float(length), max(1.0, dur - start))
+    high_fps, has_audio = _stream_info(ffmpeg, src)
+    vf = vertical_filter(layout, w, h, cam_rect)
+    af = []
+    if fades and length >= 3:
+        out = max(0.0, length - 0.4)
+        vf = vf[:-3] + ",fade=t=in:st=0:d=0.25,fade=t=out:st={:.2f}:d=0.4[v]".format(out)
+        if has_audio:
+            af = ["-af", "afade=t=in:st=0:d=0.15,afade=t=out:st={:.2f}:d=0.4".format(out)]
     tmp = dst + ".part.mp4"
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", "{:.2f}".format(start), "-i", src,
-           "-t", "{:.2f}".format(length), "-filter_complex", vertical_filter(layout, w, h, cam_rect),
-           "-map", "[v]", "-map", "0:a:0?"] + video_encoder(ffmpeg) + [
-           "-pix_fmt", "yuv420p", "-r", "60" if _fps_is_high(ffmpeg, src) else "30",
+           "-t", "{:.2f}".format(length), "-filter_complex", vf,
+           "-map", "[v]", "-map", "0:a:0?"] + af + video_encoder(ffmpeg) + [
+           "-pix_fmt", "yuv420p", "-r", "60" if high_fps else "30",
            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", tmp]
     res = _run(cmd, timeout=900)
     if res.returncode != 0 or not os.path.isfile(tmp):
@@ -885,10 +975,15 @@ def cut_vertical(ffmpeg, src, dst, start, length, layout="Blur fill", cam_rect=N
     return dst
 
 
-def _fps_is_high(ffmpeg, src):
+def _stream_info(ffmpeg, src):
+    """(over 45 fps, has a sound track)"""
     err = _run([ffmpeg, "-hide_banner", "-i", src], timeout=60).stderr.decode("utf-8", "ignore")
     m = re.search(r"(\d+(?:\.\d+)?) fps", err)
-    return bool(m and float(m.group(1)) > 45)
+    return bool(m and float(m.group(1)) > 45), "Audio:" in err
+
+
+def _fps_is_high(ffmpeg, src):
+    return _stream_info(ffmpeg, src)[0]
 
 
 def loudness_series(ffmpeg, path, track=0, on_progress=None, stop=None):
@@ -959,12 +1054,35 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
              "ametadata=print:key=lavfi.astats.Overall.Peak_level:file=bass.txt[o2];"
              "[a3]highpass=f=300,lowpass=f=3000,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
              "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=voice.txt[o3];"
-             "[1:v]scale=96:54,format=gray,tblend=all_mode=difference,split[m1][m2];"
+             "[1:v]scale=1920:1080,format=yuv420p,split=4[v1][v2][v3][v4];"
+             "[v1]scale=96:54,format=gray,tblend=all_mode=difference,split[m1][m2];"
              "[m1]signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=motion.txt[o4];"
              "[m2]lut=y='if(gt(val,16),255,0)',signalstats,"
-             "metadata=print:key=lavfi.signalstats.YAVG:file=spread.txt[o5]").format(tr=track)
+             "metadata=print:key=lavfi.signalstats.YAVG:file=spread.txt[o5];"
+             # War Thunder's menus (hangar, respawn map, spectator, scoreboard, results, loading) all have a
+             # flat dark panel in the bottom-right corner; a match never does
+             "[v2]crop={tw}:{th}:{tx}:{ty},format=gray,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YAVG:file=tray_avg.txt,"
+             "metadata=print:key=lavfi.signalstats.YLOW:file=tray_low.txt,"
+             "metadata=print:key=lavfi.signalstats.YHIGH:file=tray_high.txt[o6];"
+             # 'Target destroyed' / 'Aircraft destroyed': a line of light red words, centred under the top of
+             # the screen. Only long runs of that red survive (words, not markers), then: how much of the best
+             # row is covered in the middle band, and on either side of it (wide red = scoreboard, not a kill)
+             "[v3]crop={kw}:{kh}:{kx}:{ky},scale={kw2}:{kh2},format=gbrp,"
+             "geq=g='{red}':b='{red}':r='{red}',format=gray,"
+             "avgblur=sizeX=10:sizeY=1,lut=y='if(gt(val,65),255,0)',split=3[k1][k2][k3];"
+             "[k1]crop={cw}:{kh2}:{cx}:0,scale=1:{kh2}:flags=area,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YMAX:file=kill.txt[o7];"
+             "[k2]crop={fw}:{kh2}:0:0,scale=1:{kh2}:flags=area,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YMAX:file=kill_l.txt[o8];"
+             "[k3]crop={fw}:{kh2}:{rx}:0,scale=1:{kh2}:flags=area,signalstats,"
+             "metadata=print:key=lavfi.signalstats.YMAX:file=kill_r.txt[o9];" + _feed_graph()).format(
+                 tr=track, tw=TRAY_BOX[2], th=TRAY_BOX[3], tx=TRAY_BOX[0], ty=TRAY_BOX[1],
+                 kw=KILL_BOX[2], kh=KILL_BOX[3], kx=KILL_BOX[0], ky=KILL_BOX[1],
+                 kw2=KILL_BOX[2] // 2, kh2=KILL_BOX[3] // 2, red=RED_TEXT_EXPR,
+                 cw=KILL_MID[1] // 2, cx=KILL_MID[0] // 2, fw=KILL_SIDE // 2, rx=(KILL_BOX[2] - KILL_SIDE) // 2)
     cmd = [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
-           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 6)), []) + ["-f", "null", "-"]
+           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 14)), []) + ["-f", "null", "-"]
     extra = {} if os.name == "nt" else {"preexec_fn": _nice}
     try:
         proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -986,6 +1104,11 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
         voice = _read_meta(os.path.join(work, "voice.txt"), "RMS_level")
         motion = _read_meta(os.path.join(work, "motion.txt"), "YAVG")
         spread = _read_meta(os.path.join(work, "spread.txt"), "YAVG")
+        tray = [_read_meta(os.path.join(work, "tray_%s.txt" % k), key)
+                for k, key in (("avg", "YAVG"), ("low", "YLOW"), ("high", "YHIGH"))]
+        kill = _read_meta(os.path.join(work, "kill.txt"), "YMAX")
+        side = [_read_meta(os.path.join(work, "kill_%s.txt" % k), "YMAX") for k in ("l", "r")]
+        feed = {k: _read_meta(os.path.join(work, "feed_%s.txt" % k), "YMAX") for k in ("g0", "r0", "g1", "r1")}
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if not full and (stop is None or not stop.is_set()):
@@ -1002,9 +1125,167 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
             out.append(last)
         return out
     mot = carry(motion)
+    menu_kf = [(tray[0][i][0], 1.0 if is_menu_panel(tray[0][i][1], tray[1][i][1], tray[2][i][1]) else 0.0)
+               for i in range(min(len(x) for x in tray))] if all(tray) else []
     return {"t": times, "full": [full[i][1] for i in range(n)], "bass": [bass[i][1] for i in range(n)],
             "voice": [voice[i][1] for i in range(n)], "motion": mot,
-            "spread": [v / 2.55 for v in carry(spread)], "has_motion": bool(motion)}
+            "spread": [v / 2.55 for v in carry(spread)], "has_motion": bool(motion),
+            "menu": [v >= 0.5 for v in carry(menu_kf)] if menu_kf else [False] * n,
+            "kill": _kill_series(carry, kill, side) if kill else [0.0] * n,
+            "feed": _feed_series(carry, feed, n)}
+
+
+def _feed_graph():
+    """ffmpeg graph part: per feed box, how much of its best row is gold runs and red runs (outputs o10-o13)."""
+    parts, k = ["[v4]split=2[f0][f1];"], 10
+    for b, (x, y, w, h) in enumerate(FEED_BOXES):
+        parts.append("[f{b}]crop={w}:{h}:{x}:{y},format=gbrp,split=2[fg{b}][fr{b}];".format(b=b, w=w, h=h, x=x, y=y))
+        for c, expr in (("g", GOLD_TEXT_EXPR), ("r", RED_TEXT_EXPR)):
+            parts.append("[f{c}{b}]geq=g='{e}':b='{e}':r='{e}',format=gray,avgblur=sizeX=6:sizeY=1,"
+                         "lut=y='if(gt(val,65),255,0)',scale=1:{h}:flags=area,signalstats,"
+                         "metadata=print:key=lavfi.signalstats.YMAX:file=feed_{c}{b}.txt[o{k}];".format(
+                             c=c, b=b, e=expr.replace("{", "{{").replace("}", "}}"), h=h, k=k))
+            k += 1
+    return "".join(parts).rstrip(";").replace("{", "{{").replace("}", "}}")
+
+
+def feed_player(gold0, red0, gold1, red1):
+    """True when a kill feed box shows your gold name and a red (enemy player) name."""
+    return (gold0 >= FEED_GOLD_PCT and red0 >= FEED_RED_PCT) or (gold1 >= FEED_GOLD_PCT and red1 >= FEED_RED_PCT)
+
+
+def _feed_series(carry, feed, n):
+    if not all(feed.values()):
+        return [False] * n
+    c = {k: carry(v) for k, v in feed.items()}
+    return [feed_player(c["g0"][i] / 2.55, c["r0"][i] / 2.55, c["g1"][i] / 2.55, c["r1"][i] / 2.55)
+            for i in range(n)]
+
+
+def kill_value(mid, left, right):
+    """Kill text score 0-100 from the row coverage (0-100) of the middle band and the two side bands."""
+    return 0.0 if max(left, right) > KILL_SIDE_MAX else mid
+
+
+def _kill_series(carry, kill, side):
+    mid = carry(kill)
+    sides = [carry(sd) if sd else [0.0] * len(mid) for sd in side]
+    return [kill_value(mid[i] / 2.55, sides[0][i] / 2.55, sides[1][i] / 2.55) for i in range(len(mid))]
+
+
+# Screen regions on a 1920x1080 War Thunder frame (x, y, w, h), found on Zeddo's recordings.
+TRAY_BOX = (1790, 1030, 110, 30)     # right of the social icons in every menu; plain dark panel there
+# 'Target destroyed' is ~190 px wide, centred on x=960 (within 1 px), somewhere between y=89 and y=225
+# depending on the award lines stacked with it, in a light pinkish red (about 185-200, 75-100, 72-103).
+# Red warnings (OVERLOAD, ARTILLERY FIRE) and target labels are a darker crimson (about 130, 15-50, 50).
+KILL_BOX = (760, 50, 400, 260)       # where the kill line can show
+KILL_MID = (110, 180)                # x offset and width (inside KILL_BOX) of the middle band the words fill
+KILL_SIDE = 80                       # width of the band at each side of KILL_BOX that must stay clear
+RED_TEXT_EXPR = ("if(gt(r(X,Y),145)*gt(r(X,Y)-g(X,Y),50)*gt(r(X,Y)-b(X,Y),40)"
+                 "*lt(abs(g(X,Y)-b(X,Y)),40),255,0)")
+# The kill feed (battle log): 'ZeddoDab (IS-2)' in gold, then the victim in red. A player victim always gets a
+# line here; that is how a kill on a player is told apart from an AI target. Tank HUD: right side above the
+# minimap; plane HUD: bottom right.
+FEED_BOXES = ((1380, 700, 526, 36), (1380, 996, 526, 50))
+GOLD_TEXT_EXPR = ("if(gt(r(X,Y),150)*gt(g(X,Y),125)*lt(b(X,Y),150)*gt(r(X,Y)-b(X,Y),45)"
+                  "*gt(r(X,Y)-g(X,Y),4)*lt(r(X,Y)-g(X,Y),50),255,0)")
+FEED_GOLD_PCT = 6.0                  # % of the best row covered by gold name runs
+FEED_RED_PCT = 22.0                  # ...and by red name runs. A player victim is 'name (vehicle)', 130-260 px
+                                     # wide; AI victims are one short word ('AAA', 'Howitzer', 'Light Pillbox':
+                                     # under 110 px), so they stay under this
+KILL_TEXT_PCT = 70.0                 # % of the best row of the middle band covered by red words
+KILL_SIDE_MAX = 25.0                 # more than this in a side band = a wide red bar (scoreboard), not words
+
+
+def is_menu_panel(avg, low, high):
+    """True when the bottom-right corner is War Thunder's flat dark menu panel (about 28 of 255, no texture)."""
+    return 16 <= avg <= 42 and high - low <= 8
+
+
+def is_red_text(r, g, b):
+    return r > 145 and r - g > 50 and r - b > 40 and abs(g - b) < 40
+
+
+def is_gold_text(r, g, b):
+    return r > 150 and g > 125 and b < 150 and r - b > 45 and 4 < r - g < 50
+
+
+def read_bmp(data):
+    """Tiny BMP reader for OBS screenshots (24/32 bit). Returns (w, h, pixel(x, y) -> (r, g, b))."""
+    import struct
+    if data[:2] != b"BM":
+        raise ValueError("not a BMP")
+    off = struct.unpack_from("<I", data, 10)[0]
+    w, h = struct.unpack_from("<ii", data, 18)
+    bpp = struct.unpack_from("<H", data, 28)[0]
+    if bpp not in (24, 32):
+        raise ValueError("unsupported BMP")
+    bpr = bpp // 8
+    stride = (w * bpr + 3) & ~3
+    top_down = h < 0
+    h = abs(h)
+
+    def pixel(x, y):
+        row = y if top_down else h - 1 - y
+        i = off + row * stride + x * bpr
+        return data[i + 2], data[i + 1], data[i]
+    return w, h, pixel
+
+
+def screen_state(bmp):
+    """What a War Thunder screenshot shows: ('menu' | 'game', kill text %). Works at any size."""
+    w, h, px = read_bmp(bmp)
+    sx, sy = w / 1920.0, h / 1080.0
+    x0, y0, bw, bh = TRAY_BOX
+    vals = sorted(sum(px(int((x0 + i * bw / 12.0) * sx), int((y0 + j * bh / 4.0) * sy))) / 3.0
+                  for i in range(12) for j in range(4))
+    n = len(vals)
+    menu = is_menu_panel(sum(vals) / n, vals[n // 10], vals[n * 9 // 10])
+    x0, y0, bw, bh = KILL_BOX
+    cols, rows = bw // 2, bh // 2           # same half-size grid as the recording scan
+    mx, mw, fw = KILL_MID[0] // 2, KILL_MID[1] // 2, KILL_SIDE // 2
+    best = {"mid": 0.0, "l": 0.0, "r": 0.0}
+    for j in range(rows):
+        y = min(h - 1, int((y0 + j * 2) * sy))
+        row = [1 if is_red_text(*px(min(w - 1, int((x0 + i * 2) * sx)), y)) else 0 for i in range(cols)]
+        runs = []
+        run = sum(row[:10])
+        for i in range(cols):                   # 21-wide moving average, like avgblur=sizeX=10
+            if i + 10 < cols:
+                run += row[i + 10]
+            if i - 11 >= 0:
+                run -= row[i - 11]
+            runs.append(1 if run * 255 > 65 * 21 else 0)
+        best["mid"] = max(best["mid"], 100.0 * sum(runs[mx:mx + mw]) / mw)
+        best["l"] = max(best["l"], 100.0 * sum(runs[:fw]) / fw)
+        best["r"] = max(best["r"], 100.0 * sum(runs[cols - fw:]) / fw)
+    return ("menu" if menu else "game"), kill_value(best["mid"], best["l"], best["r"])
+
+
+def feed_state(bmp):
+    """True when the kill feed shows your gold name next to a red enemy name (you just killed a player)."""
+    w, h, px = read_bmp(bmp)
+    sx, sy = w / 1920.0, h / 1080.0
+    vals = []
+    for x0, y0, bw, bh in FEED_BOXES:
+        cols = bw // 2
+        best = {"g": 0.0, "r": 0.0}
+        for j in range(0, bh, 2):
+            y = min(h - 1, int((y0 + j) * sy))
+            pix = [px(min(w - 1, int((x0 + i * 2) * sx)), y) for i in range(cols)]
+            for key, test in (("g", is_gold_text), ("r", is_red_text)):
+                row = [1 if test(*p) else 0 for p in pix]
+                run, hits = sum(row[:3]), 0
+                for i in range(cols):           # 7-wide moving average, like avgblur=sizeX=6 at full size
+                    if i + 3 < cols:
+                        run += row[i + 3]
+                    if i - 4 >= 0:
+                        run -= row[i - 4]
+                    if run * 255 > 65 * 7:
+                        hits += 1
+                best[key] = max(best[key], 100.0 * hits / cols)
+        vals += [best["g"], best["r"]]
+    return feed_player(*vals)
 
 
 def _rolling_median(vals, half, stride=4):
@@ -1041,6 +1322,16 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     # the rumble must also have been there for the last 6 s, so a short burst of sound in a menu doesn't count
     back = max(1, int(6 / step))
     in_game = [in_game[i] and rumble[i] >= -42 and min(rumble[max(0, i - back):i + 1]) >= -45 for i in range(n)]
+    # the game's own menu panel on screen = not playing (hangar, respawn map, spectating, scoreboard, results)
+    menu = a.get("menu") or [False] * n
+    in_game = [in_game[i] and not menu[i] for i in range(n)]
+    # 'Target destroyed' / award text on screen = you got a kill or a hit (players, AI and bots alike)
+    killtxt = a.get("kill") or [0.0] * n
+    raw = [1 if killtxt[i] >= KILL_TEXT_PCT and not menu[i] else 0 for i in range(n)]
+    # award text comes and goes; red that stays on screen (a marker, a HUD element) is not a kill
+    half20 = max(2, int(20 / step))
+    kill = [raw[i] if raw[i] and sum(raw[max(0, i - half20):i + half20 + 1]) <= 0.35 * len(raw[max(0, i - half20):i + half20 + 1]) else 0
+            for i in range(n)]
     # a boom is a sharp, loud bass hit well above the usual game rumble (top few % of a War Thunder match);
     # engines and steady gunfire stay under it
     one = max(1, int(1 / step))
@@ -1049,6 +1340,22 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     # ...and much stronger than the voice band, so yelling, laughing and menu music (strong mids) are not booms
     boom = [1 if jump[i] >= 14 and onset[i] >= 10 and bass[i] > -26 and bass[i] - voice[i] >= 8 else 0
             for i in range(n)]
+    # each new kill line popping up is one kill; it is on a player when your gold name and a red name show up
+    # in the kill feed with it. Kill text with no feed line = an AI target (AAA, howitzer, pillbox) or an assist
+    onsets = [i for i in range(n) if kill[i] and (i == 0 or not kill[i - 1])]
+    feed = a.get("feed") or [False] * n
+    # the feed line must be new: an older kill line can still be on screen when an AI kill pops up. A line
+    # already there only counts when it belongs to a player kill a few seconds earlier (a streak)
+    player_on = []
+    for i in onsets:
+        after = any(feed[i:min(n, i + int(4 / step) + 1)])
+        before = any(feed[max(0, i - int(3 / step)):max(0, i - one // 2)])
+        streak_on = player_on and t[i] - t[player_on[-1]] <= 15.0
+        if after and (not before or streak_on):
+            player_on.append(i)
+    other_on = [i for i in onsets if i not in set(player_on)]
+    streak_span = 12.0
+    player_set = set(player_on)
     span = max(1, int(6 / step))
     scores, kinds = [], []
     for i in range(n):
@@ -1061,20 +1368,32 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             peak = hit = 0.0
         talk = max(0.0, voice[i] - bass[i] - 6)          # loud voice without booms = talking
         sc = min(booms, 6) * 6.0 + peak * 0.6 + min(hit, 40) * 0.4 - talk * 0.5
-        kinds.append("big fight" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
+        # the kill text shows a beat after the shot: count it from 2 s before to 3 s after this point
+        near = [o for o in onsets if -6.0 <= t[o] - t[i] <= 3.0]
+        kills = 1 if any(o in player_set for o in near) else 0
+        other = 1 if near and not kills else 0
+        streak = sum(1 for o in player_on if -streak_span <= t[o] - t[i] <= streak_span) if kills else 0
+        sc += 50.0 * kills + 8.0 * other + 25.0 * max(0, min(streak, 5) - 1)
+        if streak >= 2:
+            kind = {2: "double kill", 3: "triple kill"}.get(streak, "multi-kill")
+        else:
+            kind = "kill" if kills else ("big fight" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
+        kinds.append(kind)
         if not in_game[i] or (a.get("has_motion") and motion[i] <= 3):   # still screen: respawn map, menu
             sc *= 0.1
         scores.append(sc)
     for lt, kind in live:
         base = kind.split(" by ")[0]
-        w = {"manual": 30.0, "obs hotkey": 30.0, "chat clip": 20.0, "close call": 12.0, "action burst": 10.0,
+        w = {"manual": 30.0, "obs hotkey": 30.0, "kill": 30.0, "chat clip": 20.0, "close call": 12.0, "action burst": 10.0,
              "funny moment": 6.0, "chat hype": 6.0, "loud moment": 1.0}.get(base, 3.0)
         lo, hi = int((lt - t[0] - 15) / step), int((lt - t[0] + 3) / step)
         for i in range(max(0, lo), min(n, hi + 1)):
             add = w if in_game[i] or base in ("manual", "obs hotkey", "chat clip") else w * 0.1
+            add *= 1.0 - 0.01 * abs(t[i] - lt)       # strongest right at the logged moment
             scores[i] += add
             if add >= 10 and kinds[i] == "loud moment":
                 kinds[i] = base
+    a["boom"], a["kill_on"], a["in_game"] = boom, [1 if i in player_set else 0 for i in range(n)], in_game
     order = sorted(range(n), key=lambda i: scores[i], reverse=True)
     picked = []
     for i in order:
@@ -1083,26 +1402,121 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
         if all(abs(t[i] - p["t"]) >= min_gap for p in picked):
             picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
     for p in picked:
+        if any(-6.0 <= t[o] - p["t"] <= 15.0 for o in player_on):
+            p["target"] = "player"
+        elif any(-6.0 <= t[o] - p["t"] <= 15.0 for o in other_on):
+            p["target"] = "ai or assist"
+        else:
+            p["target"] = ""
         end = life_ends(a, p["t"])
-        if end is not None:      # the fight ended your life: end the clip there and show the run before it
+        if end is not None:      # play ended soon after: end the clip there and show the run before it
             p["end"] = end
-            p["kind"] = "last stand"
+            if p["kind"] not in ("kill", "double kill", "triple kill", "multi-kill"):
+                p["kind"] = "last stand"
     return sorted(picked, key=lambda p: p["t"]), in_game
 
 
-def life_ends(a, t0, within=20.0):
-    """When a fight is followed by your death, War Thunder mutes the battle (the 'Destroyed by' card) and then
-    shows the still respawn map. Returns the time that happens if it's within a few seconds after t0, else None."""
-    t, bass, motion = a["t"], a["bass"], a.get("motion") or []
+def life_ends(a, t0, within=25.0):
+    """When a fight ends your life, War Thunder shows the 'Destroyed by' card for a few seconds and then a menu
+    (respawn map, spectator or hangar); a match ending goes to the results the same way. Returns the time the
+    clip should end (just after the card, before the menu) if that happens within 'within' s after t0."""
+    t, menu = a["t"], a.get("menu")
+    if menu and any(menu):
+        if any(menu[i] for i in range(len(t)) if t0 - 3 <= t[i] <= t0):
+            return None          # already in a menu at the moment itself: nothing to end
+        for i in range(len(t)):
+            if t0 < t[i] <= t0 + within and menu[i]:
+                return max(t0 + 3.0, t[i] - 2.5)
+        return None
+    # older analyses without the menu check: the battle goes quiet behind the card
+    bass, motion = a["bass"], a.get("motion") or []
     for i in range(len(t)):
         if t[i] <= t0 + 1.5:
             continue
         if t[i] > t0 + within:
             break
         if bass[i] <= -50 or (motion and a.get("has_motion") and motion[i] <= 3):
-            # the battle goes quiet a few seconds after the 'Destroyed by' card shows up: end just after the card
             return max(t0 + 4.0, t[i] - 2.0)
     return None
+
+
+def action_window(a, t0, end=None, min_len=15.0, max_len=45.0, lead=4.0, tail=3.5, chain=8.0,
+                  back=30.0, fwd=15.0, duration=None):
+    """Start and end of a clip fitted to the fight around t0 (needs score_combat(a) first).
+
+    The fight is the chain of booms and kill pop-ups around t0 with no gap longer than 'chain' seconds. The clip
+    opens 'lead' seconds before its first shot (a beat of build-up), and closes 'tail' seconds after its last one
+    (long enough to read the kill text), or where your life ended (end). It never opens on a menu or respawn
+    screen, and is stretched to min_len / trimmed to max_len keeping the peak in view."""
+    t = a["t"]
+    n = len(t)
+    boom, kon, menu = a.get("boom") or [0] * n, a.get("kill_on") or [0] * n, a.get("menu") or [False] * n
+    dur = duration or (t[-1] + 0.5 if t else 0.0)
+    # kill text shows about a second after the shot that earned it
+    events = sorted([t[i] for i in range(n) if boom[i] and t0 - back <= t[i] <= t0 + fwd] +
+                    [t[i] - 1.0 for i in range(n) if kon[i] and t0 - back <= t[i] <= t0 + fwd])
+    kill_times = [t[i] for i in range(n) if kon[i] and t0 - back <= t[i] <= t0 + fwd]
+    first = last = t0
+    for e in reversed([e for e in events if e < t0]):
+        if first - e > chain:
+            break
+        first = e
+    for e in [e for e in events if e > t0]:
+        if e - last > chain * 0.75:
+            break
+        last = e
+    start = first - lead
+    stop = last + tail
+    if any(abs(k - 1.0 - last) < 0.01 or abs(k - last) < 1.5 for k in kill_times):
+        stop += 1.0                                   # let the award text finish
+    if end is not None:
+        stop = end
+    # don't open on a menu: start after the last menu frame before the moment (respawn map, spectating)
+    floor = 0.0
+    for i in range(n):
+        if t[i] >= t0:
+            break
+        if menu[i]:
+            floor = t[i] + 1.0
+    if end is None:                                   # nor run into one after it
+        for i in range(n):
+            if t[i] > t0 + 1.0 and menu[i]:
+                stop = min(stop, t[i] - 0.5)
+                break
+    start = max(start, floor, 0.0)
+    stop = min(max(stop, t0 + 1.0), dur)
+    if stop - start < min_len:                        # short fight: add build-up first, a little after
+        pad = min_len - (stop - start)
+        cap_after = 0.0 if end is not None else pad * 0.35
+        grow = min(pad - cap_after, start - max(floor, 0.0))
+        start -= grow
+        stop = min(dur, stop + (pad - grow))
+        start = max(max(floor, 0.0), min(start, stop - min_len))
+    if stop - start > max_len:                        # long fight: keep the end (the payoff), trim the run-up
+        start = stop - max_len
+        if t0 < start + 3.0:                          # ...unless that cuts the peak itself
+            start = max(0.0, t0 - 3.0)
+            stop = start + max_len
+    return round(start, 2), round(stop, 2)
+
+
+SMART_LIVE = ("kill", "action burst", "close call", "manual", "obs hotkey")
+
+
+def live_window(ff, path, size, reason, back, length, s):
+    """(start, length) for a live replay: fitted to the fight around the moment, which happened 'back' seconds
+    before the end of the replay. Chat moments (talk, jokes) keep the plain window."""
+    dur = size[2]
+    plain = (max(0.0, dur - length) if dur else 0.0, length)
+    if not dur or not s.get("smart_length", True) or reason.split(" by ")[0] not in SMART_LIVE or dur < 12:
+        return plain
+    a = combat_analysis(ff, path)
+    if len(a["t"]) < 20:
+        return plain
+    score_combat(a, count=1)
+    t0 = max(0.0, dur - back)
+    start, stop = action_window(a, t0, life_ends(a, t0), float(s.get("min_seconds", 15)), length, duration=dur)
+    return start, stop - start
 
 
 def clip_start(m, before, length):
@@ -1138,20 +1552,30 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
             return None
         prog(0.4 + 0.6 * i / steps)
         t = m["t"]
-        start = clip_start(m, s["seconds_before"], length)
+        start, clip_len = clip_start(m, s["seconds_before"], length), length
+        if s.get("smart_length", True):
+            start, clip_end = action_window(a, t, m.get("end"), float(s.get("min_seconds", 15)), length,
+                                            duration=size[2])
+            clip_len = clip_end - start
         name = clip_name(m["kind"], "at-" + mmss(t).replace(":", "-"), start_wall + t)
         short = unique_path(os.path.join(folder, "shorts"), name)
-        cut_vertical(ff, path, short, start, length, layout, s.get("cam_rect"), size)
-        try:
-            if cam:
+        cut_vertical(ff, path, short, start, clip_len, layout, s.get("cam_rect"), size, fades=s.get("fades", True))
+        hl = ""
+        if cam:
+            try:
                 hl = cut_horizontal(ff, path, unique_path(os.path.join(folder, "highlights"), name), start,
-                                    length, cam, size)
-            else:
+                                    clip_len, cam, size)
+            except Exception:
+                hl = ""
+        if not hl:               # no facecam blur wanted, or it failed: a plain full-quality cut
+            try:
                 hl = copy_cut(ff, path, unique_path(os.path.join(folder, "highlights"), name[:-4] + ext),
-                              start, length)
-        except Exception:
-            hl = ""
-        rows.append({"time": mmss(t), "kind": m["kind"], "score": m["score"],
+                              start, clip_len)
+            except Exception:
+                hl = ""
+        rows.append({"time": mmss(t), "kind": m["kind"], "score": m["score"], "start": mmss(start),
+                     "seconds": round(clip_len, 1), "peak": round(t - start, 1),
+                     "target": m.get("target", ""),
                      "short": os.path.basename(short), "highlight": os.path.basename(hl)})
         if on_clip:
             on_clip(m["kind"], t, short)
@@ -1253,6 +1677,8 @@ def long_segments(moments, duration, count=6, join=90.0, before=45.0, after=30.0
     for g in groups:
         start = max(0.0, g[0]["t"] - before)
         end = min(duration or 1e12, g[-1]["t"] + after)
+        if g[-1].get("end") is not None:          # play ended there (death, match over): stop before the menus
+            end = min(end, g[-1]["end"] + 1.0)
         if end - start > longest:
             end = start + longest
         kinds = sorted({m["kind"] for m in g})
@@ -1313,10 +1739,13 @@ def write_moments_csv(path, rows):
     import csv
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["time in recording", "kind", "score", "vertical short", "horizontal highlight", "long-form segment"])
+        # columns are only ever added at the end: other tools (the Edit Builder) read them by name
+        w.writerow(["time in recording", "kind", "score", "vertical short", "horizontal highlight", "long-form segment",
+                    "clip start", "clip seconds", "peak in clip", "target"])
         for r in rows:
             w.writerow([r.get("time", ""), r.get("kind", ""), r.get("score", ""), r.get("short", ""),
-                        r.get("highlight", ""), r.get("long", "")])
+                        r.get("highlight", ""), r.get("long", ""), r.get("start", ""), r.get("seconds", ""),
+                        r.get("peak", ""), r.get("target", "")])
 
 
 # --------------------------------------------------------------- naming ----
@@ -1353,6 +1782,191 @@ def default_out_dir():
 def mmss(seconds):
     seconds = int(seconds)
     return "{}:{:02d}:{:02d}".format(seconds // 3600, seconds // 60 % 60, seconds % 60)
+
+
+# ============================================================== gallery ====
+# Every clip in the clips folder shows in the Gallery. Clips you don't keep move to "Archive" after
+# 30 days, and archived clips go to the Recycle Bin 30 days after that. Kept clips are never touched.
+
+GALLERY_FILE = "gallery.json"
+ARCHIVE_DIR = "Archive"
+THUMB_DIR = ".thumbs"
+DAY = 86400.0
+
+
+def gallery_load(root):
+    try:
+        with open(os.path.join(root, GALLERY_FILE), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("clips"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"clips": {}}
+
+
+def gallery_save(root, data):
+    os.makedirs(root, exist_ok=True)
+    atomic_write_text(os.path.join(root, GALLERY_FILE), json.dumps(data, indent=1, sort_keys=True))
+
+
+def _rel(root, path):
+    return os.path.relpath(path, root).replace("\\", "/")
+
+
+def gallery_items(root, data=None):
+    """All clips under root: [{rel, path, mtime, size, archived, kept, archived_at}], newest first.
+    The record of a clip is keyed by its path outside the archive, so it follows the clip into the archive."""
+    data = data or gallery_load(root)
+    rec = data["clips"]
+    items = []
+    if not os.path.isdir(root):
+        return items
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".") and not d.startswith("_")]
+        for name in filenames:
+            if not name.lower().endswith(VIDEO_EXT) or ".part" in name:
+                continue
+            path = os.path.join(dirpath, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            rel = _rel(root, path)
+            archived = rel.split("/", 1)[0] == ARCHIVE_DIR
+            key = rel.split("/", 1)[1] if archived and "/" in rel else rel
+            r = rec.get(key, {})
+            items.append({"rel": rel, "key": key, "path": path, "mtime": r.get("made", st.st_mtime),
+                          "size": st.st_size, "archived": archived, "kept": bool(r.get("kept")),
+                          "archived_at": r.get("archived_at")})
+    items.sort(key=lambda i: i["mtime"], reverse=True)
+    return items
+
+
+def gallery_plan(items, now, archive_days=30, delete_days=30):
+    """What tidying would do right now: (to_archive, to_delete) lists of items. Kept clips are never in it."""
+    to_archive, to_delete = [], []
+    for it in items:
+        if it["kept"]:
+            continue
+        if not it["archived"] and now - it["mtime"] >= archive_days * DAY:
+            to_archive.append(it)
+        elif it["archived"] and now - (it["archived_at"] or now) >= delete_days * DAY:
+            to_delete.append(it)
+    return to_archive, to_delete
+
+
+def days_left(it, now, archive_days=30, delete_days=30):
+    """Days until the clip is archived (not archived yet) or deleted (archived). None when kept."""
+    if it["kept"]:
+        return None
+    if it["archived"]:
+        return max(0.0, delete_days - (now - (it["archived_at"] or now)) / DAY)
+    return max(0.0, archive_days - (now - it["mtime"]) / DAY)
+
+
+def send_to_recycle_bin(path):
+    """Deletes a file the safe way: to the Recycle Bin on Windows (can be restored from there)."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class SHFILEOPSTRUCTW(ctypes.Structure):
+            _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                        ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                        ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+        op = SHFILEOPSTRUCTW(None, 3, os.path.abspath(path) + "\0", None, 0x0040 | 0x0010 | 0x0004 | 0x0400,
+                             False, None, None)       # FO_DELETE, ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+        if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) != 0 or os.path.exists(path):
+            raise OSError("Could not move {} to the Recycle Bin".format(os.path.basename(path)))
+    else:
+        os.remove(path)
+
+
+def gallery_set(root, item, **fields):
+    data = gallery_load(root)
+    data["clips"].setdefault(item["key"], {}).update(fields)
+    gallery_save(root, data)
+
+
+def gallery_archive(root, item, now=None):
+    """Moves a clip into Archive (same subfolders). Returns the new path."""
+    dst = os.path.join(root, ARCHIVE_DIR, *item["key"].split("/"))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.exists(dst):
+        dst = unique_path(os.path.dirname(dst), os.path.basename(dst))
+    os.replace(item["path"], dst)
+    data = gallery_load(root)
+    data["clips"].setdefault(item["key"], {}).update({"archived_at": now or time.time(), "made": item["mtime"]})
+    gallery_save(root, data)
+    return dst
+
+
+def gallery_restore(root, item):
+    """Moves an archived clip back to where it was."""
+    dst = os.path.join(root, *item["key"].split("/"))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.exists(dst):
+        dst = unique_path(os.path.dirname(dst), os.path.basename(dst))
+    os.replace(item["path"], dst)
+    data = gallery_load(root)
+    r = data["clips"].setdefault(item["key"], {})
+    r.pop("archived_at", None)
+    r["made"] = time.time()          # a fresh 30 days
+    gallery_save(root, data)
+    return dst
+
+
+def gallery_tidy(root, now=None, archive_days=30, delete_days=30, delete=send_to_recycle_bin):
+    """Archives and deletes what is due. Returns (archived, deleted, errors)."""
+    now = now or time.time()
+    to_archive, to_delete = gallery_plan(gallery_items(root), now, archive_days, delete_days)
+    archived = deleted = 0
+    errors = []
+    for it in to_archive:
+        try:
+            gallery_archive(root, it, now)
+            archived += 1
+        except OSError as exc:
+            errors.append(str(exc))
+    for it in to_delete:
+        try:
+            delete(it["path"])
+            deleted += 1
+            data = gallery_load(root)
+            data["clips"].pop(it["key"], None)
+            gallery_save(root, data)
+        except OSError as exc:
+            errors.append(str(exc))
+    if os.path.isdir(os.path.join(root, ARCHIVE_DIR)):        # drop empty folders left in the archive
+        for dirpath, _dirs, _files in sorted(os.walk(os.path.join(root, ARCHIVE_DIR)), reverse=True):
+            try:
+                if dirpath != os.path.join(root, ARCHIVE_DIR) and not os.listdir(dirpath):
+                    os.rmdir(dirpath)
+            except OSError:
+                pass
+    return archived, deleted, errors
+
+
+def make_thumb(ffmpeg, src, dst, height=96):
+    """A small PNG frame from a clip (for the gallery)."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".part.png"
+    res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-ss", "3", "-i", src, "-frames:v", "1",
+                "-vf", "scale=-2:{}".format(height), tmp], timeout=60)
+    if res.returncode != 0 or not os.path.isfile(tmp):
+        res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-frames:v", "1",
+                    "-vf", "scale=-2:{}".format(height), tmp], timeout=60)
+    if os.path.isfile(tmp):
+        os.replace(tmp, dst)
+        return dst
+    return ""
+
+
+def thumb_path(root, item):
+    import hashlib
+    h = hashlib.sha1((item["key"] + str(item["size"])).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(root, THUMB_DIR, h + ".png")
 
 
 # ================================================================== page ====
@@ -1451,7 +2065,12 @@ class ClipperPage(ctk.CTkFrame):
         self.audio_var = tk.BooleanVar(value=s["enabled_audio"])
         self.cmd_var = tk.BooleanVar(value=s["chat_command"])
         self.action_var = tk.BooleanVar(value=s["enabled_action"])
-        for text, var in (("Chat gets hyped or starts laughing", self.chat_var),
+        self.kills_var = tk.BooleanVar(value=s["enabled_kills"])
+        self.screen_var = tk.BooleanVar(value=s["watch_screen"])
+        for text, var in (("I get a kill or a hit ('Target destroyed' on screen, players and AI)", self.kills_var),
+                          ("Skip clips while I'm in menus, the hangar, spectating or the respawn map",
+                           self.screen_var),
+                          ("Chat gets hyped or starts laughing", self.chat_var),
                           ("I get loud on the mic (yelling, laughing, close calls)", self.audio_var),
                           ("Big fights in the game (several explosions close together)", self.action_var),
                           ("A viewer types !clip in chat", self.cmd_var)):
@@ -1581,6 +2200,8 @@ class ClipperPage(ctk.CTkFrame):
         s["cooldown"] = int(self._num(self.cool_var, 45, 5, 3600))
         s["scan_count"] = int(self._num(self.count_var, 8, 1, 40))
         s["enabled_action"] = bool(self.action_var.get())
+        s["enabled_kills"] = bool(self.kills_var.get())
+        s["watch_screen"] = bool(self.screen_var.get())
         game = self.game_var.get()
         s["game_input"] = "" if game.startswith("(") else game
         s["auto_start"], s["auto_record"], s["auto_scan"] = (
@@ -1704,7 +2325,7 @@ class ClipperPage(ctk.CTkFrame):
                 self.app.flash("Auto Clipper can't start: install ffmpeg (winget install Gyan.FFmpeg)", RED, 15000)
             else:
                 messagebox.showinfo("ffmpeg needed", "ffmpeg (free) cuts the clips.\n\nOpen PowerShell and run:\n"
-                                    "winget install Gyan.FFmpeg\n\nThen close and reopen FoxDen Switcher.")
+                                    "winget install Gyan.FFmpeg\n\nThen close and reopen the Auto Clipper.")
             return
         if not self.ensure_replay_buffer(quiet):
             return
@@ -1726,6 +2347,16 @@ class ClipperPage(ctk.CTkFrame):
             else:
                 self.chat_state = "off (type your Twitch name in Settings)"
         self.running = True
+        self.screen_log = []
+        self.kill_on = False
+        self.kill_wait = None
+        self.feed_log = []
+        self.last_player_kill = -1e9
+        if (s["watch_screen"] or s["enabled_kills"]) and session.password is not None:
+            o = self.app.cfg["obs"]
+            self.screen = clipper.ScreenWatcher(o["host"], o["port"], session.password,
+                                                lambda t, st, pct, pl: self.events.put(("screen", t, st, pct, pl)))
+            self.screen.start()
         self.connect_events()
         self.update_status()
         self.app.flash("Auto clipping is on")
@@ -1778,6 +2409,9 @@ class ClipperPage(ctk.CTkFrame):
         if self.chat is not None:
             self.chat.stop()
             self.chat = None
+        if getattr(self, "screen", None) is not None:
+            self.screen.stop()
+            self.screen = None
         ec, self.event_client = self.event_client, None
         if ec is not None:
             threading.Thread(target=lambda: self._close(ec), daemon=True).start()
@@ -1812,8 +2446,42 @@ class ClipperPage(ctk.CTkFrame):
         except Exception:
             pass
 
+    def in_menus(self, now, span=8.0):
+        """True when every look at the screen in the last few seconds showed a War Thunder menu."""
+        recent = [st for t, st in getattr(self, "screen_log", []) if now - t <= span]
+        return bool(recent) and all(st == "menu" for st in recent)
+
+    def on_screen(self, t, state, pct, player=False):
+        if state == "unsupported":
+            self.app.flash("This OBS can't take screenshots, so menu and kill checks are off.", AMBER, 10000)
+            return
+        log = self.screen_log
+        log.append((t, state))
+        del log[:-40]
+        feed = self.feed_log
+        killing = state == "game" and pct >= clipper.KILL_TEXT_PCT
+        if killing and not self.kill_on:
+            # kill text popped up: was it on a player? A new feed line with a player name says so. A line
+            # already on screen is an older kill, unless that was a player kill moments ago (a streak)
+            fresh = not any(p for ft, p in feed if 0.5 <= t - ft <= 3.0)
+            self.kill_wait = t if (fresh or t - self.last_player_kill <= 15.0) else None
+        feed.append((t, player))
+        del feed[:-10]
+        self.kill_on = killing
+        # only kills on players count (Zeddo: no AAA, howitzers or other AI targets, no assists)
+        if self.kill_wait is not None:
+            if player and self.s["enabled_kills"]:
+                self.kill_wait = None
+                self.last_player_kill = t
+                self.trigger("kill", self.s["seconds_after"])
+            elif t - self.kill_wait > 4.5:
+                self.kill_wait = None
+
     def trigger(self, reason, delay, manual=False):
         now = time.monotonic()
+        if (not manual and self.s["watch_screen"] and not reason.startswith("chat clip")
+                and self.in_menus(now)):
+            return                       # hangar, respawn map, spectating: not a moment worth a clip
         self.log_moment(reason)
         if self.pending is not None:
             return                       # a save is already on its way and will include this moment
@@ -1821,7 +2489,7 @@ class ClipperPage(ctk.CTkFrame):
             self.gate = clipper.ClipGate(self.s["cooldown"], self.s["max_per_hour"])
         if not self.gate.allow(now, manual):
             return
-        self.pending = (now + delay, reason, manual)
+        self.pending = (now + delay, reason, manual, now)
         self.app.flash("Clipping: {} (saving in {}s)".format(reason, int(delay)) if delay else "Clipping...", ACCENT)
 
     def poll(self):
@@ -1859,6 +2527,8 @@ class ClipperPage(ctk.CTkFrame):
                     self.chat_heat.add(t, user, text)
             elif kind == "meters" and self.running:
                 self.on_meters(ev[1], ev[2])
+            elif kind == "screen" and self.running:
+                self.on_screen(ev[1], ev[2], ev[3], ev[4])
             elif kind == "saved":
                 self.on_saved(ev[1])
             elif kind == "done":
@@ -1880,12 +2550,12 @@ class ClipperPage(ctk.CTkFrame):
             if reason:
                 self.trigger(reason, 3)
         if self.pending and now >= self.pending[0]:
-            _, reason, _manual = self.pending
+            _, reason, _manual, moment_at = self.pending
             self.pending = None
             if self.app.session.connected:
                 try:
                     self.app.session.client.save_replay_buffer()
-                    self.waiting_save = (reason, now)
+                    self.waiting_save = (reason, now, moment_at)
                 except Exception as exc:
                     self.app.flash("OBS would not save the replay: {}".format(exc), RED, 10000)
         if self.waiting_save and now - self.waiting_save[1] > 6:
@@ -2003,7 +2673,7 @@ class ClipperPage(ctk.CTkFrame):
                 return
         if not self.ffmpeg():
             messagebox.showinfo("ffmpeg needed", "Open PowerShell and run:\nwinget install Gyan.FFmpeg\n\n"
-                                "Then close and reopen FoxDen Switcher.")
+                                "Then close and reopen the Auto Clipper.")
             return
         n = self.scan_new()
         if not n:
@@ -2034,13 +2704,14 @@ class ClipperPage(ctk.CTkFrame):
     def on_saved(self, path):
         if not path:
             return
+        length = self.s["seconds_before"] + self.s["seconds_after"]
         if self.waiting_save:
-            reason, _ = self.waiting_save
+            reason, saved_at, moment_at = self.waiting_save
             self.waiting_save = None
-            length = self.s["seconds_before"] + self.s["seconds_after"]
+            back = max(0.0, saved_at - moment_at)      # the moment was this long before the end of the replay
         else:
-            reason, length = "obs hotkey", self.s["seconds_before"] + self.s["seconds_after"]
-        self.jobs.put(("replay", path, reason, length, self.game_name(), dict(self.s)))
+            reason, back = "obs hotkey", 1.0
+        self.jobs.put(("replay", path, reason, length, self.game_name(), dict(self.s), back))
 
     def game_name(self):
         scene = self.app.session.active_scene
@@ -2062,7 +2733,7 @@ class ClipperPage(ctk.CTkFrame):
                     self.events.put(("scan", "error", str(exc)))
                     self.events.put(("scanned", job[1]))     # don't retry a file that fails every time
 
-    def cut_replay(self, path, reason, length, game, s):
+    def cut_replay(self, path, reason, length, game, s, back=None):
         ff = clipper.find_ffmpeg(s.get("ffmpeg", ""), HERE)
         if not ff:
             raise RuntimeError("ffmpeg is not installed (see the Auto Clipper page).")
@@ -2075,10 +2746,16 @@ class ClipperPage(ctk.CTkFrame):
         day = os.path.join(s["out_dir"] or clipper.default_out_dir(), time.strftime("%Y-%m-%d") + " live")
         name = clipper.clip_name(game, reason)
         start = max(0.0, size[2] - length) if size[2] else 0.0
+        if back is not None:
+            try:
+                start, length = clipper.live_window(ff, path, size, reason, back, length, s)
+            except Exception:
+                traceback.print_exc()       # fall back to the plain last-N-seconds cut
         for sub in ("shorts", "highlights"):
             os.makedirs(os.path.join(day, sub), exist_ok=True)
         dst = clipper.unique_path(os.path.join(day, "shorts"), name)
-        clipper.cut_vertical(ff, path, dst, start, length, s["layout"], s["cam_rect"], size)
+        clipper.cut_vertical(ff, path, dst, start, length, s["layout"], s["cam_rect"], size,
+                             fades=s.get("fades", True))
         try:   # the same moment, horizontal and full quality, for editing
             clipper.copy_cut(ff, path, clipper.unique_path(os.path.join(day, "highlights"),
                                                            name[:-4] + os.path.splitext(path)[1]), start, length)
@@ -2111,7 +2788,7 @@ class ClipperPage(ctk.CTkFrame):
             return
         if not self.ffmpeg():
             messagebox.showinfo("ffmpeg needed", "Open PowerShell and run:\nwinget install Gyan.FFmpeg\n\n"
-                                "Then close and reopen FoxDen Switcher.")
+                                "Then close and reopen the Auto Clipper.")
             return
         self.start_scan(path)
 
@@ -2281,6 +2958,211 @@ class ClipperPage(ctk.CTkFrame):
 
 
 # ===================================================================== app ====
+
+class GalleryPage(ctk.CTkFrame):
+    """Every clip, newest first: play, keep, archive. Unkept clips are archived after 30 days and go to the
+    Recycle Bin 30 days after that."""
+
+    SHOW = 60
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.thumbs = {}            # path -> PhotoImage (kept so Tk doesn't drop them)
+        self.thumb_jobs = queue.Queue()
+        self.filter_var = tk.StringVar(value="Clips")
+        self.items = []
+        self.limit = self.SHOW
+        top = ctk.CTkFrame(self, fg_color=BG)
+        top.pack(fill="x")
+        page_header(top, "Gallery", "Every clip in one place. Keep the ones you love: the rest move to the "
+                    "archive after 30 days and to the Recycle Bin 30 days after that.").pack(
+            fill="x", padx=32, pady=(28, 8))
+        bar = ctk.CTkFrame(top, fg_color="transparent")
+        bar.pack(fill="x", padx=32, pady=(0, 6))
+        ctk.CTkSegmentedButton(bar, values=["Clips", "Kept", "Archive"], variable=self.filter_var,
+                               command=lambda _v: self.reload(), selected_color=PURPLE,
+                               selected_hover_color=PURPLE_HOVER, unselected_color=CARD,
+                               fg_color=CARD).pack(side="left")
+        make_button(bar, "Open folder", lambda: ClipperPage.open_path(self.root(), make=True),
+                    kind="ghost", width=120).pack(side="right")
+        make_button(bar, "Refresh", self.reload, kind="ghost", width=90).pack(side="right", padx=6)
+        self.note = make_label(top, "", size=12, color=MUTED, wraplength=820, justify="left")
+        self.note.pack(anchor="w", padx=34, pady=(0, 6))
+        self.listing = ctk.CTkScrollableFrame(self, fg_color=BG)
+        self.listing.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+        threading.Thread(target=self._thumb_worker, daemon=True).start()
+        self.after(4000, self.auto_tidy)
+
+    # -- data ---------------------------------------------------------------------
+    def s(self):
+        return self.app.pages["Auto Clipper"].s
+
+    def root(self):
+        return self.app.pages["Auto Clipper"].out_dir()
+
+    def refresh(self):
+        self.reload()
+
+    def reload(self):
+        root = self.root()
+        try:
+            items = gallery_items(root)
+        except Exception as exc:
+            items = []
+            self.note.configure(text="Could not read the clips folder: {}".format(exc), text_color=RED)
+        view = self.filter_var.get()
+        if view == "Kept":
+            items = [i for i in items if i["kept"]]
+        elif view == "Archive":
+            items = [i for i in items if i["archived"]]
+        else:
+            items = [i for i in items if not i["archived"]]
+        self.items = items
+        self.limit = self.SHOW
+        self.update_note()
+        self.draw()
+
+    def update_note(self):
+        s, now = self.s(), time.time()
+        everything = gallery_items(self.root())
+        soon = [i for i in everything if i["archived"] and (days_left(i, now, s["archive_days"], s["delete_days"])
+                                                             or 99) <= 7]
+        text = "{} clips here.".format(len(self.items))
+        if not s["auto_tidy"]:
+            text += " Auto tidy is off: nothing gets archived or deleted."
+        elif soon:
+            text += " {} archived clip{} will go to the Recycle Bin within 7 days unless you keep {}.".format(
+                len(soon), "" if len(soon) == 1 else "s", "it" if len(soon) == 1 else "them")
+        self.note.configure(text=text, text_color=AMBER if soon and s["auto_tidy"] else MUTED)
+
+    # -- drawing ------------------------------------------------------------------
+    def draw(self):
+        for w in self.listing.winfo_children():
+            w.destroy()
+        if not self.items:
+            make_label(self.listing, {"Kept": "No kept clips yet. Press Keep on a clip to save it for good.",
+                                      "Archive": "The archive is empty."}.get(self.filter_var.get(),
+                       "No clips yet. They show up here as soon as the clipper makes them."),
+                       color=MUTED).pack(anchor="w", padx=14, pady=20)
+            return
+        s, now = self.s(), time.time()
+        for it in self.items[:self.limit]:
+            self.draw_row(it, s, now)
+        if len(self.items) > self.limit:
+            make_button(self.listing, "Show more ({} more)".format(len(self.items) - self.limit),
+                        self.show_more, kind="ghost").pack(pady=10)
+
+    def show_more(self):
+        self.limit += self.SHOW
+        self.draw()
+
+    def draw_row(self, it, s, now):
+        row = make_card(self.listing)
+        row.pack(fill="x", padx=12, pady=4)
+        thumb = ctk.CTkLabel(row, text="", width=96, height=96, fg_color=CARD2, corner_radius=8)
+        thumb.pack(side="left", padx=10, pady=10)
+        img = self.thumbs.get(it["path"])
+        if img is not None:
+            thumb.configure(image=img)
+        else:
+            self.thumb_jobs.put((it, thumb))
+        mid = ctk.CTkFrame(row, fg_color="transparent")
+        mid.pack(side="left", fill="both", expand=True, pady=8)
+        name = os.path.basename(it["rel"])
+        make_label(mid, name if len(name) <= 70 else name[:67] + "...", bold=True, size=13).pack(anchor="w")
+        folder = os.path.dirname(it["key"]) or "(top folder)"
+        info = "{}  ·  {}  ·  {:.0f} MB".format(time.strftime("%b %d, %I:%M %p", time.localtime(it["mtime"])),
+                                                 folder, it["size"] / 1e6)
+        make_label(mid, info, size=12, color=MUTED).pack(anchor="w", pady=(2, 0))
+        left = days_left(it, now, s["archive_days"], s["delete_days"])
+        if it["kept"]:
+            status, color = "★ Kept for good", ACCENT
+        elif not s["auto_tidy"]:
+            status, color = "Auto tidy off", MUTED
+        elif it["archived"]:
+            status = "Goes to the Recycle Bin in {} day{}".format(int(left + 0.99), "" if int(left + 0.99) == 1 else "s")
+            color = RED if left <= 7 else AMBER
+        else:
+            status = "Moves to the archive in {} day{}".format(int(left + 0.99), "" if int(left + 0.99) == 1 else "s")
+            color = MUTED
+        make_label(mid, status, size=12, color=color).pack(anchor="w", pady=(2, 0))
+        btns = ctk.CTkFrame(row, fg_color="transparent")
+        btns.pack(side="right", padx=10)
+        make_button(btns, "▶ Play", lambda p=it["path"]: ClipperPage.open_path(p), width=84,
+                    height=32).pack(side="left", padx=3)
+        make_button(btns, "★ Kept" if it["kept"] else "☆ Keep", lambda i=it: self.toggle_keep(i),
+                    kind="primary" if it["kept"] else "secondary", width=90, height=32).pack(side="left", padx=3)
+        if it["archived"]:
+            make_button(btns, "Restore", lambda i=it: self.restore(i), kind="ghost", width=84,
+                        height=32).pack(side="left", padx=3)
+
+    def _thumb_worker(self):
+        while True:
+            it, label = self.thumb_jobs.get()
+            try:
+                ff = self.app.pages["Auto Clipper"].ffmpeg()
+                dst = thumb_path(self.root(), it)
+                if not os.path.isfile(dst) and ff:
+                    make_thumb(ff, it["path"], dst)
+                if os.path.isfile(dst):
+                    self.after(0, lambda i=it, l=label, d=dst: self._set_thumb(i, l, d))
+            except Exception:
+                pass
+
+    def _set_thumb(self, it, label, path):
+        try:
+            img = tk.PhotoImage(file=path)
+            self.thumbs[it["path"]] = img
+            if label.winfo_exists():
+                label.configure(image=img)
+        except Exception:
+            pass
+
+    # -- actions --------------------------------------------------------------------
+    def toggle_keep(self, it):
+        try:
+            gallery_set(self.root(), it, kept=not it["kept"])
+        except Exception as exc:
+            messagebox.showerror("Could not save", str(exc))
+        self.reload()
+
+    def restore(self, it):
+        try:
+            gallery_restore(self.root(), it)
+            self.app.flash("Restored " + os.path.basename(it["rel"]))
+        except Exception as exc:
+            messagebox.showerror("Could not restore", str(exc))
+        self.reload()
+
+    def auto_tidy(self):
+        """Runs a few seconds after start and then every hour, in the background."""
+        s = self.s()
+        if s["auto_tidy"]:
+            root = self.root()
+
+            def work():
+                try:
+                    a, d, errors = gallery_tidy(root, archive_days=s["archive_days"], delete_days=s["delete_days"])
+                except Exception as exc:
+                    a, d, errors = 0, 0, [str(exc)]
+                self.after(0, lambda: self._tidied(a, d, errors))
+            threading.Thread(target=work, daemon=True).start()
+        self.after(3600 * 1000, self.auto_tidy)
+
+    def _tidied(self, archived, deleted, errors):
+        if archived or deleted:
+            parts = []
+            if archived:
+                parts.append("{} clip{} moved to the archive".format(archived, "" if archived == 1 else "s"))
+            if deleted:
+                parts.append("{} old archived clip{} sent to the Recycle Bin".format(deleted, "" if deleted == 1 else "s"))
+            self.app.flash("Gallery: " + ", ".join(parts), MUTED, 10000)
+        if errors:
+            self.app.flash("Gallery tidy problem: " + errors[0][:100], AMBER, 12000)
+        if getattr(self.app, "current_page", "") == "Gallery":
+            self.reload()
+
 
 class ClipperSettingsPage(ctk.CTkFrame):
     """OBS connection details, Twitch name and updates."""
@@ -2485,6 +3367,7 @@ class ClipperApp(ctk.CTk):
             "Auto Clipper": ClipperPage(self.container, self),
             "Settings": ClipperSettingsPage(self.container, self),
         }
+        self.pages["Gallery"] = GalleryPage(self.container, self)
         for page in self.pages.values():
             page.grid(row=0, column=0, sticky="nsew")
         self.show_page("Auto Clipper")
@@ -2553,7 +3436,7 @@ class ClipperApp(ctk.CTk):
             self.nav_marks[name] = mark
 
         for group, items in (
-            ("", (("Auto Clipper", "\u2702"),)),
+            ("", (("Auto Clipper", "\u2702"), ("Gallery", "\u25A6"))),
         ):
             if group:
                 make_label(side, group, size=11, bold=True, color="#7d6c96").pack(anchor="w", padx=24, pady=(14, 4))

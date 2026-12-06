@@ -1,16 +1,19 @@
 {
-  "version": "1.0.5",
+  "version": "1.1.0",
   "channel": "beta",
   "notes": [
-    "Cleaner, easier look: a big on/off status at the top, shorter wording, bigger text",
-    "Set-once settings (clip shape, facecam, length, folder) fold away under 'Show clip settings'",
-    "Clip detection is the same as 1.0.4"
+    "Reads the game screen: never clips the hangar, respawn map, spectator view, scoreboard or results",
+    "Kills on players only: the 'Target destroyed' line plus a new kill feed line with your name and an enemy player (no AAA, howitzers, pillboxes or assists)",
+    "Double, triple and multi-kills ranked higher",
+    "Clips fit the fight: start ~4 s before the first shot, end after the last kill or on the death card (15-45 s), fade in and out",
+    "New Gallery page: Keep a clip for good; others move to Archive after 30 days and to the Recycle Bin 30 days later",
+    "moments.csv adds clip start, clip seconds, peak in clip and target columns"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/8e25ae60f8a619a7568568be9c290014c2905811/clipper/foxden_clipper_beta.pyw",
-      "sha256": "bbd3ab4e74201cafada4f7863ef243048ddd8c78bb9c4a27d06627c21f77268c"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/f25c14aee8cb2eca0b4ef533e4b3a416e6ca55aa/clipper/foxden_clipper_beta.pyw",
+      "sha256": "861be8912f60d630d1cf97e9fad96605052cdfbf11b31c18b51ecfd10bac5e97"
     }
   ]
 }
