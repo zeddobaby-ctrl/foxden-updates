@@ -1,0 +1,10 @@
+2026-12-06 17:34:31  Building the short edit for 2026-12-07 from /tmp/real
+2026-12-06 17:34:31  Done: 5 clips, 0:35.0 long -> /tmp/real/_resolve/2026-12-07/2026-12-07_short.fcpxml
+2026-12-06 17:34:40  Building the short edit for 2026-12-07 from /tmp/real
+2026-12-06 17:34:41  Done: 5 clips, 0:35.0 long -> /tmp/real/_resolve/2026-12-07/2026-12-07_short.fcpxml
+2026-12-06 17:36:00  Building the short edit for 2026-12-08 from /tmp/real
+2026-12-06 17:36:00  Done: 4 clips, 0:28.0 long -> /tmp/real/_resolve/2026-12-08/2026-12-08_short.fcpxml
+2026-12-06 17:37:25  Building the long edit for 2026-12-09 from /tmp/real
+2026-12-06 17:37:25  Done: 3 clips, 7:30.1 long -> /tmp/real/_resolve/2026-12-09/2026-12-09_long.fcpxml
+2026-12-06 17:37:36  Building the short edit for 2026-12-10 from /tmp/real
+2026-12-06 17:37:36  Done: 4 clips, 0:28.0 long -> /tmp/real/_resolve/2026-12-10/2026-12-10_short.fcpxml
