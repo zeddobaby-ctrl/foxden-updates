@@ -1,14 +1,13 @@
 {
-  "version": "0.2.18.1",
+  "version": "0.2.18.2",
   "notes": [
-    "The Auto Clipper is its own app in its own folder now: this page just opens it",
-    "Cleaner, easier look from 0.2.18.0 (grouped sidebar, bigger text, tidy top bar)"
+    "Fixes an error popup when you click Connect (from 0.2.18.0)"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/e7979f75fe4b3ea854ecc1ea07ac4bf8e50c4cca/switcher.pyw",
-      "sha256": "39b534ce898ef51dd7e660cfdce10df3f4a29e5439de727042b7b7a3dc8e37dd"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/691008e29d1f35e2e9b51b056351daf1fac8e7e7/switcher.pyw",
+      "sha256": "306d2159a40ced5edafbe0b82cacb92ce70749be1e413795b92e7abdf2cb4130"
     }
   ]
 }
