@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -1005,7 +1005,9 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     # in a match the engine and battle keep a steady low rumble; hangar, results and loading screens are
     # near silent down there (about -55 dB), even when their camera moves or the screen cuts
     rumble = _rolling_median(bass, max(2, int(8 / step)), 1)
-    in_game = [in_game[i] and rumble[i] >= -40 for i in range(n)]
+    # the rumble must also have been there for the last 6 s, so a short burst of sound in a menu doesn't count
+    back = max(1, int(6 / step))
+    in_game = [in_game[i] and rumble[i] >= -42 and min(rumble[max(0, i - back):i + 1]) >= -45 for i in range(n)]
     # a boom is a sharp, loud bass hit well above the usual game rumble (top few % of a War Thunder match);
     # engines and steady gunfire stay under it
     one = max(1, int(1 / step))
@@ -1027,7 +1029,7 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
         talk = max(0.0, voice[i] - bass[i] - 6)          # loud voice without booms = talking
         sc = min(booms, 6) * 6.0 + peak * 0.6 + min(hit, 40) * 0.4 - talk * 0.5
         kinds.append("big fight" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
-        if not in_game[i]:
+        if not in_game[i] or (a.get("has_motion") and motion[i] <= 3):   # still screen: respawn map, menu
             sc *= 0.1
         scores.append(sc)
     for lt, kind in live:
@@ -1047,7 +1049,34 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             break
         if all(abs(t[i] - p["t"]) >= min_gap for p in picked):
             picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
+    for p in picked:
+        end = life_ends(a, p["t"])
+        if end is not None:      # the fight ended your life: end the clip there and show the run before it
+            p["end"] = end
+            p["kind"] = "last stand"
     return sorted(picked, key=lambda p: p["t"]), in_game
+
+
+def life_ends(a, t0, within=20.0):
+    """When a fight is followed by your death, War Thunder mutes the battle (the 'Destroyed by' card) and then
+    shows the still respawn map. Returns the time that happens if it's within a few seconds after t0, else None."""
+    t, bass, motion = a["t"], a["bass"], a.get("motion") or []
+    for i in range(len(t)):
+        if t[i] <= t0 + 1.5:
+            continue
+        if t[i] > t0 + within:
+            break
+        if bass[i] <= -50 or (motion and a.get("has_motion") and motion[i] <= 3):
+            # the battle goes quiet a few seconds after the 'Destroyed by' card shows up: end just after the card
+            return max(t0 + 4.0, t[i] - 2.0)
+    return None
+
+
+def clip_start(m, before, length):
+    """Where a clip for moment m starts: 'before' seconds ahead of it, or so it ends right where your life ended."""
+    if m.get("end") is not None:
+        return max(0.0, min(m["t"] - before, m["end"] + 1.0 - length))
+    return max(0.0, m["t"] - before)
 
 
 def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_clip=None):
@@ -1076,16 +1105,17 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
             return None
         prog(0.4 + 0.6 * i / steps)
         t = m["t"]
+        start = clip_start(m, s["seconds_before"], length)
         name = clip_name(m["kind"], "at-" + mmss(t).replace(":", "-"), start_wall + t)
         short = unique_path(os.path.join(folder, "shorts"), name)
-        cut_vertical(ff, path, short, t - s["seconds_before"], length, layout, s.get("cam_rect"), size)
+        cut_vertical(ff, path, short, start, length, layout, s.get("cam_rect"), size)
         try:
             if cam:
-                hl = cut_horizontal(ff, path, unique_path(os.path.join(folder, "highlights"), name), t - s["seconds_before"],
+                hl = cut_horizontal(ff, path, unique_path(os.path.join(folder, "highlights"), name), start,
                                     length, cam, size)
             else:
                 hl = copy_cut(ff, path, unique_path(os.path.join(folder, "highlights"), name[:-4] + ext),
-                              t - s["seconds_before"], length)
+                              start, length)
         except Exception:
             hl = ""
         rows.append({"time": mmss(t), "kind": m["kind"], "score": m["score"],
