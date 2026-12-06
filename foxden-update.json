@@ -1,21 +1,14 @@
 {
-  "version": "0.2.18.0",
+  "version": "0.2.18.1",
   "notes": [
-    "Cleaner, easier look: pages grouped in the sidebar with icons, bigger text and roomier panels",
-    "The OBS password box tucks away once you're connected",
-    "Long explanations and set-once settings now fold away behind small 'More' toggles",
-    "Nothing else changed: your themes and settings stay the same"
+    "The Auto Clipper is its own app in its own folder now: this page just opens it",
+    "Cleaner, easier look from 0.2.18.0 (grouped sidebar, bigger text, tidy top bar)"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/8e25ae60f8a619a7568568be9c290014c2905811/switcher.pyw",
-      "sha256": "3fd12471c78fbb349b5dd9a458755cfccfd85a8d20b5c0f905bff3a4bf959404"
-    },
-    {
-      "path": "foxden_clipper.py",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/ae82bad430714a8e3b90981495f963ed98ad3940/foxden_clipper.py",
-      "sha256": "bae66a1951ff326a71745a4a547ed8de62e2902099d090dd1a089991774caddc"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/e7979f75fe4b3ea854ecc1ea07ac4bf8e50c4cca/switcher.pyw",
+      "sha256": "39b534ce898ef51dd7e660cfdce10df3f4a29e5439de727042b7b7a3dc8e37dd"
     }
   ]
 }
