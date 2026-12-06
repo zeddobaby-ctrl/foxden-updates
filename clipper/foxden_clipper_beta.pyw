@@ -1794,9 +1794,34 @@ class ClipperPage(ctk.CTkFrame):
         return out
 
     def run_scan(self, path, s, stop):
+        base = s["out_dir"] or clipper.default_out_dir()
+        os.makedirs(base, exist_ok=True)
+        lock = os.path.join(base, ".scan_" + hashlib.sha1(os.path.normcase(os.path.abspath(path)).encode()).hexdigest()[:12]
+                            + ".lock")
+        try:
+            if time.time() - os.path.getmtime(lock) >= 7200:
+                os.remove(lock)          # left over from a crash long ago
+        except OSError:
+            pass
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:      # the same recording is being scanned right now: don't make duplicates
+            self.events.put(("scan", "end", "{} is already being scanned.".format(os.path.basename(path))))
+            self.events.put(("scanned", path))
+            return
+        except OSError:
+            pass
+        try:
+            self._run_scan(path, s, stop, base)
+        finally:
+            try:
+                os.remove(lock)
+            except OSError:
+                pass
+
+    def _run_scan(self, path, s, stop, base):
         ff = clipper.find_ffmpeg(s.get("ffmpeg", ""), HERE)
         size = clipper.probe(ff, path)
-        base = s["out_dir"] or clipper.default_out_dir()
         end_wall = os.path.getmtime(path)
         start_wall = end_wall - size[2]
         series = clipper.loudness_series(ff, path, 0, lambda p: self.events.put(("scan", "progress", p * 0.4)), stop)
