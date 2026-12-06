@@ -71,7 +71,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.18.1"
+VERSION = "0.2.18.2"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -5328,6 +5328,9 @@ class App(ctk.CTk):
         page = self.pages[name]
         page.tkraise()
         page.refresh()
+
+    def refresh_pages(self):
+        self.pages[self.current_page].refresh()
 
     def flash(self, text, color=GREEN, ms=5000):
         self.flash_label.configure(text=text, text_color=color)
