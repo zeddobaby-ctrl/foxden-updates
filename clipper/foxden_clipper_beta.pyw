@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -89,7 +89,7 @@ def _mix(c1, c2, t):
 
 def gradient_strip(parent, height=4, stops=SUNSET, bg=None):
     """A thin left-to-right sunset grade that redraws itself when the window resizes."""
-    canvas = tk.Canvas(parent, height=height, highlightthickness=0, bd=0, bg=bg or stops[0])
+    canvas = tk.Canvas(parent, width=1, height=height, highlightthickness=0, bd=0, bg=bg or stops[0])
 
     def draw(_event=None):
         width = max(canvas.winfo_width(), 2)
@@ -104,29 +104,61 @@ def gradient_strip(parent, height=4, stops=SUNSET, bg=None):
     return canvas
 
 
-def make_button(parent, text, command, kind="secondary", width=None, height=34, anchor="center"):
+def make_button(parent, text, command, kind="secondary", width=None, height=38, anchor="center"):
     styles = {
         "primary": (ACCENT, ACCENT_HOVER, ON_ACCENT),
         "secondary": (CARD2, PURPLE_SOFT, TEXT),
         "danger": ("#3a1518", "#5a1d22", "#ff8a8f"),
+        "link": ("transparent", CARD2, MUTED),
         "ghost": ("transparent", PURPLE_SOFT, TEXT),
         "purple": (PURPLE, PURPLE_HOVER, "#ffffff"),
     }
     fg, hover, text_color = styles[kind]
     kwargs = {"width": width} if width else {}
     return ctk.CTkButton(
-        parent, text=text, command=command, height=height, corner_radius=8,
+        parent, text=text, command=command, height=height, corner_radius=10,
         fg_color=fg, hover_color=hover, text_color=text_color, anchor=anchor,
-        font=ctk.CTkFont(size=13, weight="bold" if kind == "primary" else "normal"),
+        font=ctk.CTkFont(size=14 if height >= 34 else 13, weight="bold" if kind in ("primary", "purple") else "normal"),
         **kwargs,
     )
 
 
 def make_card(parent, **kwargs):
-    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=12, border_width=1, border_color=BORDER, **kwargs)
+    """A soft rounded panel. No outline: spacing and a lighter fill do the separating."""
+    return ctk.CTkFrame(parent, fg_color=CARD, corner_radius=16, border_width=0, **kwargs)
+
+
+def make_more(parent, text="More settings", open_=False):
+    """A 'More settings' fold: returns (button, body). The body starts hidden so pages stay short."""
+    holder = ctk.CTkFrame(parent, fg_color="transparent")
+    holder.pack(fill="x", padx=8, pady=(0, 8))   # kept off the card's rounded corners
+    body = ctk.CTkFrame(holder, fg_color="transparent")
+    state = {"open": open_}
+
+    def flip():
+        state["open"] = not state["open"]
+        button.configure(text=("\u25be  " if state["open"] else "\u25b8  ") + text)
+        if state["open"]:
+            body.pack(fill="x", after=button)
+        else:
+            body.pack_forget()
+
+    button = ctk.CTkButton(holder, text="\u25b8  " + text, command=flip, height=32, corner_radius=8,
+                           fg_color="transparent", hover_color=CARD2, text_color=LAVENDER, anchor="w",
+                           font=ctk.CTkFont(size=14, weight="bold"))
+    button.pack(anchor="w", padx=12, pady=(0, 4))
+    if open_:
+        state["open"] = False
+        flip()
+    return button, body
+
+
+LABEL_SIZES = {11: 12, 12: 13, 13: 14}   # a little bigger everywhere: easier to read at a glance
 
 
 def make_label(parent, text, size=13, bold=False, color=TEXT, **kwargs):
+    # bold text at the default size is a card title: make it stand out
+    size = 16 if (bold and size == 13) else LABEL_SIZES.get(size, size)
     return ctk.CTkLabel(
         parent, text=text, text_color=color, anchor=kwargs.pop("anchor", "w"),
         font=ctk.CTkFont(size=size, weight="bold" if bold else "normal"), **kwargs,
@@ -138,24 +170,25 @@ def make_entry(parent, variable=None, width=240, show=None, placeholder=""):
     if show:
         kwargs["show"] = show
     return ctk.CTkEntry(
-        parent, textvariable=variable, width=width, height=34, corner_radius=8,
-        fg_color=CARD2, border_color=BORDER, text_color=TEXT,
+        parent, textvariable=variable, width=width, height=38, corner_radius=10, border_width=1,
+        fg_color=CARD2, border_color=BORDER, text_color=TEXT, font=ctk.CTkFont(size=14),
         placeholder_text=placeholder, **kwargs,
     )
 
 
 def make_combo(parent, variable, values, width=240):
     return ctk.CTkComboBox(
-        parent, variable=variable, values=list(values) or [""], width=width, height=34,
-        corner_radius=8, fg_color=CARD2, border_color=BORDER, button_color=BORDER,
+        parent, variable=variable, values=list(values) or [""], width=width, height=38,
+        corner_radius=10, border_width=1, fg_color=CARD2, border_color=BORDER, button_color=BORDER,
+        font=ctk.CTkFont(size=14), dropdown_font=ctk.CTkFont(size=14),
         button_hover_color=PURPLE, text_color=TEXT, dropdown_fg_color=CARD2, dropdown_text_color=TEXT,
     )
 
 
 def page_header(parent, title, subtitle):
     box = ctk.CTkFrame(parent, fg_color="transparent")
-    make_label(box, title, size=24, bold=True).pack(anchor="w")
-    make_label(box, subtitle, size=13, color=MUTED).pack(anchor="w", pady=(2, 0))
+    make_label(box, title, size=28, bold=True).pack(anchor="w")
+    make_label(box, subtitle, size=14, color=MUTED, wraplength=780, justify="left").pack(anchor="w", pady=(4, 0))
     return box
 
 
@@ -1361,160 +1394,166 @@ class ClipperPage(ctk.CTkFrame):
 
         host = ctk.CTkScrollableFrame(self, fg_color=BG)
         host.pack(fill="both", expand=True)
-        page_header(host, "Auto Clipper", "Catches your best moments by itself while you stream, then scans the "
-                                          "recording afterwards. Nothing is ever posted; clips only go to a folder.").pack(
-            fill="x", padx=24, pady=(20, 10))
+        page_header(host, "Auto Clipper", "Catches your best moments while you stream. Nothing is ever posted: "
+                                          "clips only go to your clips folder.").pack(
+            fill="x", padx=32, pady=(28, 14))
         if clipper is None:
             card = make_card(host)
-            card.pack(fill="x", padx=24, pady=6)
+            card.pack(fill="x", padx=32, pady=8)
             make_label(card, "foxden_clipper.py is missing. Put it in the same folder as this app, then restart.",
-                       color=RED, wraplength=720, justify="left").pack(anchor="w", padx=14, pady=14)
+                       color=RED, wraplength=720, justify="left").pack(anchor="w", padx=20, pady=14)
             return
 
-        # -- status + big buttons
+        # -- status + big buttons: the one card you need while streaming
         c0 = make_card(host)
-        c0.pack(fill="x", padx=24, pady=6)
+        c0.pack(fill="x", padx=32, pady=8)
+        head = ctk.CTkFrame(c0, fg_color="transparent")
+        head.pack(fill="x", padx=20, pady=(18, 0))
+        self.state_dot = make_label(head, "\u25cf", size=20, color=MUTED)
+        self.state_dot.pack(side="left", padx=(0, 8))
+        self.state_lbl = make_label(head, "Auto clipping is off", size=20, bold=True)
+        self.state_lbl.pack(side="left")
+        self.mic_lbl = make_label(head, "", size=12, color=MUTED)
+        self.mic_lbl.pack(side="right")
         self.status_lbl = make_label(c0, "", size=12, color=MUTED, justify="left", wraplength=760)
-        self.status_lbl.pack(anchor="w", padx=14, pady=(12, 6))
+        self.status_lbl.pack(anchor="w", padx=20, pady=(6, 10))
         row = ctk.CTkFrame(c0, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=(2, 12))
-        self.start_btn = make_button(row, "Start auto clipping", self.toggle, kind="primary", width=190, height=42)
+        row.pack(fill="x", padx=20, pady=(0, 20))
+        self.start_btn = make_button(row, "Start auto clipping", self.toggle, kind="primary", width=210, height=46)
         self.start_btn.pack(side="left")
-        make_button(row, "Clip that!", self.clip_now, width=130, height=42).pack(side="left", padx=10)
-        make_button(row, "Open clips folder", self.open_folder, width=150, height=42).pack(side="left")
-        self.mic_lbl = make_label(row, "", size=12, color=MUTED)
-        self.mic_lbl.pack(side="left", padx=14)
+        make_button(row, "\u2702  Clip that!", self.clip_now, kind="purple", width=150, height=46).pack(side="left", padx=10)
+        make_button(row, "Open clips folder", self.open_folder, width=170, height=46).pack(side="left")
 
         # -- fully automatic
         ca = make_card(host)
-        ca.pack(fill="x", padx=24, pady=6)
-        make_label(ca, "Fully automatic", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        ca.pack(fill="x", padx=32, pady=8)
+        make_label(ca, "Hands-free mode", bold=True).pack(anchor="w", padx=20, pady=(18, 2))
+        make_label(ca, "Leave the app open. Closing the window only minimizes it.", size=12,
+                   color=MUTED).pack(anchor="w", padx=20, pady=(0, 8))
         self.auto_start_var = tk.BooleanVar(value=s["auto_start"])
         self.auto_record_var = tk.BooleanVar(value=s["auto_record"])
         self.auto_scan_var = tk.BooleanVar(value=s["auto_scan"])
-        for text, var in (("Start auto clipping by itself when OBS starts streaming, and stop when the stream ends",
-                           self.auto_start_var),
-                          ("Also record the stream in OBS (needed for long-form and for the scan afterwards)",
+        for text, var in (("Start clipping when I go live, stop when the stream ends", self.auto_start_var),
+                          ("Record the stream too (needed for long videos and the after-stream scan)",
                            self.auto_record_var),
-                          ("After the stream, scan new recordings by itself (never while you're live)",
-                           self.auto_scan_var)):
+                          ("Scan new recordings for highlights after the stream", self.auto_scan_var)):
             ctk.CTkSwitch(ca, text=text, variable=var, command=self.save, progress_color=ACCENT,
-                          text_color=TEXT).pack(anchor="w", padx=14, pady=3)
-        arow = ctk.CTkFrame(ca, fg_color="transparent")
-        arow.pack(fill="x", padx=14, pady=(6, 12))
-        make_button(arow, "Scan new recordings now", self.scan_new_now, width=200).pack(side="left")
-        make_label(arow, "Leave the app open: closing the window just minimizes it while it watches OBS. Keep Remember ticked.",
-                   color=MUTED, size=12).pack(side="left", padx=10)
+                          text_color=TEXT).pack(anchor="w", padx=20, pady=4)
+        make_button(ca, "Scan new recordings now", self.scan_new_now, width=210).pack(anchor="w", padx=20, pady=(10, 20))
 
         # -- triggers
         c1 = make_card(host)
-        c1.pack(fill="x", padx=24, pady=6)
-        make_label(c1, "What makes a clip", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        c1.pack(fill="x", padx=32, pady=8)
+        make_label(c1, "What makes a clip", bold=True).pack(anchor="w", padx=20, pady=(18, 2))
+        make_label(c1, "Your OBS 'Save Replay' hotkey or Stream Deck button always works too.", size=12,
+                   color=MUTED).pack(anchor="w", padx=20, pady=(0, 8))
         self.chat_var = tk.BooleanVar(value=s["enabled_chat"])
         self.audio_var = tk.BooleanVar(value=s["enabled_audio"])
         self.cmd_var = tk.BooleanVar(value=s["chat_command"])
         self.action_var = tk.BooleanVar(value=s["enabled_action"])
-        for text, var in (("Twitch chat suddenly gets busy or starts laughing (uses the Twitch name in Settings, read only)",
-                           self.chat_var),
-                          ("You suddenly get loud on your mic (yelling, laughing; a close call when the game just went bang)",
-                           self.audio_var),
-                          ("Game sound piles up: several big bangs close together (multi-kills, big fights)", self.action_var),
-                          ("A viewer types !clip in Twitch chat", self.cmd_var)):
+        for text, var in (("Chat gets hyped or starts laughing", self.chat_var),
+                          ("I get loud on the mic (yelling, laughing, close calls)", self.audio_var),
+                          ("Big fights in the game (several explosions close together)", self.action_var),
+                          ("A viewer types !clip in chat", self.cmd_var)):
             ctk.CTkCheckBox(c1, text=text, variable=var, fg_color=ACCENT, hover_color=ACCENT_HOVER,
-                            text_color=TEXT, command=self.save).pack(anchor="w", padx=14, pady=3)
-        make_label(c1, "Your own OBS 'Save Replay' hotkey or Stream Deck button also makes a clip.",
-                   size=12, color=MUTED).pack(anchor="w", padx=14, pady=(2, 4))
-        g = ctk.CTkFrame(c1, fg_color="transparent")
-        g.pack(fill="x", padx=14, pady=(4, 12))
+                            text_color=TEXT, command=self.save).pack(anchor="w", padx=20, pady=4)
+        ctk.CTkFrame(c1, fg_color="transparent", height=8).pack()
+        _b, tune = make_more(c1, "Fine-tune what it listens to")
+        g = ctk.CTkFrame(tune, fg_color="transparent")
+        g.pack(fill="x", padx=12, pady=(0, 16))
         self.sens_var = tk.StringVar(value=s["sensitivity"])
         self.mic_var = tk.StringVar(value=s["mic_input"] or "(first mic found)")
-        make_label(g, "Sensitivity", color=MUTED, size=12).grid(row=0, column=0, sticky="w", pady=3)
-        make_combo(g, self.sens_var, list(clipper.SENSITIVITY), width=160).grid(row=0, column=1, sticky="w", padx=10)
-        make_label(g, "Mic to watch", color=MUTED, size=12).grid(row=1, column=0, sticky="w", pady=3)
-        self.mic_combo = make_combo(g, self.mic_var, ["(first mic found)"], width=260)
-        self.mic_combo.grid(row=1, column=1, sticky="w", padx=10)
+        make_label(g, "How easily it clips", color=MUTED, size=12).grid(row=0, column=0, sticky="w", pady=4)
+        make_combo(g, self.sens_var, list(clipper.SENSITIVITY), width=160).grid(row=0, column=1, sticky="w", padx=12)
+        make_label(g, "Your mic", color=MUTED, size=12).grid(row=1, column=0, sticky="w", pady=4)
+        self.mic_combo = make_combo(g, self.mic_var, ["(first mic found)"], width=280)
+        self.mic_combo.grid(row=1, column=1, sticky="w", padx=12)
         self.game_var = tk.StringVar(value=s["game_input"] or "(first desktop audio found)")
-        make_label(g, "Game sound to watch", color=MUTED, size=12).grid(row=2, column=0, sticky="w", pady=3)
-        self.game_combo = make_combo(g, self.game_var, ["(first desktop audio found)"], width=260)
-        self.game_combo.grid(row=2, column=1, sticky="w", padx=10)
+        make_label(g, "Game sound", color=MUTED, size=12).grid(row=2, column=0, sticky="w", pady=4)
+        self.game_combo = make_combo(g, self.game_var, ["(first desktop audio found)"], width=280)
+        self.game_combo.grid(row=2, column=1, sticky="w", padx=12)
         self.game_lbl = make_label(g, "", color=MUTED, size=12)
         self.game_lbl.grid(row=2, column=2, sticky="w", padx=6)
         self.sens_var.trace_add("write", lambda *a: self.save())
         self.mic_var.trace_add("write", lambda *a: self.save())
         self.game_var.trace_add("write", lambda *a: self.save())
 
-        # -- clip shape
-        c2 = make_card(host)
-        c2.pack(fill="x", padx=24, pady=6)
-        make_label(c2, "Clip shape (1080 x 1920 vertical)", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
-        self.layout_var = tk.StringVar(value=s["layout"])
-        for name, hint in clipper.LAYOUTS.items():
-            ctk.CTkRadioButton(c2, text="{}: {}".format(name, hint), variable=self.layout_var, value=name,
-                               fg_color=ACCENT, text_color=TEXT, command=self.save).pack(anchor="w", padx=14, pady=3)
-        cam = ctk.CTkFrame(c2, fg_color="transparent")
-        cam.pack(fill="x", padx=14, pady=(6, 2))
-        make_label(cam, "Facecam box %", color=MUTED, size=12).pack(side="left")
-        self.cam_vars = []
-        for label, value in zip(("left", "top", "width", "height"), s["cam_rect"]):
-            var = tk.StringVar(value=str(round(float(value) * 100, 1)))
-            self.cam_vars.append(var)
-            make_label(cam, label, color=MUTED, size=11).pack(side="left", padx=(10, 2))
-            make_entry(cam, var, width=52).pack(side="left")
-        cam2 = ctk.CTkFrame(c2, fg_color="transparent")
-        cam2.pack(fill="x", padx=14, pady=(4, 2))
-        self.cam_src_var = tk.StringVar(value="")
-        self.cam_combo = make_combo(cam2, self.cam_src_var, [""], width=240)
-        self.cam_combo.pack(side="left")
-        make_button(cam2, "Read facecam box from OBS", self.read_cam, width=210).pack(side="left", padx=10)
-        make_label(cam2, "pick your camera source, it's read from the scene on air", color=MUTED,
-                   size=11).pack(side="left")
-        t = ctk.CTkFrame(c2, fg_color="transparent")
-        t.pack(fill="x", padx=14, pady=(8, 2))
-        self.before_var = tk.StringVar(value=str(s["seconds_before"]))
-        self.after_var = tk.StringVar(value=str(s["seconds_after"]))
-        self.cool_var = tk.StringVar(value=str(s["cooldown"]))
-        for label, var in (("Seconds before the moment", self.before_var), ("after", self.after_var),
-                           ("Min. seconds between auto clips", self.cool_var)):
-            make_label(t, label, color=MUTED, size=12).pack(side="left", padx=(0, 4))
-            make_entry(t, var, width=50).pack(side="left", padx=(0, 14))
-        f = ctk.CTkFrame(c2, fg_color="transparent")
-        f.pack(fill="x", padx=14, pady=(8, 12))
-        self.out_var = tk.StringVar(value=s["out_dir"] or clipper.default_out_dir())
-        make_label(f, "Clips folder", color=MUTED, size=12).pack(side="left", padx=(0, 6))
-        make_entry(f, self.out_var, width=420).pack(side="left")
-        make_button(f, "Browse", self.pick_folder, width=80).pack(side="left", padx=8)
-        make_button(f, "Save", self.save_clicked, width=70).pack(side="left")
-
         # -- old recordings
         c3 = make_card(host)
-        c3.pack(fill="x", padx=24, pady=6)
-        make_label(c3, "Clip a recording by hand", bold=True).pack(anchor="w", padx=14, pady=(12, 2))
-        make_label(c3, "Pick a stream recording (mp4, mkv, flv). Its best moments (sound, action, and anything chat or "
-                       "the mic flagged live) become vertical shorts, horizontal highlights and long-form pieces, "
-                       "with a moments.csv list. A 3-hour stream takes a few minutes.",
-                   color=MUTED, size=12, wraplength=760, justify="left").pack(anchor="w", padx=14)
+        c3.pack(fill="x", padx=32, pady=8)
+        make_label(c3, "Find highlights in a recording", bold=True).pack(anchor="w", padx=20, pady=(18, 2))
+        make_label(c3, "Pick a stream recording. You get vertical shorts, wide highlights and long-form pieces. "
+                       "A 3-hour stream takes a few minutes.",
+                   color=MUTED, size=12, wraplength=760, justify="left").pack(anchor="w", padx=20)
         r3 = ctk.CTkFrame(c3, fg_color="transparent")
-        r3.pack(fill="x", padx=14, pady=(8, 4))
+        r3.pack(fill="x", padx=20, pady=(10, 4))
         self.rec_var = tk.StringVar(value="")
         self.count_var = tk.StringVar(value=str(s["scan_count"]))
-        make_entry(r3, self.rec_var, width=420, placeholder="D:\\Videos\\2026-12-01 20-00-00.mkv").pack(side="left")
-        make_button(r3, "Browse", self.pick_recording, width=80).pack(side="left", padx=8)
-        make_label(r3, "Clips", color=MUTED, size=12).pack(side="left", padx=(6, 4))
-        make_entry(r3, self.count_var, width=44).pack(side="left")
-        self.scan_btn = make_button(r3, "Find highlights", self.scan, kind="primary", width=140)
+        make_entry(r3, self.rec_var, width=400, placeholder="D:\\Videos\\2026-12-01 20-00-00.mkv").pack(side="left")
+        make_button(r3, "Browse", self.pick_recording, width=90).pack(side="left", padx=8)
+        make_label(r3, "How many", color=MUTED, size=12).pack(side="left", padx=(6, 6))
+        make_entry(r3, self.count_var, width=50).pack(side="left")
+        self.scan_btn = make_button(r3, "Find highlights", self.scan, kind="primary", width=150)
         self.scan_btn.pack(side="left", padx=10)
-        self.scan_bar = ctk.CTkProgressBar(c3, progress_color=ACCENT, width=560)
+        self.scan_bar = ctk.CTkProgressBar(c3, progress_color=ACCENT, fg_color=CARD2, height=8, width=560)
         self.scan_bar.set(0)
-        self.scan_bar.pack(anchor="w", padx=14, pady=(6, 2))
+        self.scan_bar.pack(anchor="w", padx=20, pady=(8, 4))
         self.scan_lbl = make_label(c3, "", color=MUTED, size=12, wraplength=760, justify="left")
-        self.scan_lbl.pack(anchor="w", padx=14, pady=(0, 12))
+        self.scan_lbl.pack(anchor="w", padx=20, pady=(0, 18))
 
         # -- clips made
         c4 = make_card(host)
-        c4.pack(fill="x", padx=24, pady=(6, 20))
-        make_label(c4, "Clips made this session", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        c4.pack(fill="x", padx=32, pady=8)
+        make_label(c4, "Clips made this session", bold=True).pack(anchor="w", padx=20, pady=(18, 6))
         self.list_box = ctk.CTkFrame(c4, fg_color="transparent")
-        self.list_box.pack(fill="x", padx=14, pady=(0, 12))
+        self.list_box.pack(fill="x", padx=20, pady=(0, 18))
+
+        # -- clip shape, facecam, timing, folder: set once, then forget, so it's folded away
+        c2 = make_card(host)
+        c2.pack(fill="x", padx=32, pady=(8, 28))
+        make_label(c2, "Clip settings", bold=True).pack(anchor="w", padx=20, pady=(18, 2))
+        make_label(c2, "Shape, facecam, clip length and where clips are saved. Set once and forget.", size=12,
+                   color=MUTED).pack(anchor="w", padx=20, pady=(0, 8))
+        _b, more = make_more(c2, "Show clip settings")
+        make_label(more, "Vertical shape (1080 x 1920)", size=14, bold=True, color=LAVENDER).pack(anchor="w", padx=12, pady=(0, 4))
+        self.layout_var = tk.StringVar(value=s["layout"])
+        for name, hint in clipper.LAYOUTS.items():
+            ctk.CTkRadioButton(more, text="{}: {}".format(name, hint), variable=self.layout_var, value=name,
+                               fg_color=ACCENT, text_color=TEXT, command=self.save).pack(anchor="w", padx=12, pady=4)
+        make_label(more, "Facecam box (percent of the screen)", size=14, bold=True,
+                   color=LAVENDER).pack(anchor="w", padx=12, pady=(14, 4))
+        cam2 = ctk.CTkFrame(more, fg_color="transparent")
+        cam2.pack(fill="x", padx=12, pady=(0, 6))
+        self.cam_src_var = tk.StringVar(value="")
+        self.cam_combo = make_combo(cam2, self.cam_src_var, [""], width=240)
+        self.cam_combo.pack(side="left")
+        make_button(cam2, "Read it from OBS", self.read_cam, width=160).pack(side="left", padx=10)
+        make_label(cam2, "pick your camera, then click", color=MUTED, size=12).pack(side="left")
+        cam = ctk.CTkFrame(more, fg_color="transparent")
+        cam.pack(fill="x", padx=12, pady=(0, 2))
+        self.cam_vars = []
+        for label, value in zip(("Left", "Top", "Width", "Height"), s["cam_rect"]):
+            var = tk.StringVar(value=str(round(float(value) * 100, 1)))
+            self.cam_vars.append(var)
+            make_label(cam, label, color=MUTED, size=12).pack(side="left", padx=(0, 6))
+            make_entry(cam, var, width=60).pack(side="left", padx=(0, 14))
+        make_label(more, "Clip length", size=14, bold=True, color=LAVENDER).pack(anchor="w", padx=12, pady=(14, 4))
+        t = ctk.CTkFrame(more, fg_color="transparent")
+        t.pack(fill="x", padx=12, pady=(0, 2))
+        self.before_var = tk.StringVar(value=str(s["seconds_before"]))
+        self.after_var = tk.StringVar(value=str(s["seconds_after"]))
+        self.cool_var = tk.StringVar(value=str(s["cooldown"]))
+        for label, var in (("Seconds before", self.before_var), ("Seconds after", self.after_var),
+                           ("Gap between clips", self.cool_var)):
+            make_label(t, label, color=MUTED, size=12).pack(side="left", padx=(0, 6))
+            make_entry(t, var, width=56).pack(side="left", padx=(0, 18))
+        make_label(more, "Clips folder", size=14, bold=True, color=LAVENDER).pack(anchor="w", padx=12, pady=(14, 4))
+        f = ctk.CTkFrame(more, fg_color="transparent")
+        f.pack(fill="x", padx=12, pady=(0, 18))
+        self.out_var = tk.StringVar(value=s["out_dir"] or clipper.default_out_dir())
+        make_entry(f, self.out_var, width=420).pack(side="left")
+        make_button(f, "Browse", self.pick_folder, width=90).pack(side="left", padx=8)
+        make_button(f, "Save", self.save_clicked, kind="primary", width=80).pack(side="left")
         self.draw_list()
         self.update_status()
         self.after(200, self.poll)
@@ -1593,7 +1632,7 @@ class ClipperPage(ctk.CTkFrame):
             lines.append("ffmpeg is not installed, so clips can't be cut yet. It's free: open PowerShell and run  "
                          "winget install Gyan.FFmpeg  then restart this app.")
         if not self.app.session.connected:
-            lines.append("Connect to OBS (top right) to clip live. 'Clip an old recording' works without OBS.")
+            lines.append("Connect to OBS (top right) to clip live. Finding highlights in a recording works without OBS.")
         if self.running:
             parts = ["Auto clipping is ON."]
             if self.s["enabled_chat"] or self.s["chat_command"]:
@@ -1612,7 +1651,17 @@ class ClipperPage(ctk.CTkFrame):
                 lines.append("Ready. Auto clipping starts by itself when you go live. Clips go to: " + self.out_dir())
             else:
                 lines.append("Ready. Click Start auto clipping when you go live. Clips go to: " + self.out_dir())
-        self.status_lbl.configure(text="\n".join(lines), text_color=AMBER if not ff else (GREEN if self.running else MUTED))
+        self.status_lbl.configure(text="\n".join(lines), text_color=AMBER if not ff else MUTED)
+        if self.running:
+            state, color = "Auto clipping is on", GREEN
+        elif self.scanning:
+            state, color = "Scanning a recording", PURPLE
+        elif not ff:
+            state, color = "Needs ffmpeg", AMBER
+        else:
+            state, color = "Auto clipping is off", MUTED
+        self.state_lbl.configure(text=state)
+        self.state_dot.configure(text_color=color)
         self.start_btn.configure(text="Stop auto clipping" if self.running else "Start auto clipping")
 
     def game_name_input(self):
@@ -2244,15 +2293,15 @@ class ClipperSettingsPage(ctk.CTkFrame):
         host = ctk.CTkScrollableFrame(self, fg_color=BG)
         host.pack(fill="both", expand=True)
         page_header(host, "Settings", "Where OBS lives, your Twitch name, and updates.").pack(
-            fill="x", padx=24, pady=(20, 10))
+            fill="x", padx=32, pady=(28, 14))
 
         c = make_card(host)
-        c.pack(fill="x", padx=24, pady=6)
-        make_label(c, "OBS and Twitch", bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+        c.pack(fill="x", padx=32, pady=8)
+        make_label(c, "OBS and Twitch", bold=True).pack(anchor="w", padx=20, pady=(18, 6))
         make_label(c, "In OBS: Tools > WebSocket Server Settings > tick Enable. The password is typed at the top.",
-                   color=MUTED, size=12).pack(anchor="w", padx=14)
+                   color=MUTED, size=12).pack(anchor="w", padx=20)
         g = ctk.CTkFrame(c, fg_color="transparent")
-        g.pack(fill="x", padx=14, pady=(8, 12))
+        g.pack(fill="x", padx=20, pady=(10, 18))
         self.host_var = tk.StringVar(value=str(app.cfg["obs"]["host"]))
         self.port_var = tk.StringVar(value=str(app.cfg["obs"]["port"]))
         self.twitch_var = tk.StringVar(value=app.cfg["settings"].get("twitch_name", ""))
@@ -2263,21 +2312,21 @@ class ClipperSettingsPage(ctk.CTkFrame):
         make_button(g, "Save", self.save, kind="primary", width=90).grid(row=3, column=1, sticky="w", padx=10, pady=6)
 
         u = make_card(host)
-        u.pack(fill="x", padx=24, pady=6)
+        u.pack(fill="x", padx=32, pady=8)
         make_label(u, "Updates ({} channel)".format("beta" if CHANNEL == "beta" else "full release"),
-                   bold=True).pack(anchor="w", padx=14, pady=(12, 4))
+                   bold=True).pack(anchor="w", padx=20, pady=(18, 6))
         make_label(u, "This is v{}. {}".format(APP_VERSION, "Beta gets new features first and may have bugs. The full "
                                                "release only gets them once they've been tested."
                                                if CHANNEL == "beta" else "Updates arrive after they've been tested "
                                                "in the beta."), color=MUTED, size=12, wraplength=740,
-                   justify="left").pack(anchor="w", padx=14)
+                   justify="left").pack(anchor="w", padx=20)
         row = ctk.CTkFrame(u, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=(8, 4))
+        row.pack(fill="x", padx=20, pady=(8, 4))
         self.check_btn = make_button(row, "Check for updates", self.check_updates, width=160)
         self.check_btn.pack(side="left")
         self.install_btn = make_button(row, "Install update", self.install_update, kind="primary", width=150)
         self.upd_status = make_label(u, "", color=MUTED, size=12, wraplength=740, justify="left")
-        self.upd_status.pack(anchor="w", padx=14, pady=(2, 12))
+        self.upd_status.pack(anchor="w", padx=20, pady=(4, 18))
 
     def refresh(self):
         pass
@@ -2413,6 +2462,9 @@ class ClipperApp(ctk.CTk):
     def __init__(self, cfg):
         super().__init__()
         ctk.set_appearance_mode("dark")
+        ctk.ThemeManager.theme["CTkFont"]["size"] = 14          # easier to read
+        ctk.ThemeManager.theme["CTkScrollbar"]["button_color"] = [BORDER, BORDER]
+        ctk.ThemeManager.theme["CTkScrollbar"]["button_hover_color"] = [PURPLE, PURPLE]
         self.cfg = cfg
         self.session = Session(cfg)
         self.flash_job = None
@@ -2445,49 +2497,89 @@ class ClipperApp(ctk.CTk):
             self.after(600, lambda: self.connect_clicked(quiet=True))
 
     def build_topbar(self):
-        bar = ctk.CTkFrame(self, fg_color=SIDEBAR, height=60, corner_radius=0)
-        bar.grid(row=0, column=0, columnspan=2, sticky="ew")
+        # the sidebar runs full height on the left; this bar sits over the page only
+        bar = ctk.CTkFrame(self, fg_color=BG, height=64, corner_radius=0)
+        bar.grid(row=0, column=1, sticky="ew")
         bar.grid_propagate(False)
-        make_label(bar, "FoxDen", size=20, bold=True, color=ACCENT).pack(side="left", padx=(20, 4))
-        make_label(bar, "Auto Clipper" + (" Beta" if CHANNEL == "beta" else ""), size=20, bold=True, color=LAVENDER).pack(side="left")
-        self.status_chip = ctk.CTkLabel(bar, text="Not connected", text_color=MUTED, fg_color=CARD2, corner_radius=14,
-                                        font=ctk.CTkFont(size=12, weight="bold"), width=150, height=28)
-        self.status_chip.pack(side="left", padx=24)
-        self.flash_label = make_label(bar, "", size=12, color=GREEN)
-        self.flash_label.pack(side="left")
-        self.connect_button = make_button(bar, "Connect", self.connect_clicked, kind="primary", width=100)
-        self.connect_button.pack(side="right", padx=(8, 20))
+        self.flash_label = make_label(bar, "", size=13, color=GREEN)
+        self.flash_label.pack(side="left", padx=(32, 0))
+
+        # connection: one tidy pill on the right. The password box only shows while you're not connected.
+        pill = ctk.CTkFrame(bar, fg_color=CARD, corner_radius=14)
+        pill.pack(side="right", padx=(0, 20), pady=10)
+        self.status_dot = make_label(pill, "\u25cf", size=14, color=MUTED)
+        self.status_dot.pack(side="left", padx=(14, 6))
+        self.status_chip = ctk.CTkLabel(pill, text="OBS not connected", text_color=TEXT, anchor="w",
+                                        font=ctk.CTkFont(size=13, weight="bold"))
+        self.status_chip.pack(side="left", padx=(0, 12))
+        self.login_box = ctk.CTkFrame(pill, fg_color="transparent")
+        self.login_box.pack(side="left")
         self.remember_var = tk.BooleanVar(value=bool(self.cfg["settings"].get("remember_password", True)))
-        ctk.CTkCheckBox(bar, text="Remember", variable=self.remember_var, width=20, checkbox_width=18,
+        make_label(self.login_box, "Password", size=12, color=MUTED).pack(side="left", padx=(0, 6))
+        make_entry(self.login_box, self.password_var, width=170, show="*",
+                   placeholder="OBS password").pack(side="left", pady=6)
+        ctk.CTkCheckBox(self.login_box, text="Remember", variable=self.remember_var, width=20, checkbox_width=18,
                         checkbox_height=18, fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=MUTED,
-                        command=self.remember_toggled).pack(side="right", padx=(0, 10))
-        make_entry(bar, self.password_var, width=170, show="*").pack(side="right")
-        make_label(bar, "OBS password", size=12, color=MUTED).pack(side="right", padx=(0, 8))
+                        command=self.remember_toggled).pack(side="left", padx=(10, 0))
+        self.connect_button = make_button(pill, "Connect", self.connect_clicked, kind="primary", width=110, height=36)
+        self.connect_button.pack(side="left", padx=(12, 6), pady=6)
         # sunset grade along the bottom edge, drawn last so it sits on top
-        gradient_strip(bar, height=3).place(relx=0, rely=1, relwidth=1, anchor="sw")
+        gradient_strip(bar, height=2).place(relx=0, rely=1, relwidth=1, anchor="sw")
 
     def build_sidebar(self):
-        side = ctk.CTkFrame(self, fg_color=SIDEBAR, width=170, corner_radius=0)
-        side.grid(row=1, column=0, sticky="ns")
+        side = ctk.CTkFrame(self, fg_color=SIDEBAR, width=220, corner_radius=0)
+        side.grid(row=0, column=0, rowspan=2, sticky="ns")
         side.grid_propagate(False)
+        side.pack_propagate(False)
+        brand = ctk.CTkFrame(side, fg_color="transparent")
+        brand.pack(fill="x", padx=22, pady=(20, 6))
+        make_label(brand, "FoxDen", size=24, bold=True, color=ACCENT).pack(anchor="w")
+        make_label(brand, "Auto Clipper" + (" Beta" if CHANNEL == "beta" else "") + "", size=14, bold=True, color=LAVENDER).pack(anchor="w")
+        gradient_strip(side, height=3, bg=SIDEBAR).pack(fill="x", padx=22, pady=(8, 6))
         self.nav_buttons = {}
-        for name in ("Auto Clipper", "Settings"):
-            b = ctk.CTkButton(side, text=name, anchor="w", height=42, corner_radius=8, fg_color="transparent",
-                              hover_color=PURPLE_SOFT, text_color=TEXT, font=ctk.CTkFont(size=14),
-                              command=lambda n=name: self.show_page(n))
-            b.pack(fill="x", padx=12, pady=(14 if name == "Auto Clipper" else 2, 2))
-            self.nav_buttons[name] = b
-        make_label(side, "v{}{}".format(APP_VERSION, " beta" if CHANNEL == "beta" else ""), size=11,
-                   color=MUTED).pack(side="bottom", pady=(0, 12), padx=16)
-        make_button(side, "Quit", self.quit_app, kind="danger", height=34).pack(side="bottom", fill="x", padx=12,
-                                                                                 pady=(0, 6))
+        self.nav_marks = {}
+
+        def nav_item(parent, name, icon):
+            row = ctk.CTkFrame(parent, fg_color="transparent")
+            row.pack(fill="x", padx=(0, 12), pady=1)
+            mark = ctk.CTkFrame(row, width=4, height=24, corner_radius=2, fg_color=SIDEBAR)
+            mark.pack(side="left", padx=(0, 8))
+            button = ctk.CTkButton(
+                row, text="{}   {}".format(icon, name), anchor="w", height=40, corner_radius=10,
+                fg_color="transparent", hover_color=PURPLE_SOFT, text_color=MUTED, font=ctk.CTkFont(size=14),
+                command=lambda n=name: self.show_page(n))
+            button.pack(side="left", fill="x", expand=True)
+            self.nav_buttons[name] = button
+            self.nav_marks[name] = mark
+
+        for group, items in (
+            ("", (("Auto Clipper", "\u2702"),)),
+        ):
+            if group:
+                make_label(side, group, size=11, bold=True, color="#7d6c96").pack(anchor="w", padx=24, pady=(14, 4))
+            for name, icon in items:
+                nav_item(side, name, icon)
+        foot = ctk.CTkFrame(side, fg_color="transparent")
+        foot.pack(side="bottom", fill="x", pady=(0, 14))
+        nav_item(foot, *("Settings", "\u2699"))
+        low = ctk.CTkFrame(foot, fg_color="transparent")
+        low.pack(fill="x", padx=(12, 12), pady=(8, 0))
+        make_label(low, "v{}{}".format(APP_VERSION, " beta" if CHANNEL == "beta" else ""), size=11, color="#7d6c96").pack(side="left", padx=(12, 0))
+        ctk.CTkButton(low, text="Quit", command=self.quit_app, width=40, height=28, corner_radius=8,
+                      fg_color="transparent", hover_color="#3a1518", text_color="#ff8a8f",
+                      font=ctk.CTkFont(size=12)).pack(side="right")
 
     def show_page(self, name):
-        for key, b in self.nav_buttons.items():
-            b.configure(fg_color=PURPLE_SOFT if key == name else "transparent",
-                        text_color=ACCENT if key == name else TEXT)
-        self.pages[name].tkraise()
-        self.pages[name].refresh()
+        self.current_page = name
+        for key, button in self.nav_buttons.items():
+            active = key == name
+            button.configure(fg_color=PURPLE_SOFT if active else "transparent",
+                             text_color=TEXT if active else MUTED,
+                             font=ctk.CTkFont(size=14, weight="bold" if active else "normal"))
+            self.nav_marks[key].configure(fg_color=ACCENT if active else SIDEBAR)
+        page = self.pages[name]
+        page.tkraise()
+        page.refresh()
 
     def flash(self, text, color=GREEN, ms=5000):
         self.flash_label.configure(text=text[:90], text_color=color)
@@ -2517,13 +2609,22 @@ class ClipperApp(ctk.CTk):
     def update_status_chip(self):
         s = self.session
         if s.connected:
-            self.status_chip.configure(text=("Connected  |  " + (s.active_scene or "-"))[:28], text_color=GREEN)
-            self.connect_button.configure(text="Reconnect")
+            text, color, button = "OBS connected  \u00b7  {}".format(s.active_scene or "-"), GREEN, "Reconnect"
         elif s.reconnecting:
-            self.status_chip.configure(text="Reconnecting...", text_color=AMBER)
+            text, color, button = "Reconnecting to OBS...", AMBER, "Connect"
         else:
-            self.status_chip.configure(text="Not connected", text_color=MUTED)
-            self.connect_button.configure(text="Connect")
+            text, color, button = "OBS not connected", MUTED, "Connect"
+        self.status_chip.configure(text=text if len(text) <= 40 else text[:39] + "\u2026")
+        self.status_dot.configure(text_color=color)
+        self.connect_button.configure(text=button)
+        if s.connected:
+            self.login_box.pack_forget()
+            self.connect_button.configure(fg_color="transparent", hover_color=PURPLE_SOFT, text_color=MUTED,
+                                          font=ctk.CTkFont(size=13), width=90)
+        else:
+            self.login_box.pack(side="left", before=self.connect_button)
+            self.connect_button.configure(fg_color=ACCENT, hover_color=ACCENT_HOVER, text_color=ON_ACCENT,
+                                          font=ctk.CTkFont(size=14, weight="bold"), width=110)
 
     def connect_clicked(self, quiet=False):
         if obs is None:
