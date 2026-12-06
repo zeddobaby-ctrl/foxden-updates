@@ -24,7 +24,8 @@ Without a window (for scheduled runs): `pythonw foxden_edit_builder.pyw --auto [
 - **Shorts (9:16, about 30 s):** the 5 best hits. Kills rank first, then big fights, explosions and close calls. Deaths ("last stand") rank low, and talking ("loud moment") is never used. It cuts 4.5 s before each hit and 2.5 s after it, then puts the strongest hit first and builds up from there. No captions.
 - **Long (16:9, about 15 min):** the best long-form stretches, in the order they happened.
 - **Live clips** are used only when you or chat asked for them (manual / Clip that / OBS hotkey / chat clip).
-- **Never use a clip:** add its file name on its own line in `D:\FoxDen Clips\_resolve\skip.txt` (for example a bot or AAA kill). Rows the Clipper marks `target = bot` are skipped too.
+- **Player kills first:** with Clipper 1.1.0+, rows with `target = player` (kill feed confirmed) rank above everything else, and `target = ai or assist` (AAA, howitzer, pillbox, assists) is never used.
+- **Never use a clip:** add its file name on its own line in `D:\FoxDen Clips\_resolve\skip.txt`.
 - Works with Clipper 1.0.x (hit at 30 s) and 1.1.0+ (`peak in clip` column).
 
 ## Output
