@@ -701,14 +701,15 @@ class ScreenWatcher:
                     formats = [f.lower() for f in (getattr(client.get_version(), "supported_image_formats", None)
                                                    or ["bmp"])]
                     if "bmp" not in formats:
-                        self.on_state(time.monotonic(), "unsupported", 0.0)
+                        self.on_state(time.monotonic(), "unsupported", 0.0, False)
                         return
                 resp = client.get_current_program_scene()
                 scene = getattr(resp, "current_program_scene_name", None) or getattr(resp, "scene_name", "")
                 shot = client.get_source_screenshot(scene, "bmp", 960, 540, -1)
                 data = base64.b64decode(shot.image_data.split(",", 1)[-1])
                 state, pct = screen_state(data)
-                self.on_state(time.monotonic(), state, pct)
+                player = state == "game" and feed_state(data)
+                self.on_state(time.monotonic(), state, pct, player)
             except Exception:
                 try:
                     if client is not None:
@@ -1053,7 +1054,7 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
              "ametadata=print:key=lavfi.astats.Overall.Peak_level:file=bass.txt[o2];"
              "[a3]highpass=f=300,lowpass=f=3000,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
              "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=voice.txt[o3];"
-             "[1:v]scale=1920:1080,format=yuv420p,split=3[v1][v2][v3];"
+             "[1:v]scale=1920:1080,format=yuv420p,split=4[v1][v2][v3][v4];"
              "[v1]scale=96:54,format=gray,tblend=all_mode=difference,split[m1][m2];"
              "[m1]signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=motion.txt[o4];"
              "[m2]lut=y='if(gt(val,16),255,0)',signalstats,"
@@ -1069,19 +1070,19 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
              # row is covered in the middle band, and on either side of it (wide red = scoreboard, not a kill)
              "[v3]crop={kw}:{kh}:{kx}:{ky},scale={kw2}:{kh2},format=gbrp,"
              "geq=g='{red}':b='{red}':r='{red}',format=gray,"
-             "avgblur=sizeX=10:sizeY=1,lut=y='if(gt(val,76),255,0)',split=3[k1][k2][k3];"
+             "avgblur=sizeX=10:sizeY=1,lut=y='if(gt(val,65),255,0)',split=3[k1][k2][k3];"
              "[k1]crop={cw}:{kh2}:{cx}:0,scale=1:{kh2}:flags=area,signalstats,"
              "metadata=print:key=lavfi.signalstats.YMAX:file=kill.txt[o7];"
              "[k2]crop={fw}:{kh2}:0:0,scale=1:{kh2}:flags=area,signalstats,"
              "metadata=print:key=lavfi.signalstats.YMAX:file=kill_l.txt[o8];"
              "[k3]crop={fw}:{kh2}:{rx}:0,scale=1:{kh2}:flags=area,signalstats,"
-             "metadata=print:key=lavfi.signalstats.YMAX:file=kill_r.txt[o9]").format(
+             "metadata=print:key=lavfi.signalstats.YMAX:file=kill_r.txt[o9];" + _feed_graph()).format(
                  tr=track, tw=TRAY_BOX[2], th=TRAY_BOX[3], tx=TRAY_BOX[0], ty=TRAY_BOX[1],
                  kw=KILL_BOX[2], kh=KILL_BOX[3], kx=KILL_BOX[0], ky=KILL_BOX[1],
                  kw2=KILL_BOX[2] // 2, kh2=KILL_BOX[3] // 2, red=RED_TEXT_EXPR,
                  cw=KILL_MID[1] // 2, cx=KILL_MID[0] // 2, fw=KILL_SIDE // 2, rx=(KILL_BOX[2] - KILL_SIDE) // 2)
     cmd = [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
-           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 10)), []) + ["-f", "null", "-"]
+           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 14)), []) + ["-f", "null", "-"]
     extra = {} if os.name == "nt" else {"preexec_fn": _nice}
     try:
         proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1107,6 +1108,7 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
                 for k, key in (("avg", "YAVG"), ("low", "YLOW"), ("high", "YHIGH"))]
         kill = _read_meta(os.path.join(work, "kill.txt"), "YMAX")
         side = [_read_meta(os.path.join(work, "kill_%s.txt" % k), "YMAX") for k in ("l", "r")]
+        feed = {k: _read_meta(os.path.join(work, "feed_%s.txt" % k), "YMAX") for k in ("g0", "r0", "g1", "r1")}
     finally:
         shutil.rmtree(work, ignore_errors=True)
     if not full and (stop is None or not stop.is_set()):
@@ -1129,7 +1131,35 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
             "voice": [voice[i][1] for i in range(n)], "motion": mot,
             "spread": [v / 2.55 for v in carry(spread)], "has_motion": bool(motion),
             "menu": [v >= 0.5 for v in carry(menu_kf)] if menu_kf else [False] * n,
-            "kill": _kill_series(carry, kill, side) if kill else [0.0] * n}
+            "kill": _kill_series(carry, kill, side) if kill else [0.0] * n,
+            "feed": _feed_series(carry, feed, n)}
+
+
+def _feed_graph():
+    """ffmpeg graph part: per feed box, how much of its best row is gold runs and red runs (outputs o10-o13)."""
+    parts, k = ["[v4]split=2[f0][f1];"], 10
+    for b, (x, y, w, h) in enumerate(FEED_BOXES):
+        parts.append("[f{b}]crop={w}:{h}:{x}:{y},format=gbrp,split=2[fg{b}][fr{b}];".format(b=b, w=w, h=h, x=x, y=y))
+        for c, expr in (("g", GOLD_TEXT_EXPR), ("r", RED_TEXT_EXPR)):
+            parts.append("[f{c}{b}]geq=g='{e}':b='{e}':r='{e}',format=gray,avgblur=sizeX=6:sizeY=1,"
+                         "lut=y='if(gt(val,65),255,0)',scale=1:{h}:flags=area,signalstats,"
+                         "metadata=print:key=lavfi.signalstats.YMAX:file=feed_{c}{b}.txt[o{k}];".format(
+                             c=c, b=b, e=expr.replace("{", "{{").replace("}", "}}"), h=h, k=k))
+            k += 1
+    return "".join(parts).rstrip(";").replace("{", "{{").replace("}", "}}")
+
+
+def feed_player(gold0, red0, gold1, red1):
+    """True when a kill feed box shows your gold name and a red (enemy player) name."""
+    return (gold0 >= FEED_GOLD_PCT and red0 >= FEED_RED_PCT) or (gold1 >= FEED_GOLD_PCT and red1 >= FEED_RED_PCT)
+
+
+def _feed_series(carry, feed, n):
+    if not all(feed.values()):
+        return [False] * n
+    c = {k: carry(v) for k, v in feed.items()}
+    return [feed_player(c["g0"][i] / 2.55, c["r0"][i] / 2.55, c["g1"][i] / 2.55, c["r1"][i] / 2.55)
+            for i in range(n)]
 
 
 def kill_value(mid, left, right):
@@ -1151,8 +1181,16 @@ TRAY_BOX = (1790, 1030, 110, 30)     # right of the social icons in every menu; 
 KILL_BOX = (760, 50, 400, 260)       # where the kill line can show
 KILL_MID = (110, 180)                # x offset and width (inside KILL_BOX) of the middle band the words fill
 KILL_SIDE = 80                       # width of the band at each side of KILL_BOX that must stay clear
-RED_TEXT_EXPR = ("if(gt(r(X,Y),165)*gt(g(X,Y),55)*lt(g(X,Y),125)*gt(b(X,Y),55)*lt(b(X,Y),130)"
-                 "*gt(r(X,Y)-g(X,Y),65)*lt(abs(g(X,Y)-b(X,Y)),35),255,0)")
+RED_TEXT_EXPR = ("if(gt(r(X,Y),145)*gt(r(X,Y)-g(X,Y),50)*gt(r(X,Y)-b(X,Y),40)"
+                 "*lt(abs(g(X,Y)-b(X,Y)),40),255,0)")
+# The kill feed (battle log): 'ZeddoDab (IS-2)' in gold, then the victim in red. A player victim always gets a
+# line here; that is how a kill on a player is told apart from an AI target. Tank HUD: right side above the
+# minimap; plane HUD: bottom right.
+FEED_BOXES = ((1380, 700, 526, 36), (1380, 996, 526, 50))
+GOLD_TEXT_EXPR = ("if(gt(r(X,Y),150)*gt(g(X,Y),125)*lt(b(X,Y),150)*gt(r(X,Y)-b(X,Y),45)"
+                  "*gt(r(X,Y)-g(X,Y),4)*lt(r(X,Y)-g(X,Y),50),255,0)")
+FEED_GOLD_PCT = 6.0                  # % of the best row covered by gold name runs
+FEED_RED_PCT = 10.0                  # ...and by red name runs
 KILL_TEXT_PCT = 70.0                 # % of the best row of the middle band covered by red words
 KILL_SIDE_MAX = 25.0                 # more than this in a side band = a wide red bar (scoreboard), not words
 
@@ -1163,7 +1201,11 @@ def is_menu_panel(avg, low, high):
 
 
 def is_red_text(r, g, b):
-    return r > 165 and 55 < g < 125 and 55 < b < 130 and r - g > 65 and abs(g - b) < 35
+    return r > 145 and r - g > 50 and r - b > 40 and abs(g - b) < 40
+
+
+def is_gold_text(r, g, b):
+    return r > 150 and g > 125 and b < 150 and r - b > 45 and 4 < r - g < 50
 
 
 def read_bmp(data):
@@ -1211,11 +1253,37 @@ def screen_state(bmp):
                 run += row[i + 10]
             if i - 11 >= 0:
                 run -= row[i - 11]
-            runs.append(1 if run * 255 > 76 * 21 else 0)
+            runs.append(1 if run * 255 > 65 * 21 else 0)
         best["mid"] = max(best["mid"], 100.0 * sum(runs[mx:mx + mw]) / mw)
         best["l"] = max(best["l"], 100.0 * sum(runs[:fw]) / fw)
         best["r"] = max(best["r"], 100.0 * sum(runs[cols - fw:]) / fw)
     return ("menu" if menu else "game"), kill_value(best["mid"], best["l"], best["r"])
+
+
+def feed_state(bmp):
+    """True when the kill feed shows your gold name next to a red enemy name (you just killed a player)."""
+    w, h, px = read_bmp(bmp)
+    sx, sy = w / 1920.0, h / 1080.0
+    vals = []
+    for x0, y0, bw, bh in FEED_BOXES:
+        cols = bw // 2
+        best = {"g": 0.0, "r": 0.0}
+        for j in range(0, bh, 2):
+            y = min(h - 1, int((y0 + j) * sy))
+            pix = [px(min(w - 1, int((x0 + i * 2) * sx)), y) for i in range(cols)]
+            for key, test in (("g", is_gold_text), ("r", is_red_text)):
+                row = [1 if test(*p) else 0 for p in pix]
+                run, hits = sum(row[:3]), 0
+                for i in range(cols):           # 7-wide moving average, like avgblur=sizeX=6 at full size
+                    if i + 3 < cols:
+                        run += row[i + 3]
+                    if i - 4 >= 0:
+                        run -= row[i - 4]
+                    if run * 255 > 65 * 7:
+                        hits += 1
+                best[key] = max(best[key], 100.0 * hits / cols)
+        vals += [best["g"], best["r"]]
+    return feed_player(*vals)
 
 
 def _rolling_median(vals, half, stride=4):
@@ -1270,9 +1338,15 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     # ...and much stronger than the voice band, so yelling, laughing and menu music (strong mids) are not booms
     boom = [1 if jump[i] >= 14 and onset[i] >= 10 and bass[i] > -26 and bass[i] - voice[i] >= 8 else 0
             for i in range(n)]
-    # each new award popping up is one kill/hit; several within a few seconds = a streak
+    # each new kill line popping up is one kill; it is on a player when your gold name and a red name show up
+    # in the kill feed with it. Kill text with no feed line = an AI target (AAA, howitzer, pillbox) or an assist
     onsets = [i for i in range(n) if kill[i] and (i == 0 or not kill[i - 1])]
+    feed = a.get("feed") or [False] * n
+    player_on = [i for i in onsets
+                 if any(feed[max(0, i - 2 * max(1, int(1 / step))):min(n, i + int(4 / step) + 1)])]
+    other_on = [i for i in onsets if i not in set(player_on)]
     streak_span = 12.0
+    player_set = set(player_on)
     span = max(1, int(6 / step))
     scores, kinds = [], []
     for i in range(n):
@@ -1285,10 +1359,12 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             peak = hit = 0.0
         talk = max(0.0, voice[i] - bass[i] - 6)          # loud voice without booms = talking
         sc = min(booms, 6) * 6.0 + peak * 0.6 + min(hit, 40) * 0.4 - talk * 0.5
-        # the award text shows a beat after the shot: count it from 2 s before to 3 s after this point
-        kills = 1 if any(kill[max(0, i - 2 * one):min(n, i + 3 * one + 1)]) else 0
-        streak = sum(1 for o in onsets if -streak_span <= t[o] - t[i] <= streak_span) if kills else 0
-        sc += 50.0 * kills + 25.0 * max(0, min(streak, 5) - 1)
+        # the kill text shows a beat after the shot: count it from 2 s before to 3 s after this point
+        near = [o for o in onsets if -6.0 <= t[o] - t[i] <= 3.0]
+        kills = 1 if any(o in player_set for o in near) else 0
+        other = 1 if near and not kills else 0
+        streak = sum(1 for o in player_on if -streak_span <= t[o] - t[i] <= streak_span) if kills else 0
+        sc += 50.0 * kills + 8.0 * other + 25.0 * max(0, min(streak, 5) - 1)
         if streak >= 2:
             kind = {2: "double kill", 3: "triple kill"}.get(streak, "multi-kill")
         else:
@@ -1308,7 +1384,7 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             scores[i] += add
             if add >= 10 and kinds[i] == "loud moment":
                 kinds[i] = base
-    a["boom"], a["kill_on"], a["in_game"] = boom, [1 if i in set(onsets) else 0 for i in range(n)], in_game
+    a["boom"], a["kill_on"], a["in_game"] = boom, [1 if i in player_set else 0 for i in range(n)], in_game
     order = sorted(range(n), key=lambda i: scores[i], reverse=True)
     picked = []
     for i in order:
@@ -1317,6 +1393,12 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
         if all(abs(t[i] - p["t"]) >= min_gap for p in picked):
             picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
     for p in picked:
+        if any(-6.0 <= t[o] - p["t"] <= 15.0 for o in player_on):
+            p["target"] = "player"
+        elif any(-6.0 <= t[o] - p["t"] <= 15.0 for o in other_on):
+            p["target"] = "ai or assist"
+        else:
+            p["target"] = ""
         end = life_ends(a, p["t"])
         if end is not None:      # play ended soon after: end the clip there and show the run before it
             p["end"] = end
@@ -1484,6 +1566,7 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
                 hl = ""
         rows.append({"time": mmss(t), "kind": m["kind"], "score": m["score"], "start": mmss(start),
                      "seconds": round(clip_len, 1), "peak": round(t - start, 1),
+                     "target": m.get("target", ""),
                      "short": os.path.basename(short), "highlight": os.path.basename(hl)})
         if on_clip:
             on_clip(m["kind"], t, short)
@@ -1649,11 +1732,11 @@ def write_moments_csv(path, rows):
         w = csv.writer(f)
         # columns are only ever added at the end: other tools (the Edit Builder) read them by name
         w.writerow(["time in recording", "kind", "score", "vertical short", "horizontal highlight", "long-form segment",
-                    "clip start", "clip seconds", "peak in clip"])
+                    "clip start", "clip seconds", "peak in clip", "target"])
         for r in rows:
             w.writerow([r.get("time", ""), r.get("kind", ""), r.get("score", ""), r.get("short", ""),
                         r.get("highlight", ""), r.get("long", ""), r.get("start", ""), r.get("seconds", ""),
-                        r.get("peak", "")])
+                        r.get("peak", ""), r.get("target", "")])
 
 
 # --------------------------------------------------------------- naming ----
@@ -2257,10 +2340,11 @@ class ClipperPage(ctk.CTkFrame):
         self.running = True
         self.screen_log = []
         self.kill_on = False
+        self.kill_wait = None
         if (s["watch_screen"] or s["enabled_kills"]) and session.password is not None:
             o = self.app.cfg["obs"]
             self.screen = clipper.ScreenWatcher(o["host"], o["port"], session.password,
-                                                lambda t, st, pct: self.events.put(("screen", t, st, pct)))
+                                                lambda t, st, pct, pl: self.events.put(("screen", t, st, pct, pl)))
             self.screen.start()
         self.connect_events()
         self.update_status()
@@ -2356,7 +2440,7 @@ class ClipperPage(ctk.CTkFrame):
         recent = [st for t, st in getattr(self, "screen_log", []) if now - t <= span]
         return bool(recent) and all(st == "menu" for st in recent)
 
-    def on_screen(self, t, state, pct):
+    def on_screen(self, t, state, pct, player=False):
         if state == "unsupported":
             self.app.flash("This OBS can't take screenshots, so menu and kill checks are off.", AMBER, 10000)
             return
@@ -2364,9 +2448,16 @@ class ClipperPage(ctk.CTkFrame):
         log.append((t, state))
         del log[:-40]
         killing = state == "game" and pct >= clipper.KILL_TEXT_PCT
-        if killing and not self.kill_on and self.s["enabled_kills"]:
-            self.trigger("kill", self.s["seconds_after"])
+        if killing and not self.kill_on:
+            self.kill_wait = t           # kill text popped up: was it on a player? the feed line says so
         self.kill_on = killing
+        # only kills on players count (Zeddo: no AAA, howitzers or other AI targets, no assists)
+        if self.kill_wait is not None:
+            if player and self.s["enabled_kills"]:
+                self.kill_wait = None
+                self.trigger("kill", self.s["seconds_after"])
+            elif t - self.kill_wait > 4.5:
+                self.kill_wait = None
 
     def trigger(self, reason, delay, manual=False):
         now = time.monotonic()
@@ -2419,7 +2510,7 @@ class ClipperPage(ctk.CTkFrame):
             elif kind == "meters" and self.running:
                 self.on_meters(ev[1], ev[2])
             elif kind == "screen" and self.running:
-                self.on_screen(ev[1], ev[2], ev[3])
+                self.on_screen(ev[1], ev[2], ev[3], ev[4])
             elif kind == "saved":
                 self.on_saved(ev[1])
             elif kind == "done":

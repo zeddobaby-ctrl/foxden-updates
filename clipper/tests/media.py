@@ -26,10 +26,14 @@ def _seg(ff, kind, secs, events, dst):
     for off, ev in events:
         # kill: 'Target destroyed' line, light red, centred; warn: a centred dark crimson warning (OVERLOAD);
         # strip: a wide light red bar (scoreboard team strip). Only 'kill' is a kill.
-        box = {"kill": (865, 200, 190, 24, "0xc05a5a"), "warn": (880, 140, 160, 22, "0x861830"),
-               "strip": (700, 260, 520, 16, "0xc05a5a")}.get(ev)
-        if box:
-            x, y, bw, bh, col = box
+        # aikill: the same kill line but no kill feed line (an AI target). kill also adds the feed line:
+        # your gold name, then a red enemy player name.
+        boxes = {"kill": [(865, 200, 190, 24, "0xe6505a"), (1440, 706, 120, 14, "0xb7a468"),
+                          (1640, 706, 200, 14, "0xc05a64")],
+                 "aikill": [(865, 200, 190, 24, "0xe6505a")],
+                 "warn": [(880, 140, 160, 22, "0x861830")],
+                 "strip": [(700, 260, 520, 16, "0xc05a5a")]}.get(ev, [])
+        for x, y, bw, bh, col in boxes:
             draws.append("drawbox=x={}:y={}:w={}:h={}:c={}:t=fill:enable='between(t,{},{})'".format(
                 int(x * sx), int(y * sx), int(bw * sx), max(2, int(bh * sx)), col, off, off + 3))
     if draws:

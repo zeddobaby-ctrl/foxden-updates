@@ -258,7 +258,7 @@ class Screens(unittest.TestCase):
         d = tempfile.mkdtemp(dir=TMP)
         cls.shots = {k: media.read(media.make_screenshot(FF, os.path.join(d, k + ".bmp"), *v))
                      for k, v in {"menu": ("menu", False), "game": ("game", False), "kill": ("game", True),
-                                  "card": ("card", False), "warn": ("game", "warn"),
+                                  "card": ("card", False), "warn": ("game", "warn"), "aikill": ("game", "aikill"),
                                   "strip": ("game", "strip")}.items()}
 
     def test_menu(self):
@@ -273,6 +273,12 @@ class Screens(unittest.TestCase):
         state, pct = ac.screen_state(self.shots["kill"])
         self.assertEqual(state, "game")
         self.assertGreaterEqual(pct, ac.KILL_TEXT_PCT)
+
+    def test_kill_feed_tells_player_kills(self):
+        self.assertTrue(ac.feed_state(self.shots["kill"]))
+        for k in ("aikill", "game", "menu", "warn"):
+            self.assertFalse(ac.feed_state(self.shots[k]), k)
+        self.assertGreaterEqual(ac.screen_state(self.shots["aikill"])[1], ac.KILL_TEXT_PCT)
 
     def test_red_warning_and_scoreboard_strip_are_not_kills(self):
         for k in ("warn", "strip"):
@@ -304,7 +310,7 @@ class Screens(unittest.TestCase):
 # 140-170 match: big fight at 150-153 ...
 # 170-176 ... ending in the 'Destroyed by' card
 # 176-206 respawn map (menu)
-# 206-246 match again
+# 206-246 match again, an AI kill at 221 (kill text, no kill feed line): not a highlight
 # 246-286 spectating after the last life: menu panel, game sound, moving picture
 SEGMENTS = [
     ("menu", 40, []),
@@ -312,7 +318,7 @@ SEGMENTS = [
     ("game", 30, [(18, "boom"), (19, "boom"), (20, "boom"), (21, "boom"), (22, "boom")]),
     ("card", 6, []),
     ("menu", 30, []),
-    ("game", 40, []),
+    ("game", 40, [(15, "aikill")]),
     ("spect", 40, [(10, "boom"), (11, "boom"), (12, "boom"), (13, "boom")]),
 ]
 
@@ -343,6 +349,9 @@ class Scan(unittest.TestCase):
     def test_kill_text_found(self):
         self.assertGreaterEqual(self.at("kill", 101), ac.KILL_TEXT_PCT)
         self.assertLess(self.at("kill", 120), ac.KILL_TEXT_PCT)
+        self.assertTrue(self.at("feed", 101))                          # with its kill feed line
+        self.assertFalse(self.at("feed", 222))                         # the AI kill has none
+        self.assertFalse(self.at("feed", 120))
         self.assertLess(self.at("kill", 86.5), ac.KILL_TEXT_PCT)     # dark red warning
         self.assertLess(self.at("kill", 91.5), ac.KILL_TEXT_PCT)     # wide strip
 
@@ -393,6 +402,8 @@ class Scan(unittest.TestCase):
         self.assertEqual(last[0]["kind"], "last stand")
         end = ac.clip_start(last[0], 30, 45) + 45
         self.assertTrue(170 <= end <= 177, end)
+        self.assertEqual([m for m in moments if 95 <= m["t"] <= 104][0]["target"], "player")
+        self.assertFalse(any(215 <= m["t"] <= 228 and "kill" in m["kind"] for m in moments), kinds)
         # nothing from the hangar, the respawn map or spectating
         self.assertFalse(any(t < 40 or 176 <= t <= 206 or t >= 246 for t in times), kinds)
 
@@ -400,7 +411,7 @@ class Scan(unittest.TestCase):
         t = [i * 0.5 for i in range(400)]
         kill = [100.0 if any(k <= x < k + 2 for k in (100, 106, 111)) else 0.0 for x in t]
         a = {"t": t, "bass": [-30.0] * 400, "voice": [-50.0] * 400, "motion": [20.0] * 400, "has_motion": True,
-             "menu": [False] * 400, "kill": kill}
+             "menu": [False] * 400, "kill": kill, "feed": [k > 0 for k in kill]}
         m, _ = ac.score_combat(a)
         self.assertEqual(len(m), 1)
         self.assertEqual(m[0]["kind"], "triple kill")
@@ -481,7 +492,7 @@ class Live(unittest.TestCase):
     def test_screen_watcher(self):
         got = []
         self.obs.screenshot = self.shots["kill"]
-        w = ac.ScreenWatcher("127.0.0.1", self.PORT, "", lambda t, st, pct: got.append((st, pct)), every=0.3)
+        w = ac.ScreenWatcher("127.0.0.1", self.PORT, "", lambda t, st, pct, pl: got.append((st, pct, pl)), every=0.3)
         w.start()
         deadline = time.time() + 10
         while time.time() < deadline and len(got) < 2:
@@ -491,7 +502,7 @@ class Live(unittest.TestCase):
         while time.time() < deadline and len(got) < n + 3:
             time.sleep(0.1)
         w.stop()
-        self.assertTrue(got and got[0][0] == "game" and got[0][1] >= ac.KILL_TEXT_PCT, got)
+        self.assertTrue(got and got[0][0] == "game" and got[0][1] >= ac.KILL_TEXT_PCT and got[0][2], got)
         self.assertEqual(got[-1][0], "menu")
 
     def test_app_end_to_end(self):
