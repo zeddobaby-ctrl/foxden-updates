@@ -417,6 +417,15 @@ class Scan(unittest.TestCase):
         self.assertEqual(m[0]["kind"], "triple kill")
         self.assertTrue(98 <= m[0]["t"] <= 113)
 
+    def test_old_feed_line_does_not_make_an_ai_kill_a_player_kill(self):
+        t = [i * 0.5 for i in range(400)]
+        kill = [100.0 if 130 <= x < 133 else 0.0 for x in t]          # AI kill text at 130
+        feed = [60 <= x < 140 for x in t]                               # a player kill line from long before
+        a = {"t": t, "bass": [-30.0] * 400, "voice": [-50.0] * 400, "motion": [20.0] * 400, "has_motion": True,
+             "menu": [False] * 400, "kill": kill, "feed": feed}
+        m, _ = ac.score_combat(a)
+        self.assertFalse(any("kill" in x["kind"] for x in m), m)
+
     def test_live_moments_count(self):
         quiet = ac.score_combat(self.a, count=8)[0]
         self.assertFalse(any(210 <= m["t"] <= 240 for m in quiet))

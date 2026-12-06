@@ -1190,7 +1190,9 @@ FEED_BOXES = ((1380, 700, 526, 36), (1380, 996, 526, 50))
 GOLD_TEXT_EXPR = ("if(gt(r(X,Y),150)*gt(g(X,Y),125)*lt(b(X,Y),150)*gt(r(X,Y)-b(X,Y),45)"
                   "*gt(r(X,Y)-g(X,Y),4)*lt(r(X,Y)-g(X,Y),50),255,0)")
 FEED_GOLD_PCT = 6.0                  # % of the best row covered by gold name runs
-FEED_RED_PCT = 10.0                  # ...and by red name runs
+FEED_RED_PCT = 22.0                  # ...and by red name runs. A player victim is 'name (vehicle)', 130-260 px
+                                     # wide; AI victims are one short word ('AAA', 'Howitzer', 'Light Pillbox':
+                                     # under 110 px), so they stay under this
 KILL_TEXT_PCT = 70.0                 # % of the best row of the middle band covered by red words
 KILL_SIDE_MAX = 25.0                 # more than this in a side band = a wide red bar (scoreboard), not words
 
@@ -1342,8 +1344,15 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     # in the kill feed with it. Kill text with no feed line = an AI target (AAA, howitzer, pillbox) or an assist
     onsets = [i for i in range(n) if kill[i] and (i == 0 or not kill[i - 1])]
     feed = a.get("feed") or [False] * n
-    player_on = [i for i in onsets
-                 if any(feed[max(0, i - 2 * max(1, int(1 / step))):min(n, i + int(4 / step) + 1)])]
+    # the feed line must be new: an older kill line can still be on screen when an AI kill pops up. A line
+    # already there only counts when it belongs to a player kill a few seconds earlier (a streak)
+    player_on = []
+    for i in onsets:
+        after = any(feed[i:min(n, i + int(4 / step) + 1)])
+        before = any(feed[max(0, i - int(3 / step)):max(0, i - one // 2)])
+        streak_on = player_on and t[i] - t[player_on[-1]] <= 15.0
+        if after and (not before or streak_on):
+            player_on.append(i)
     other_on = [i for i in onsets if i not in set(player_on)]
     streak_span = 12.0
     player_set = set(player_on)
@@ -2341,6 +2350,8 @@ class ClipperPage(ctk.CTkFrame):
         self.screen_log = []
         self.kill_on = False
         self.kill_wait = None
+        self.feed_log = []
+        self.last_player_kill = -1e9
         if (s["watch_screen"] or s["enabled_kills"]) and session.password is not None:
             o = self.app.cfg["obs"]
             self.screen = clipper.ScreenWatcher(o["host"], o["port"], session.password,
@@ -2447,14 +2458,21 @@ class ClipperPage(ctk.CTkFrame):
         log = self.screen_log
         log.append((t, state))
         del log[:-40]
+        feed = self.feed_log
         killing = state == "game" and pct >= clipper.KILL_TEXT_PCT
         if killing and not self.kill_on:
-            self.kill_wait = t           # kill text popped up: was it on a player? the feed line says so
+            # kill text popped up: was it on a player? A new feed line with a player name says so. A line
+            # already on screen is an older kill, unless that was a player kill moments ago (a streak)
+            fresh = not any(p for ft, p in feed if 0.5 <= t - ft <= 3.0)
+            self.kill_wait = t if (fresh or t - self.last_player_kill <= 15.0) else None
+        feed.append((t, player))
+        del feed[:-10]
         self.kill_on = killing
         # only kills on players count (Zeddo: no AAA, howitzers or other AI targets, no assists)
         if self.kill_wait is not None:
             if player and self.s["enabled_kills"]:
                 self.kill_wait = None
+                self.last_player_kill = t
                 self.trigger("kill", self.s["seconds_after"])
             elif t - self.kill_wait > 4.5:
                 self.kill_wait = None
