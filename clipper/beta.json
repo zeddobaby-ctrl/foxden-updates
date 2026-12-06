@@ -1,15 +1,17 @@
 {
-  "version": "1.0.2",
+  "version": "1.0.3",
   "channel": "beta",
   "notes": [
-    "Fixed: a recording could be scanned twice at the same time, making a duplicate '-2' copy of every clip",
-    "Clips go to D:\\FoxDen Clips, kept apart from D:\\Edits"
+    "Scans now skip the hangar, menus, loading and results screens",
+    "Real fights (explosions, kills, big fights) rank above loud talking",
+    "Shorts from scans use the new 'Game only' shape: a 9:16 slice of the game with no facecam",
+    "Highlights from scans blur the facecam (box set to your War Thunder scene)"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/7de42e84761ca2d17592bf30e83a0fa7eb470431/clipper/foxden_clipper_beta.pyw",
-      "sha256": "ac06045757849d3895ab11d18939d0e7a0b39142192cad4afa364db7ccd5861a"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/8ee3faa314bbc70c5c47e909bcb9e4f3a6fcb66d/clipper/foxden_clipper_beta.pyw",
+      "sha256": "7bf6f7f8d0be25cc117a6510474cd971990596c580dc87199a9c1eb49258118b"
     }
   ]
 }

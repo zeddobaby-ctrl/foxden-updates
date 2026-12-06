@@ -28,7 +28,7 @@ The two files are the same app except for the `CHANNEL` line near the top. Each 
   - It watches Twitch chat for hype and laughing, your mic for yelling and laughing, and the game sound for several big bangs close together (multi-kills, big fights).
   - A yell right after a bang counts as a close call. A viewer typing `!clip`, or the **Clip that!** button, also makes a clip.
   - Each moment becomes a 45-second vertical short and a full-quality horizontal highlight.
-- **After the stream:** it scans new recordings from the OBS recording folder and `D:\Edits\WIP` by itself. Moments flagged live count extra in that scan. Each recording gets these outputs:
+- **After the stream:** it scans new recordings from the OBS recording folder and `D:\Edits\WIP` by itself. Moments flagged live count extra in that scan. The scan (beta 1.0.3 and later) skips hangar, menu, loading and results screens, ranks explosions and fights above loud talking, and keeps the facecam out: shorts use the "Game only" shape and highlights blur the cam. Each recording gets these outputs:
   - `shorts/`: vertical 1080x1920 clips
   - `highlights/`: horizontal clips at full quality
   - `long/`: 1 to 4 minute stretches for long-form editing
