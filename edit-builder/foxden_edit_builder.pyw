@@ -27,7 +27,7 @@ import urllib.parse
 from fractions import Fraction
 from xml.sax.saxutils import quoteattr
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_NAME = "FoxDen Edit Builder"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "edit_builder_config.json")
@@ -185,7 +185,8 @@ def flagged(r):
     for col in ("bot", "ai kill", "skip"):
         if (r.get(col) or "").strip().lower() in ("1", "yes", "true", "y"):
             return True
-    return (r.get("target") or "").strip().lower() == "bot"     # Clipper 1.1.0+: player / bot / unknown
+    # Clipper 1.1.0+ "target": "player" (kill feed confirmed), "ai or assist" (AAA, howitzer, pillbox, assist), ""
+    return (r.get("target") or "").strip().lower() in ("bot", "ai or assist", "ai", "assist")
 
 
 def gather(s, now=None, log_fn=print):
@@ -213,7 +214,8 @@ def gather(s, now=None, log_fn=print):
                 p = os.path.join(folder, "shorts", short)
                 if os.path.isfile(p):
                     out.append({"type": "short", "path": p, "kind": kind, "score": score, "rec": rec,
-                                "t": secs(t), "peak": peak, "label": "{} {}".format(kind, t)})
+                                "t": secs(t), "peak": peak, "label": "{} {}".format(kind, t),
+                                "player": (r.get("target") or "").strip().lower() == "player"})
             if longseg and not is_dupe(longseg):
                 p = os.path.join(folder, "long", longseg)
                 if os.path.isfile(p):
@@ -237,7 +239,8 @@ def gather(s, now=None, log_fn=print):
 
 
 def weight(m):
-    return m["score"] * KIND_WEIGHT.get(m["kind"].split(",")[0].strip(), 0.8)
+    w = m["score"] * KIND_WEIGHT.get(m["kind"].split(",")[0].strip(), 0.8)
+    return w * 3.0 if m.get("player") else w      # confirmed player kills always outrank everything else
 
 
 def plan_short(moments, s, info):
