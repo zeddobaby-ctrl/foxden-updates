@@ -71,7 +71,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.18.0"
+VERSION = "0.2.18.1"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -4486,15 +4486,24 @@ class ClipperPage(ctk.CTkFrame):
 
         host = ctk.CTkScrollableFrame(self, fg_color=BG)
         host.pack(fill="both", expand=True)
-        page_header(host, "Auto Clipper", "Catches your best moments and makes vertical clips for TikTok. "
-                                          "Nothing is ever posted; clips only go to a folder.").pack(
+        page_header(host, "Auto Clipper", "Catches your best moments while you stream. Nothing is ever posted.").pack(
             fill="x", padx=32, pady=(28, 14))
-        if clipper is None:
-            card = make_card(host)
-            card.pack(fill="x", padx=32, pady=8)
-            make_label(card, "foxden_clipper.py is missing. Put it in the same folder as this app, then restart.",
-                       color=RED, wraplength=720, justify="left").pack(anchor="w", padx=20, pady=14)
-            return
+        # The Auto Clipper is its own app in its own folder now. This page only opens it, so the two never
+        # clip the same moment twice and this folder stays free of clipper files.
+        self.launcher_only = True
+        card = make_card(host)
+        card.pack(fill="x", padx=32, pady=8)
+        make_label(card, "The Auto Clipper is its own app now", bold=True).pack(anchor="w", padx=20, pady=(18, 2))
+        self.launch_lbl = make_label(card, "", size=12, color=MUTED, wraplength=760, justify="left")
+        self.launch_lbl.pack(anchor="w", padx=20, pady=(0, 10))
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=(0, 20))
+        self.launch_btn = make_button(row, "\u2702  Open Auto Clipper", self.open_clipper_app, kind="primary",
+                                      width=220, height=46)
+        self.launch_btn.pack(side="left")
+        make_button(row, "Open clips folder", self.open_clips_folder, width=170, height=46).pack(side="left", padx=10)
+        self.update_launcher()
+        return
 
         # -- status + big buttons
         c0 = make_card(host)
@@ -4653,6 +4662,60 @@ class ClipperPage(ctk.CTkFrame):
         self.save()
         self.app.flash("Clipper settings saved")
 
+    CLIPPER_FILES = ("foxden_clipper_beta.pyw", "foxden_clipper.pyw")
+
+    @classmethod
+    def find_clipper_app(cls):
+        """Look for the Auto Clipper app in the folders next to this one (e.g. Agentics\\FoxDen Auto Clipper Beta)."""
+        parent = os.path.dirname(HERE)
+        try:
+            folders = sorted(os.listdir(parent), key=lambda n: (0 if "clipper" in n.lower() else 1, n.lower()))
+        except OSError:
+            folders = []
+        for name in folders:
+            folder = os.path.join(parent, name)
+            if folder == HERE or not os.path.isdir(folder):
+                continue
+            for fname in cls.CLIPPER_FILES:
+                path = os.path.join(folder, fname)
+                if os.path.isfile(path):
+                    return path
+        return None
+
+    def update_launcher(self):
+        path = self.find_clipper_app()
+        if path:
+            self.launch_lbl.configure(text="It catches your best moments while you stream and never posts anything. "
+                                           "Found it in: " + os.path.dirname(path))
+            self.launch_btn.configure(state="normal")
+        else:
+            self.launch_lbl.configure(text="Couldn't find it next to this app. Put the Auto Clipper in its own folder "
+                                           "beside this one (for example Agentics\\FoxDen Auto Clipper Beta).")
+            self.launch_btn.configure(state="disabled")
+
+    def open_clipper_app(self):
+        path = self.find_clipper_app()
+        if not path:
+            self.update_launcher()
+            return
+        try:
+            if os.name == "nt":
+                os.startfile(path)   # opens with pythonw, like double-clicking it
+            else:
+                subprocess.Popen([sys.executable, path], cwd=os.path.dirname(path))
+            self.app.flash("Opening the Auto Clipper...")
+        except Exception as exc:
+            messagebox.showerror("Auto Clipper", "Could not open the Auto Clipper:\n\n{}".format(exc))
+
+    def open_clips_folder(self):
+        folder = r"D:\FoxDen Clips"
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(folder)
+        except Exception as exc:
+            messagebox.showerror("Clips folder", str(exc))
+
     def out_dir(self):
         return self.s["out_dir"] or clipper.default_out_dir()
 
@@ -4660,6 +4723,9 @@ class ClipperPage(ctk.CTkFrame):
         return clipper.find_ffmpeg(self.s.get("ffmpeg", ""), HERE)
 
     def refresh(self):
+        if getattr(self, "launcher_only", False):
+            self.update_launcher()
+            return
         if clipper is None:
             return
         session = self.app.session
