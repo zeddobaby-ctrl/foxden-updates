@@ -1002,6 +1002,10 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
         in_game = [m >= limit for m in mot_med]
     else:
         in_game = [True] * n
+    # in a match the engine and battle keep a steady low rumble; hangar, results and loading screens are
+    # near silent down there (about -55 dB), even when their camera moves or the screen cuts
+    rumble = _rolling_median(bass, max(2, int(8 / step)), 1)
+    in_game = [in_game[i] and rumble[i] >= -40 for i in range(n)]
     # a boom is a sharp, loud bass hit well above the usual game rumble (top few % of a War Thunder match);
     # engines and steady gunfire stay under it
     one = max(1, int(1 / step))
@@ -1022,7 +1026,7 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             peak = hit = 0.0
         talk = max(0.0, voice[i] - bass[i] - 6)          # loud voice without booms = talking
         sc = min(booms, 6) * 6.0 + peak * 0.6 + min(hit, 40) * 0.4 - talk * 0.5
-        kinds.append("multi-kill" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
+        kinds.append("big fight" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
         if not in_game[i]:
             sc *= 0.1
         scores.append(sc)
