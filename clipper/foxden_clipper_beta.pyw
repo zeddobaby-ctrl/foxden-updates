@@ -1483,7 +1483,7 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
             except Exception:
                 hl = ""
         rows.append({"time": mmss(t), "kind": m["kind"], "score": m["score"], "start": mmss(start),
-                     "seconds": round(clip_len, 1),
+                     "seconds": round(clip_len, 1), "peak": round(t - start, 1),
                      "short": os.path.basename(short), "highlight": os.path.basename(hl)})
         if on_clip:
             on_clip(m["kind"], t, short)
@@ -1647,10 +1647,13 @@ def write_moments_csv(path, rows):
     import csv
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["time in recording", "kind", "score", "vertical short", "horizontal highlight", "long-form segment"])
+        # columns are only ever added at the end: other tools (the Edit Builder) read them by name
+        w.writerow(["time in recording", "kind", "score", "vertical short", "horizontal highlight", "long-form segment",
+                    "clip start", "clip seconds", "peak in clip"])
         for r in rows:
             w.writerow([r.get("time", ""), r.get("kind", ""), r.get("score", ""), r.get("short", ""),
-                        r.get("highlight", ""), r.get("long", "")])
+                        r.get("highlight", ""), r.get("long", ""), r.get("start", ""), r.get("seconds", ""),
+                        r.get("peak", "")])
 
 
 # --------------------------------------------------------------- naming ----
