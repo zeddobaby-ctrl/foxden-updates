@@ -2,13 +2,14 @@
   "version": "1.0.2",
   "channel": "beta",
   "notes": [
-    "New look: deep plum and purple with a fox-coat sunset orange, plus a sunset-to-purple glow under the top bar"
+    "Fixed: a recording could be scanned twice at the same time, making a duplicate '-2' copy of every clip",
+    "Clips go to D:\\FoxDen Clips, kept apart from D:\\Edits"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/ae82bad430714a8e3b90981495f963ed98ad3940/clipper/foxden_clipper_beta.pyw",
-      "sha256": "9ea9d32a4cfbca6960219309c612c0c8f2d290de7c4fbc4ade46b24e8b0c60a8"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/7de42e84761ca2d17592bf30e83a0fa7eb470431/clipper/foxden_clipper_beta.pyw",
+      "sha256": "ac06045757849d3895ab11d18939d0e7a0b39142192cad4afa364db7ccd5861a"
     }
   ]
 }
