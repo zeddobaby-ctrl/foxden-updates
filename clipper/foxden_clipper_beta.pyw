@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -709,8 +709,8 @@ class ScreenWatcher:
                 shot = client.get_source_screenshot(scene, "bmp", 960, 540, -1)
                 data = base64.b64decode(shot.image_data.split(",", 1)[-1])
                 state, pct = screen_state(data)
-                player = state == "game" and feed_state(data)
-                self.on_state(time.monotonic(), state, pct, player)
+                lines = feed_lines(data) if state == "game" else []
+                self.on_state(time.monotonic(), state, pct, lines)
             except Exception:
                 try:
                     if client is not None:
@@ -1263,6 +1263,101 @@ def screen_state(bmp):
     return ("menu" if menu else "game"), kill_value(best["mid"], best["l"], best["r"])
 
 
+FEED_VICTIM_MIN = 110                # px: a player victim 'name (vehicle)' is wider than any AI type name
+
+
+def feed_lines(bmp):
+    """Kill feed lines where you (gold) killed someone (red, to the right of your name), in a full-size
+    1920x1080 BMP: [(y, red_x0, red_x1)]. An enemy killing you (red then gold) is not one."""
+    w, h, px = read_bmp(bmp)
+    sx, sy = w / 1920.0, h / 1080.0
+    lines = []
+    for x0, y0, bw, bh in FEED_BOXES:
+        rows = []
+        for j in range(bh):
+            y = min(h - 1, int((y0 + j) * sy))
+            gold, red = [], []
+            for i in range(bw):
+                r, g, b = px(min(w - 1, int((x0 + i) * sx)), y)
+                if is_gold_text(r, g, b):
+                    gold.append(x0 + i)
+                elif is_red_text(r, g, b):
+                    red.append(x0 + i)
+            rows.append((y0 + j, gold, red))
+        j = 0
+        while j < len(rows):
+            y, gold, _ = rows[j]
+            if len(gold) < 12:
+                j += 1
+                continue
+            band = rows[max(0, j - 2):j + 12]             # one text line is ~12-16 px tall
+            gx1 = max(max(g) for _, g, _ in band if g)
+            reds = sorted(x for _, _, rr in band for x in rr if x > gx1 - 4)
+            # keep the red run that starts after your name: drop stray pixels more than 40 px from the rest
+            if len(reds) >= 10:
+                run = [reds[0]]
+                for x in reds[1:]:
+                    if x - run[-1] > 40:
+                        break
+                    run.append(x)
+                if len(run) >= 10:
+                    lines.append((y, run[0], run[-1]))
+            j += 14
+    return lines
+
+
+def new_player_kill(before, after_frames):
+    """True when a frame after the kill text shows a new feed line where you killed a player: the red victim
+    is 'name (vehicle)' wide, and the line was not already there before the kill text."""
+    old = feed_lines(before) if before else []
+    for bmp in after_frames:
+        for _y, x0, x1 in feed_lines(bmp):
+            if x1 - x0 < FEED_VICTIM_MIN:
+                continue                                   # AI target: 'AAA', 'Light AA', 'Howitzer'...
+            if any(abs(x0 - a) <= 4 and abs(x1 - b) <= 4 for _, a, b in old):
+                continue                                   # an older line still on screen
+            return True
+    return False
+
+
+def grab_frame(ffmpeg, src, t):
+    """One full-size frame at t seconds as BMP bytes (fast seek)."""
+    res = _run([ffmpeg, "-hide_banner", "-loglevel", "error", "-ss", "{:.2f}".format(max(0.0, t)), "-i", src,
+                "-frames:v", "1", "-vf", "scale=1920:1080", "-pix_fmt", "bgr24", "-f", "image2pipe",
+                "-vcodec", "bmp", "-"], timeout=60)
+    if res.returncode != 0 or not res.stdout:
+        raise RuntimeError("could not read a frame")
+    return res.stdout
+
+
+def verify_kills(ffmpeg, src, a, limit=120, stop=None):
+    """Checks every kill text pop-up in an analysis against the kill feed, frame by frame, and rewrites
+    a["feed"] so it is only on right after kills on players. Leaves a alone when frames can't be read."""
+    t, kill, menu = a["t"], a.get("kill") or [], a.get("menu") or []
+    n = len(t)
+    if not kill or n < 2:
+        return a
+    onsets = [i for i in range(n) if kill[i] >= KILL_TEXT_PCT and not (menu and menu[i])
+              and (i == 0 or kill[i - 1] < KILL_TEXT_PCT)]
+    if len(onsets) > limit:
+        return a                                           # something is very off: keep the quick check
+    feed = [False] * n
+    try:
+        for i in onsets:
+            if stop is not None and stop.is_set():
+                return a
+            before = grab_frame(ffmpeg, src, t[i] - 1.5)
+            after = [grab_frame(ffmpeg, src, t[i] + d) for d in (0.5, 1.5, 2.5)]
+            if new_player_kill(before, after):
+                for k in range(i, min(n, i + 6)):
+                    feed[k] = True
+    except Exception:
+        return a
+    a["feed"] = feed
+    a["feed_checked"] = True
+    return a
+
+
 def feed_state(bmp):
     """True when the kill feed shows your gold name next to a red enemy name (you just killed a player)."""
     w, h, px = read_bmp(bmp)
@@ -1295,6 +1390,9 @@ def _rolling_median(vals, half, stride=4):
     for i in range(n):
         out.append(statistics.median(vals[max(0, i - half):min(n, i + half + 1):stride] or [0.0]))
     return out
+
+
+FIGHT_MIN_SCORE = 65.0
 
 
 def score_combat(a, live=(), count=8, min_gap=45.0):
@@ -1396,12 +1494,19 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
                 kinds[i] = base
     a["boom"], a["kill_on"], a["in_game"] = boom, [1 if i in player_set else 0 for i in range(n)], in_game
     order = sorted(range(n), key=lambda i: scores[i], reverse=True)
-    picked = []
+    picked, checks = [], 0
     for i in order:
         if scores[i] < 20 or len(picked) >= count:
             break
-        if all(abs(t[i] - p["t"]) >= min_gap for p in picked):
-            picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
+        if not all(abs(t[i] - p["t"]) >= min_gap for p in picked):
+            continue
+        # a fight with no kill of yours that doesn't end your life is usually nothing much (repairs, bombing,
+        # AI targets): only the very loudest stay
+        if kinds[i] in ("big fight", "explosion", "loud moment") and scores[i] < FIGHT_MIN_SCORE:
+            checks += 1
+            if checks > 300 or life_ends(a, t[i]) is None:
+                continue
+        picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
     for p in picked:
         if any(-6.0 <= t[o] - p["t"] <= 15.0 for o in player_on):
             p["target"] = "player"
@@ -1427,7 +1532,7 @@ def life_ends(a, t0, within=25.0):
             return None          # already in a menu at the moment itself: nothing to end
         for i in range(len(t)):
             if t0 < t[i] <= t0 + within and menu[i]:
-                return max(t0 + 3.0, t[i] - 2.5)
+                return max(t0 + 1.0, t[i] - 2.0)
         return None
     # older analyses without the menu check: the battle goes quiet behind the card
     bass, motion = a["bass"], a.get("motion") or []
@@ -1441,7 +1546,7 @@ def life_ends(a, t0, within=25.0):
     return None
 
 
-def action_window(a, t0, end=None, min_len=15.0, max_len=45.0, lead=4.0, tail=3.5, chain=8.0,
+def action_window(a, t0, end=None, min_len=15.0, max_len=45.0, lead=5.0, tail=3.5, chain=8.0,
                   back=30.0, fwd=15.0, duration=None):
     """Start and end of a clip fitted to the fight around t0 (needs score_combat(a) first).
 
@@ -1478,7 +1583,9 @@ def action_window(a, t0, end=None, min_len=15.0, max_len=45.0, lead=4.0, tail=3.
         if t[i] >= t0:
             break
         if menu[i]:
-            floor = t[i] + 1.0
+            # a menu for at least 2 s (respawn map, hangar), not a quick look at the scoreboard
+            if all(menu[k] for k in range(max(0, i - 3), i + 1)):
+                floor = t[i] + 1.0
     if end is None:                                   # nor run into one after it
         for i in range(n):
             if t[i] > t0 + 1.0 and menu[i]:
@@ -1533,6 +1640,9 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
     size = probe(ff, path)
     start_wall = os.path.getmtime(path) - size[2]
     a = combat_analysis(ff, path, 0, lambda p: prog(p * 0.4), stop)
+    if stop is not None and stop.is_set():
+        return None
+    verify_kills(ff, path, a, stop=stop)        # player kills only: read the kill feed frame by frame
     if stop is not None and stop.is_set():
         return None
     length = s["seconds_before"] + s["seconds_after"]
@@ -1839,7 +1949,7 @@ def gallery_items(root, data=None):
             r = rec.get(key, {})
             items.append({"rel": rel, "key": key, "path": path, "mtime": r.get("made", st.st_mtime),
                           "size": st.st_size, "archived": archived, "kept": bool(r.get("kept")),
-                          "archived_at": r.get("archived_at")})
+                          "archived_at": r.get("archived_at"), "edit": bool(r.get("edit"))})
     items.sort(key=lambda i: i["mtime"], reverse=True)
     return items
 
@@ -1888,6 +1998,52 @@ def gallery_set(root, item, **fields):
     data = gallery_load(root)
     data["clips"].setdefault(item["key"], {}).update(fields)
     gallery_save(root, data)
+
+
+def gallery_delete(root, item):
+    """Sends one clip to the Recycle Bin (it can be restored from there) and forgets it."""
+    send_to_recycle_bin(item["path"])
+    data = gallery_load(root)
+    data["clips"].pop(item["key"], None)
+    gallery_save(root, data)
+
+
+EDIT_PICKS = os.path.join("_resolve", "picks.txt")
+
+
+def write_edit_picks(root, items):
+    """The clips picked for the next edit, in order, for the FoxDen Edit Builder: <clips>\_resolve\picks.txt,
+    one full path per line. Returns its path."""
+    dst = os.path.join(root, EDIT_PICKS)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst + ".tmp", "w", encoding="utf-8") as f:
+        f.write("# Clips picked in the Auto Clipper gallery for the next edit, in order\n")
+        f.write("".join(it["path"] + "\n" for it in items))
+    os.replace(dst + ".tmp", dst)
+    return dst
+
+
+def find_edit_builder():
+    """foxden_edit_builder.pyw in a sibling app folder (FoxDen Edit Builder), or None."""
+    parent = os.path.dirname(HERE)
+    try:
+        names = sorted(os.listdir(parent))
+    except OSError:
+        return None
+    for name in names:
+        path = os.path.join(parent, name, "foxden_edit_builder.pyw")
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def edit_builder_version(path):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', f.read(), re.M)
+        return tuple(int(x) for x in re.findall(r"\d+", m.group(1))[:3]) if m else (0,)
+    except OSError:
+        return (0,)
 
 
 def gallery_archive(root, item, now=None):
@@ -2352,6 +2508,7 @@ class ClipperPage(ctk.CTkFrame):
         self.kill_on = False
         self.kill_wait = None
         self.feed_log = []
+        self.kill_before = []
         self.last_player_kill = -1e9
         if (s["watch_screen"] or s["enabled_kills"]) and session.password is not None:
             o = self.app.cfg["obs"]
@@ -2452,7 +2609,7 @@ class ClipperPage(ctk.CTkFrame):
         recent = [st for t, st in getattr(self, "screen_log", []) if now - t <= span]
         return bool(recent) and all(st == "menu" for st in recent)
 
-    def on_screen(self, t, state, pct, player=False):
+    def on_screen(self, t, state, pct, lines=()):
         if state == "unsupported":
             self.app.flash("This OBS can't take screenshots, so menu and kill checks are off.", AMBER, 10000)
             return
@@ -2464,9 +2621,13 @@ class ClipperPage(ctk.CTkFrame):
         if killing and not self.kill_on:
             # kill text popped up: was it on a player? A new feed line with a player name says so. A line
             # already on screen is an older kill, unless that was a player kill moments ago (a streak)
-            fresh = not any(p for ft, p in feed if 0.5 <= t - ft <= 3.0)
-            self.kill_wait = t if (fresh or t - self.last_player_kill <= 15.0) else None
-        feed.append((t, player))
+            self.kill_wait = t
+            self.kill_before = [ln for ft, fl in feed if 0.5 <= t - ft <= 3.0 for ln in fl]
+        lines = list(lines or [])
+        feed.append((t, lines))
+        # a player kill = a new feed line where you killed someone with a 'name (vehicle)' wide victim
+        player = any(x1 - x0 >= clipper.FEED_VICTIM_MIN and not any(
+            abs(x0 - a) <= 6 and abs(x1 - b) <= 6 for _, a, b in self.kill_before) for _, x0, x1 in lines)
         del feed[:-10]
         self.kill_on = killing
         # only kills on players count (Zeddo: no AAA, howitzers or other AI targets, no assists)
@@ -2988,6 +3149,8 @@ class GalleryPage(ctk.CTkFrame):
         make_button(bar, "Open folder", lambda: ClipperPage.open_path(self.root(), make=True),
                     kind="ghost", width=120).pack(side="right")
         make_button(bar, "Refresh", self.reload, kind="ghost", width=90).pack(side="right", padx=6)
+        self.edit_btn = make_button(bar, "Make Resolve timeline", self.make_timeline, kind="primary", width=200)
+        self.edit_btn.pack(side="right", padx=6)
         self.note = make_label(top, "", size=12, color=MUTED, wraplength=820, justify="left")
         self.note.pack(anchor="w", padx=34, pady=(0, 6))
         self.listing = ctk.CTkScrollableFrame(self, fg_color=BG)
@@ -3094,9 +3257,13 @@ class GalleryPage(ctk.CTkFrame):
                     height=32).pack(side="left", padx=3)
         make_button(btns, "★ Kept" if it["kept"] else "☆ Keep", lambda i=it: self.toggle_keep(i),
                     kind="primary" if it["kept"] else "secondary", width=90, height=32).pack(side="left", padx=3)
+        make_button(btns, "✓ In edit" if it["edit"] else "+ Edit", lambda i=it: self.toggle_edit(i),
+                    kind="primary" if it["edit"] else "ghost", width=90, height=32).pack(side="left", padx=3)
         if it["archived"]:
             make_button(btns, "Restore", lambda i=it: self.restore(i), kind="ghost", width=84,
                         height=32).pack(side="left", padx=3)
+        make_button(btns, "Delete", lambda i=it: self.delete(i), kind="ghost", width=72,
+                    height=32).pack(side="left", padx=3)
 
     def _thumb_worker(self):
         while True:
@@ -3127,6 +3294,57 @@ class GalleryPage(ctk.CTkFrame):
         except Exception as exc:
             messagebox.showerror("Could not save", str(exc))
         self.reload()
+
+    def toggle_edit(self, it):
+        try:
+            gallery_set(self.root(), it, edit=not it["edit"])
+        except Exception as exc:
+            messagebox.showerror("Could not save", str(exc))
+        self.reload()
+
+    def delete(self, it):
+        if not messagebox.askyesno("Delete clip?", "Send {} to the Recycle Bin?\n\nYou can still restore it from "
+                                   "the Recycle Bin.".format(os.path.basename(it["rel"]))):
+            return
+        try:
+            gallery_delete(self.root(), it)
+            self.app.flash("Sent to the Recycle Bin: " + os.path.basename(it["rel"]))
+        except Exception as exc:
+            messagebox.showerror("Could not delete", str(exc))
+        self.reload()
+
+    def make_timeline(self):
+        """Hands the clips marked '+ Edit' to the FoxDen Edit Builder, which writes a Resolve timeline."""
+        root = self.root()
+        picks = sorted([i for i in gallery_items(root) if i["edit"]], key=lambda i: i["mtime"])
+        if not picks:
+            messagebox.showinfo("Make Resolve timeline", "Press + Edit on the clips you want first. They go on "
+                                "the timeline in the order they were recorded.")
+            return
+        try:
+            path = write_edit_picks(root, picks)
+        except Exception as exc:
+            messagebox.showerror("Could not save the picks", str(exc))
+            return
+        builder = find_edit_builder()
+        if builder and edit_builder_version(builder) < (1, 2, 0):
+            self.app.flash("Saved {} picks. Your FoxDen Edit Builder is too old to use them: update it (1.2.0 or "
+                           "newer), then press this again.".format(len(picks)), AMBER, 12000)
+            return
+        if not builder:
+            self.app.flash("Saved {} picks to {}. Install FoxDen Edit Builder next to this app to build the "
+                           "timeline.".format(len(picks), path), AMBER, 12000)
+            return
+        exe = sys.executable
+        if os.name == "nt" and exe.lower().endswith("python.exe"):
+            exe = exe[:-10] + "pythonw.exe"
+        try:
+            subprocess.Popen([exe, builder, "--auto", "--kind", "short", "--clips", root, "--picks", path],
+                             cwd=os.path.dirname(builder), creationflags=NO_WINDOW)
+            self.app.flash("Building a Resolve timeline from {} clips: it shows up in {}".format(
+                len(picks), os.path.join(root, "_resolve")), ACCENT, 10000)
+        except Exception as exc:
+            messagebox.showerror("Could not start the Edit Builder", str(exc))
 
     def restore(self, it):
         try:
