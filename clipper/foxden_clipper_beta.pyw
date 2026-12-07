@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -1343,7 +1343,7 @@ def grab_frame(ffmpeg, src, t):
     return res.stdout
 
 
-def verify_kills(ffmpeg, src, a, limit=120, stop=None):
+def verify_kills(ffmpeg, src, a, limit=400, stop=None):
     """Checks every kill text pop-up in an analysis against the kill feed, frame by frame, and rewrites
     a["feed"] so it is only on right after kills on players. Leaves a alone when frames can't be read."""
     t, kill, menu = a["t"], a.get("kill") or [], a.get("menu") or []
@@ -1352,20 +1352,26 @@ def verify_kills(ffmpeg, src, a, limit=120, stop=None):
         return a
     onsets = [i for i in range(n) if kill[i] >= KILL_TEXT_PCT and not (menu and menu[i])
               and (i == 0 or kill[i - 1] < KILL_TEXT_PCT)]
-    if len(onsets) > limit:
-        return a                                           # something is very off: keep the quick check
     feed = [False] * n
-    try:
-        for i in onsets:
-            if stop is not None and stop.is_set():
-                return a
+    # too many pop-ups to check one by one: check the strongest ones. A kill that isn't checked never counts
+    # as yours (Zeddo: only your kills on players), so nothing falls back to the rough check
+    if len(onsets) > limit:
+        onsets = sorted(sorted(onsets, key=lambda i: kill[i], reverse=True)[:limit])
+    failed = 0
+    for i in onsets:
+        if stop is not None and stop.is_set():
+            return a
+        try:
             before = grab_frame(ffmpeg, src, t[i] - 1.5)
             after = [grab_frame(ffmpeg, src, t[i] + d) for d in (0.5, 1.5, 2.5)]
-            if new_player_kill(before, after):
-                for k in range(i, min(n, i + 6)):
-                    feed[k] = True
-    except Exception:
-        return a
+        except Exception:
+            failed += 1
+            continue
+        if new_player_kill(before, after):
+            for k in range(i, min(n, i + 6)):
+                feed[k] = True
+    if onsets and failed == len(onsets):
+        return a                                           # frames can't be read at all: keep the quick check
     a["feed"] = feed
     a["feed_checked"] = True
     return a
@@ -1462,7 +1468,7 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     for i in onsets:
         after = any(feed[i:min(n, i + int(4 / step) + 1)])
         before = any(feed[max(0, i - int(3 / step)):max(0, i - one // 2)])
-        streak_on = player_on and t[i] - t[player_on[-1]] <= 15.0
+        streak_on = (not a.get("feed_checked")) and player_on and t[i] - t[player_on[-1]] <= 15.0
         if after and (not before or streak_on):
             player_on.append(i)
     other_on = [i for i in onsets if i not in set(player_on)]
@@ -1549,6 +1555,7 @@ def score_reactions(a, live=(), count=3, min_gap=45.0, avoid=()):
         return []
     step = (t[-1] - t[0]) / (n - 1)
     own_mic = a.get("mic_track")
+    menu = a.get("menu") or [False] * n
     usual = _rolling_median(voice, max(2, int(30 / step)))
     jump = [voice[i] - usual[i] for i in range(n)]
     # with the mic mixed into the game sound, a reaction must be louder in the voice band than the game's bass,
@@ -1563,6 +1570,8 @@ def score_reactions(a, live=(), count=3, min_gap=45.0, avoid=()):
         sc = max(0.0, peak - 8.0) * 3.0 + sum(hot[lo:hi]) * 1.5
         if jump[i] < 10 or not clear[i]:
             sc *= 0.3                      # centre the pick on the loudest part
+        if menu[i]:
+            sc *= 0.4                      # the hangar or respawn screen is dull to watch: only huge ones stay
         scores.append(sc)
         kinds.append("reaction")
     for lt, kind in live:
@@ -3996,7 +4005,8 @@ class SettingsShell(ctk.CTkFrame):
             button.configure(fg_color=CARD if active else "transparent", text_color=TEXT if active else MUTED,
                              font=ctk.CTkFont(size=14, weight="bold" if active else "normal"))
             self.marks[key].configure(fg_color=ACCENT if active else SIDEBAR)
-        self.sections[name].tkraise()
+        pane = self.sections[name]
+        getattr(pane, "_parent_frame", pane).tkraise()   # a CTkScrollableFrame is gridded by its outer frame
 
 
 def su_section_title(parent, text):
