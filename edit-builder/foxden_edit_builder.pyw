@@ -11,6 +11,7 @@ laid out with your clips already linked. Polish it, then render. It never posts 
 Free: Python (tkinter comes with it; customtkinter is used when installed) and ffmpeg (winget install
 Gyan.FFmpeg). Also runs without a window:  pythonw foxden_edit_builder.pyw --auto [--date 2026-12-07]
 [--kind short|long] [--clips "D:\\FoxDen Clips"]
+[--picks "D:\\FoxDen Clips\\_resolve\\picks.txt"]   (Gallery picks: exactly those clips, in that order)
 """
 
 import csv
@@ -27,7 +28,7 @@ import urllib.parse
 from fractions import Fraction
 from xml.sax.saxutils import quoteattr
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 APP_NAME = "FoxDen Edit Builder"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "edit_builder_config.json")
@@ -405,19 +406,99 @@ def edit_kind(day, s):
     return "long" if day.weekday() in [int(x) for x in s["long_days"]] else "short"
 
 
-def build(s, day=None, kind=None, log_fn=print):
-    """Writes <clips>\\_resolve\\<date>\\<date>_<kind>.fcpxml (+ .otio, picks.txt). Returns the fcpxml path."""
+def read_picks(path, log_fn=print):
+    """Full clip paths from a Gallery picks file, in order. # starts a comment; missing files are skipped."""
+    out = []
+    with open(path, encoding="utf-8-sig") as f:
+        for line in f:
+            line = line.strip().strip('"')
+            if not line or line.startswith("#"):
+                continue
+            if os.path.isfile(line):
+                out.append(os.path.normpath(line))
+            else:
+                log_fn("  skipped (file not found): " + line)
+    return out
+
+
+def short_index(clips_dir):
+    """{short file name (lower case): moments.csv row} over every scan, newest scan winning."""
+    found = {}
+    for root, dirs, files in os.walk(clips_dir):
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith(".")]
+        if "moments.csv" not in files:
+            continue
+        mt = os.path.getmtime(os.path.join(root, "moments.csv"))
+        try:
+            rows = read_moments(root)
+        except Exception:
+            continue
+        for r in rows:
+            name = (r.get("vertical short") or "").strip().lower()
+            if name and (name not in found or mt > found[name][0]):
+                found[name] = (mt, r)
+    return {k: v[1] for k, v in found.items()}
+
+
+def picks_moments(paths, clips_dir):
+    """Moments for hand-picked clips: the peak from moments.csv when the clip is listed there."""
+    idx = short_index(clips_dir)
+    out = []
+    for p in paths:
+        r = idx.get(os.path.basename(p).lower())
+        m = {"type": "short", "path": p, "rec": os.path.basename(os.path.dirname(os.path.dirname(p))),
+             "t": 0.0, "score": 0.0, "kind": "pick", "picked": True}
+        if r is not None:
+            m["kind"] = (r.get("kind") or "pick").strip()
+            m["matched"] = True
+            try:
+                m["peak"] = float(r.get("peak in clip") or "")
+            except ValueError:
+                m["peak"] = None
+        m["label"] = "{} {}".format(m["kind"], os.path.splitext(os.path.basename(p))[0][-20:])
+        out.append(m)
+    return out
+
+
+def plan_picks(moments, s, info, kind):
+    """Hand-picked clips in the given order: cut around the peak when it's known, else use the whole clip."""
+    edits = []
+    for m in moments:
+        dur = info[m["path"]]["dur"]
+        if kind == "short" and m.get("peak") is not None:
+            a = max(0.3, m["peak"] - float(s["short_before"]))
+            b = min(dur - 0.45, m["peak"] + float(s["short_after"]))
+        elif kind == "short" and m.get("matched"):          # Clipper 1.0.x short: the hit sits at clip_before
+            edits += plan_short([dict(m, score=1.0, kind=m["kind"] if KIND_WEIGHT.get(m["kind"], 0) > 0 else "explosion")],
+                                dict(s, short_clips=1), info)
+            continue
+        else:
+            a, b = 0.0, dur
+        if b - a >= 1.0:
+            edits.append((m, a, b))
+    return edits
+
+
+def build(s, day=None, kind=None, log_fn=print, picks=None):
+    """Writes <clips>\\_resolve\\<date>\\<date>_<kind>.fcpxml (+ .otio, picks.txt). Returns the fcpxml path.
+    With picks (a Gallery picks file) it uses exactly those clips, in that order, and names the files <date>_picks."""
     day = day or dt.date.today()
-    kind = kind or edit_kind(day, s)
+    kind = kind or ("short" if picks else edit_kind(day, s))
     ff = find_ffmpeg(s.get("ffmpeg", ""))
     if not ff:
         raise RuntimeError("ffmpeg isn't installed. Open PowerShell and run:  winget install Gyan.FFmpeg")
     if not os.path.isdir(s["clips_dir"]):
         raise RuntimeError("Can't find the clips folder: " + s["clips_dir"])
-    log_fn(log("Building the {} edit for {} from {}".format(kind, day.isoformat(), s["clips_dir"])))
-    moments = gather(s, log_fn=log_fn)
-    want = "short" if kind == "short" else "long"
-    moments = [m for m in moments if m["type"] == want]
+    log_fn(log("Building the {} edit for {} from {}{}".format(kind, day.isoformat(), s["clips_dir"],
+                                                             " (Gallery picks)" if picks else "")))
+    if picks:
+        moments = picks_moments(read_picks(picks, log_fn), s["clips_dir"])
+        if not moments:
+            raise RuntimeError("None of the picked clips were found. Pick them again in the Gallery.")
+    else:
+        moments = gather(s, log_fn=log_fn)
+        want = "short" if kind == "short" else "long"
+        moments = [m for m in moments if m["type"] == want]
     if not moments:
         raise RuntimeError("No new Auto Clipper picks from the last {} hours. Run a scan first, or raise "
                            "'look back' in the settings.".format(s["lookback_hours"]))
@@ -428,7 +509,10 @@ def build(s, day=None, kind=None, log_fn=print):
         except Exception as e:
             log_fn("  skipped {}: {}".format(os.path.basename(m["path"]), e))
     moments = [m for m in moments if m["path"] in info and info[m["path"]]["dur"] > 1]
-    edits = plan_short(moments, s, info) if kind == "short" else plan_long(moments, s, info)
+    if picks:
+        edits = plan_picks(moments, s, info, kind)
+    else:
+        edits = plan_short(moments, s, info) if kind == "short" else plan_long(moments, s, info)
     if not edits:
         raise RuntimeError("Nothing good enough to cut today (only talking or menu moments).")
     first = info[edits[0][0]["path"]]
@@ -436,11 +520,11 @@ def build(s, day=None, kind=None, log_fn=print):
     fps = first["fps"]
     out_dir = os.path.join(s["clips_dir"], "_resolve", day.isoformat())
     os.makedirs(out_dir, exist_ok=True)
-    title = "FoxDen {} {}".format(day.isoformat(), "Short" if kind == "short" else "Long")
-    base = os.path.join(out_dir, "{}_{}".format(day.isoformat(), kind))
+    title = "FoxDen {} {}".format(day.isoformat(), "Picks" if picks else ("Short" if kind == "short" else "Long"))
+    base = os.path.join(out_dir, "{}_{}".format(day.isoformat(), "picks" if picks else kind))
     total = write_fcpxml(base + ".fcpxml", title, edits, info, width, height, fps)
     write_otio(base + ".otio", title, edits, info, fps)
-    with open(base + "_picks.txt", "w", encoding="utf-8") as f:
+    with open(base + ("_list.txt" if picks else "_picks.txt"), "w", encoding="utf-8") as f:
         f.write("{}  ({} clips, {} long, {}x{} @ {:.2f} fps)\n\n".format(title, len(edits), fmt_secs(float(total)),
                                                                        width, height, float(fps)))
         for n, (m, a, b) in enumerate(edits, 1):
@@ -579,10 +663,11 @@ def main(argv):
             kind = argv[argv.index("--kind") + 1]
         if "--clips" in argv:
             s["clips_dir"] = argv[argv.index("--clips") + 1]
+        picks = argv[argv.index("--picks") + 1] if "--picks" in argv else None
         if "--lookback" in argv:
             s["lookback_hours"] = float(argv[argv.index("--lookback") + 1])
         try:
-            print(build(s, day, kind))
+            print(build(s, day, kind, picks=picks))
             return 0
         except Exception as e:
             print(log("FAILED: {}".format(e)), file=sys.stderr)

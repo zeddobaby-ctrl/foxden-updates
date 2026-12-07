@@ -16,7 +16,9 @@ Why a timeline file? Resolve 21.1 (September 2026) made Python scripting Studio-
 2. In Resolve: **File > Import > Timeline**, then pick `D:\FoxDen Clips\_resolve\<date>\<date>_short.fcpxml` (or `_long`).
 3. The cut appears with your clips linked. Every clip keeps its full length as handles, so you can drag any edit point out.
 
-Without a window (for scheduled runs): `pythonw foxden_edit_builder.pyw --auto [--date 2026-12-07] [--kind short|long] [--clips "D:\FoxDen Clips"] [--lookback 36]`
+**Gallery picks (1.1.0+):** in the Auto Clipper's Gallery, press **+ Edit** on the clips you want, then **Make Resolve timeline**. The Clipper writes `D:\FoxDen Clips\_resolve\picks.txt` (one full clip path per line, `#` for comments) and runs this app with `--picks`. Exactly those clips go on the timeline, in that order. Each one is cut around its peak when the clip's `moments.csv` has one, and used whole when it doesn't. Missing files are skipped. The output is `_resolve\<date>\<date>_picks.fcpxml`, so it never overwrites the daily edit.
+
+Without a window (for scheduled runs): `pythonw foxden_edit_builder.pyw --auto [--date 2026-12-07] [--kind short|long] [--clips "D:\FoxDen Clips"] [--lookback 36] [--picks "D:\FoxDen Clips\_resolve\picks.txt"]`
 
 ## What it picks
 
