@@ -5,7 +5,8 @@ and writes a timeline file. In Resolve: File > Import > Timeline, pick the .fcpx
 laid out with your clips already linked. Polish it, then render. It never posts anything.
 
 - Short days (Mon/Tue/Thu/Fri/Sat): a ~30 s vertical 1080x1920 cut, one hit per clip, no captions.
-- Long days (Wed/Sun): a 16:9 cut of the best long-form stretches, in the order they happened.
+- Long days (Wed/Sun): a 16:9 YouTube cut, 10-20 min. It opens cold on the best player kill (no title card),
+  then plays every fight stretch that has a player kill in it, in the order it happened.
 - Every clip keeps its full length as handles, so you can drag any cut point out in Resolve.
 
 Free: Python (tkinter comes with it; customtkinter is used when installed) and ffmpeg (winget install
@@ -27,7 +28,7 @@ import urllib.parse
 from fractions import Fraction
 from xml.sax.saxutils import quoteattr
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 APP_NAME = "FoxDen Edit Builder"
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "edit_builder_config.json")
@@ -40,7 +41,12 @@ DEFAULTS = {
     "short_clips": 5,            # hits in a short
     "short_before": 4.5,         # seconds kept before each hit
     "short_after": 2.5,          # and after it
-    "long_minutes": 15,          # rough length of a long-form cut
+    "long_minutes": 15,          # aim for this long a long-form cut
+    "long_min_minutes": 10,      # below this, single kill clips are added to fill it out
+    "long_max_minutes": 20,      # never longer than this
+    "long_lookback_hours": 96,   # long days look back further: everything since the last long day
+    "cold_before": 3.5,          # cold open: seconds before the best player kill
+    "cold_after": 3.0,           # and after it
     "long_days": [2, 6],         # Wed, Sun (Monday = 0)
     "clip_before": 30,           # where the hit sits in an Auto Clipper short (its seconds_before)
     "clip_after": 15,
@@ -189,17 +195,19 @@ def flagged(r):
     return (r.get("target") or "").strip().lower() in ("bot", "ai or assist", "ai", "assist")
 
 
-def gather(s, now=None, log_fn=print):
-    """All usable moments from scans newer than lookback_hours: list of dicts."""
+def gather(s, now=None, log_fn=print, lookback=None):
+    """All usable moments from scans newer than lookback hours: list of dicts."""
     now = now or dt.datetime.now()
-    since = (now - dt.timedelta(hours=float(s["lookback_hours"]))).timestamp()
+    since = (now - dt.timedelta(hours=float(lookback or s["lookback_hours"]))).timestamp()
     clips_dir = s["clips_dir"]
     skip = load_skip(clips_dir)
     out = []
     for rec, (folder, mtime) in sorted(scan_folders(clips_dir).items()):
         if mtime < since:
             continue
-        for r in read_moments(folder):
+        rows = read_moments(folder)
+        has_target = bool(rows) and "target" in rows[0]     # Clipper 1.1.0+ reads the kill feed
+        for r in rows:
             if flagged(r) or {(r.get("vertical short") or "").lower(), (r.get("long-form segment") or "").lower()} & skip:
                 continue
             kind = (r.get("kind") or "").strip()
@@ -210,6 +218,16 @@ def gather(s, now=None, log_fn=print):
                 peak = float(r.get("peak in clip") or "")   # Clipper 1.1.0+: shorts are fitted to each fight
             except ValueError:
                 peak = None
+            target = (r.get("target") or "").strip().lower()
+            # player kill: kill feed confirmed (1.1.0+); older scans can only go by the kind of moment
+            player = target == "player" if has_target else "kill" in kind.lower()
+            hl = (r.get("horizontal highlight") or "").strip()
+            if hl and not is_dupe(hl) and player and " to " not in t:
+                p = os.path.join(folder, "highlights", hl)
+                if os.path.isfile(p):
+                    out.append({"type": "highlight", "path": p, "kind": kind, "score": score, "rec": rec,
+                                "t": secs(t), "peak": peak, "player": True, "confirmed": has_target,
+                                "label": "{} {}".format(kind, t)})
             if short and not is_dupe(short):
                 p = os.path.join(folder, "shorts", short)
                 if os.path.isfile(p):
@@ -219,9 +237,9 @@ def gather(s, now=None, log_fn=print):
             if longseg and not is_dupe(longseg):
                 p = os.path.join(folder, "long", longseg)
                 if os.path.isfile(p):
-                    a = secs(t.split(" to ")[0]) if " to " in t else 0.0
+                    a, b = (secs(t.split(" to ")[0]), secs(t.split(" to ")[1])) if " to " in t else (0.0, 0.0)
                     out.append({"type": "long", "path": p, "kind": kind, "score": score, "rec": rec, "t": a,
-                                "label": "{} {}".format(kind, t)})
+                                "t_end": b, "label": "fight {}".format(t)})
         log_fn("  {}: {}".format(rec, os.path.relpath(folder, clips_dir)))
     # live clips Zeddo or chat asked for by hand (no moments.csv for those)
     for name in sorted(os.listdir(clips_dir)) if os.path.isdir(clips_dir) else []:
@@ -276,19 +294,74 @@ def plan_short(moments, s, info):
 
 
 def plan_long(moments, s, info):
-    """[(moment, 0, full length)]: best long-form stretches up to long_minutes, in the order they happened."""
-    cands = sorted([m for m in moments if m["type"] == "long"], key=lambda m: m["score"], reverse=True)
-    budget, total, keep = float(s["long_minutes"]) * 60, 0.0, []
-    for m in cands:
+    """[(moment, in, out)] for a 16:9 YouTube cut. Player kills only, no title card:
+    1. cold open: the best player kill, a few seconds either side of the hit;
+    2. every fight stretch (Clipper long-form segment) that has a player kill in it, strongest first until the
+       target length, then put back in the order it happened;
+    3. if that's still under long_min_minutes, single player-kill clips not already covered fill it out."""
+    kills = sorted([m for m in moments if m["type"] == "highlight" and m.get("player")], key=weight, reverse=True)
+    if not kills:
+        return []
+    target, low, high = (float(s[k]) * 60 for k in ("long_minutes", "long_min_minutes", "long_max_minutes"))
+
+    def kills_in(seg):
+        return [k for k in kills if k["rec"] == seg["rec"] and seg["t"] - 2 <= k["t"] <= seg["t_end"] + 2]
+
+    segs = []
+    for m in moments:
+        if m["type"] == "long":
+            k = kills_in(m)
+            if k:
+                m["kills"] = len(k)
+                m["label"] = "{} ({} player kill{})".format(m["label"], len(k), "" if len(k) == 1 else "s")
+                segs.append(m)
+    segs.sort(key=lambda m: (m["kills"], m["score"]), reverse=True)
+    body, total = [], 0.0
+    for m in segs:
         d = info[m["path"]]["dur"]
-        if total and total + d > budget * 1.15:
+        if total + d > high:
             continue
-        keep.append(m)
+        body.append((m, 0.0, d))
         total += d
-        if total >= budget:
+        if total >= target:
             break
-    keep.sort(key=lambda m: (m["rec"], m["t"]))
-    return [(m, 0.0, info[m["path"]]["dur"]) for m in keep]
+    covered = {id(k) for m, _a, _b in body for k in kills_in(m)}
+    if total < low:                           # not enough fight stretches: add single kills
+        for k in kills:
+            if id(k) in covered:
+                continue
+            d = info[k["path"]]["dur"]
+            if total + d > high:
+                continue
+            body.append((k, 0.3, max(0.6, d - 0.45)))   # clear of the Clipper's fades
+            total += d
+            if total >= target:
+                break
+    body.sort(key=lambda e: (e[0]["rec"], e[0]["t"]))
+    best = kills[0]
+    dur = info[best["path"]]["dur"]
+    hit = min(best["peak"], dur) if best.get("peak") is not None else min(float(s["clip_before"]), dur)
+    a = max(0.3, hit - float(s["cold_before"]))
+    b = min(dur - 0.45, hit + float(s["cold_after"]))
+    cold = dict(best, label="cold open: " + best["label"])
+    return ([(cold, a, b)] if b - a >= 1.0 else []) + body
+
+
+def chapters(edits, s):
+    """YouTube chapter lines for the description: one per fight, the first at 0:00 (it covers the cold open),
+    each at least 10 s long as YouTube requires."""
+    lines, t, n, last = [], 0.0, 0, -10.0
+    for m, a, b in edits:
+        if not m["label"].startswith("cold open"):
+            n += 1
+            kills = m.get("kills", 1)
+            at = 0.0 if n == 1 else t
+            if n == 1 or at - last >= 10:
+                lines.append("{}:{:02d} Fight {}: {} player kill{}".format(int(at // 60), int(at % 60), n, kills,
+                                                                           "" if kills == 1 else "s"))
+                last = at
+        t += b - a
+    return lines
 
 
 # --------------------------------------------------------------- writers ----
@@ -415,12 +488,13 @@ def build(s, day=None, kind=None, log_fn=print):
     if not os.path.isdir(s["clips_dir"]):
         raise RuntimeError("Can't find the clips folder: " + s["clips_dir"])
     log_fn(log("Building the {} edit for {} from {}".format(kind, day.isoformat(), s["clips_dir"])))
-    moments = gather(s, log_fn=log_fn)
-    want = "short" if kind == "short" else "long"
-    moments = [m for m in moments if m["type"] == want]
+    hours = s["lookback_hours"] if kind == "short" else s.get("long_lookback_hours", 96)
+    moments = gather(s, log_fn=log_fn, lookback=hours)
+    want = ("short",) if kind == "short" else ("long", "highlight")
+    moments = [m for m in moments if m["type"] in want]
     if not moments:
         raise RuntimeError("No new Auto Clipper picks from the last {} hours. Run a scan first, or raise "
-                           "'look back' in the settings.".format(s["lookback_hours"]))
+                           "'look back' in the settings.".format(hours))
     info = {}
     for m in moments:
         try:
@@ -430,7 +504,8 @@ def build(s, day=None, kind=None, log_fn=print):
     moments = [m for m in moments if m["path"] in info and info[m["path"]]["dur"] > 1]
     edits = plan_short(moments, s, info) if kind == "short" else plan_long(moments, s, info)
     if not edits:
-        raise RuntimeError("Nothing good enough to cut today (only talking or menu moments).")
+        raise RuntimeError("Nothing good enough to cut today (only talking or menu moments)." if kind == "short"
+                           else "No player kills in the last {} hours of Auto Clipper scans.".format(hours))
     first = info[edits[0][0]["path"]]
     width, height = (1080, 1920) if kind == "short" else (max(first["w"], 1920), max(first["h"], 1080))
     fps = first["fps"]
@@ -446,6 +521,15 @@ def build(s, day=None, kind=None, log_fn=print):
         for n, (m, a, b) in enumerate(edits, 1):
             f.write("{:2d}. {:<28} {} to {}  {}\n".format(n, m["label"], fmt_secs(a), fmt_secs(b),
                                                          os.path.relpath(m["path"], s["clips_dir"])))
+        if kind == "long":
+            if float(total) < float(s["long_min_minutes"]) * 60:
+                f.write("\nTOO SHORT: only {} of player-kill footage in the last {} hours, under the {} min minimum "
+                        "for a long video. Stream more, rescan, or post a short instead.\n".format(
+                            fmt_secs(float(total)), hours, s["long_min_minutes"]))
+            if not all(m.get("confirmed", True) for m, _a, _b in edits):
+                f.write("\nHeads up: some scans are from before Clipper 1.1.0, so their kills aren't checked against "
+                        "the kill feed (could be AI or AAA kills). Watch those clips.\n")
+            f.write("\nYouTube chapters (paste into the description):\n" + "\n".join(chapters(edits, s)) + "\n")
         f.write("\nIn DaVinci Resolve: File > Import > Timeline, pick {}\n".format(os.path.basename(base) + ".fcpxml"))
     log_fn(log("Done: {} clips, {} long -> {}".format(len(edits), fmt_secs(float(total)), base + ".fcpxml")))
     return base + ".fcpxml"
@@ -580,7 +664,7 @@ def main(argv):
         if "--clips" in argv:
             s["clips_dir"] = argv[argv.index("--clips") + 1]
         if "--lookback" in argv:
-            s["lookback_hours"] = float(argv[argv.index("--lookback") + 1])
+            s["lookback_hours"] = s["long_lookback_hours"] = float(argv[argv.index("--lookback") + 1])
         try:
             print(build(s, day, kind))
             return 0
