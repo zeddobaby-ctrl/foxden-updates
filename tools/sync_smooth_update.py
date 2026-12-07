@@ -1,4 +1,4 @@
-"""Copy tools/smooth_update_block.py into both apps (between its begin/end markers).
+"""Copy tools/smooth_update_block.py into every app (between its begin/end markers).
 
 Run from anywhere:  python tools/sync_smooth_update.py
 First time only, an app without the markers gets the block inserted just before the anchor line below."""
@@ -11,6 +11,7 @@ END = "# ==== FoxDen smooth updates: end"
 TARGETS = {
     "switcher.pyw": "class SettingsPage(ctk.CTkFrame):",
     "clipper/foxden_clipper_beta.pyw": "class ClipperSettingsPage(ctk.CTkFrame):",
+    "launcher/foxden_launcher.pyw": "# ================================================================ window ====",
 }
 
 
