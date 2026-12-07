@@ -516,7 +516,8 @@ class SettingsShell(ctk.CTkFrame):
             button.configure(fg_color=CARD if active else "transparent", text_color=TEXT if active else MUTED,
                              font=ctk.CTkFont(size=14, weight="bold" if active else "normal"))
             self.marks[key].configure(fg_color=ACCENT if active else SIDEBAR)
-        self.sections[name].tkraise()
+        pane = self.sections[name]
+        getattr(pane, "_parent_frame", pane).tkraise()   # a CTkScrollableFrame is gridded by its outer frame
 
 
 def su_section_title(parent, text):
