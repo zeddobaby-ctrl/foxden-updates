@@ -1,17 +1,15 @@
 {
-  "version": "0.2.21.0",
+  "version": "0.2.21.1",
   "notes": [
-    "The app has its own fox icon on the taskbar, window and sidebar",
-    "Settings: General and OBS connection open when you click them",
-    "Themes opens your theme straight away, with one simple table of the scene's sources",
-    "Starting Soon shows your current screen and updates OBS straight away; Scene Builder loads scenes by itself",
-    "Reactions and AI Overlays are simpler, and pages open faster without flicker"
+    "Scene Builder: move your camera in one tap (bottom right, top left, big, full screen) and its border follows",
+    "Scene Builder no longer lags: the scene picture loads in the background and clicks don't redraw the whole list",
+    "Dragging layers yourself is still there, under Fine-tune"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/f1fd4f57c209930a4b292105875ceee53e99a002/switcher.pyw",
-      "sha256": "8b848295fd2b0146df2f78304cf49393cf2b192d254e9b6aed085aeccbc11836"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/6b8521508491a06c832c91bfe3334c13d527c58e/switcher.pyw",
+      "sha256": "ee03965df82c297eeac61b095c05d7efa97af047394b7e5ebaa4fc164ab57fcf"
     }
   ]
 }
