@@ -45,7 +45,7 @@ try:
 except Exception:          # no tray add-on (or no desktop to show it on): the window still works
     pystray = None
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_NAME = "FoxDen Launcher"
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/launcher/release.json"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -59,6 +59,7 @@ RUN_NAME = "FoxDen Launcher"
 TICK_MS = 1000
 
 LAUNCHER_RELEASE_NOTES = [
+    "Fixed: clicking a section in Settings (Folders, About and updates) now opens it",
     "New app: one tray icon that starts FoxDen Switcher and the Auto Clipper when OBS opens",
     "Stream-day mode: one button opens OBS, starts the apps and the BetterTok listener, and checks everything is ready",
     "Stream recap after every stream: kills, clips, Twitch chat peaks and TikTok stats",
@@ -1952,7 +1953,8 @@ class SettingsShell(ctk.CTkFrame):
             button.configure(fg_color=CARD if active else "transparent", text_color=TEXT if active else MUTED,
                              font=ctk.CTkFont(size=14, weight="bold" if active else "normal"))
             self.marks[key].configure(fg_color=ACCENT if active else SIDEBAR)
-        self.sections[name].tkraise()
+        pane = self.sections[name]
+        getattr(pane, "_parent_frame", pane).tkraise()   # a scrollable pane must raise its outer frame
 
 
 def su_section_title(parent, text):
