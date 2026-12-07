@@ -1,7 +1,8 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.1",
   "channel": "release",
   "notes": [
+    "Fixed: clicking a section in Settings (Folders, About and updates) now opens it",
     "New app: one tray icon that starts FoxDen Switcher and the Auto Clipper when OBS opens",
     "Stream-day mode: one button opens OBS, starts the apps and the BetterTok listener, and checks everything is ready",
     "Stream recap after every stream: kills, clips, Twitch chat peaks and TikTok stats, plus the Auto Clipper's scan when it finishes"
@@ -9,8 +10,8 @@
   "files": [
     {
       "path": "foxden_launcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/93435fac8433a1196f62af87bff117b7459cb87e/launcher/foxden_launcher.pyw",
-      "sha256": "1d32566dd2f8a8098012548da0b445765606d3ccc9453ed4d4d5506feeefa644"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/76413b3c19e96a42182f09c3fd06d6c767a557f5/launcher/foxden_launcher.pyw",
+      "sha256": "0ed2979553fd8f79f2afcefe31926f25f5210e943f2e95c3a96a33032388f8dc"
     }
   ]
 }
