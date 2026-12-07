@@ -340,7 +340,7 @@ class Screens(unittest.TestCase):
 
 # --------------------------------------------------------------- recording scan
 
-#  0- 40  hangar (menu, quiet)
+#  0- 40  hangar (menu, quiet), you laugh out loud at 20 (a reaction worth a clip, no kill)
 # 40-140  match: a loud talking bit at 60, 3 booms at 70, a red warning at 85 and a wide red strip at 90
 #         (neither is a kill), a kill at 100 (red text, no booms: AI target)
 # 140-170 match: big fight at 150-153 ...
@@ -349,7 +349,7 @@ class Screens(unittest.TestCase):
 # 206-246 match again, an AI kill at 221 (kill text, no kill feed line): not a highlight
 # 246-286 spectating after the last life: menu panel, game sound, moving picture
 SEGMENTS = [
-    ("menu", 40, []),
+    ("menu", 40, [(20, "yell")]),
     ("game", 100, [(30, "boom"), (31.5, "boom"), (33, "boom"), (45, "warn"), (50, "strip"), (60, "kill")]),
     ("game", 30, [(18, "boom"), (19, "boom"), (20, "boom"), (21, "boom"), (22, "boom")]),
     ("card", 6, []),
@@ -453,6 +453,21 @@ class Scan(unittest.TestCase):
         self.assertFalse(any(215 <= m["t"] <= 245 and "kill" in m["kind"] for m in moments), kinds)
         # nothing from the hangar, the respawn map or spectating
         self.assertFalse(any(t < 40 or 176 <= t <= 206 or t >= 246 for t in times), kinds)
+
+    def test_reactions_found_anywhere(self):
+        r = ac.score_reactions(self.a, count=3)
+        self.assertTrue(any(18 <= m["t"] <= 24 and m["kind"] == "reaction" for m in r), r)
+        self.assertFalse(any(148 <= m["t"] <= 156 for m in r), r)      # the explosions are not reactions
+        m = [x for x in r if 18 <= x["t"] <= 24][0]
+        self.assertLessEqual(m["window"][0], m["t"] - 10)                # shows the setup
+
+    def test_mix_keeps_kills_and_adds_reactions(self):
+        combat = [{"t": 100.0, "score": 80, "kind": "kill", "target": "player"},
+                  {"t": 200.0, "score": 60, "kind": "big fight", "target": ""},
+                  {"t": 300.0, "score": 55, "kind": "big fight", "target": ""}]
+        reactions = [{"t": 20.0, "score": 30, "kind": "reaction", "window": (8, 26)}]
+        out = ac.mix_moments(combat, reactions, 3)
+        self.assertEqual([m["t"] for m in out], [20.0, 100.0, 200.0])
 
     def test_kill_streak(self):
         t = [i * 0.5 for i in range(400)]

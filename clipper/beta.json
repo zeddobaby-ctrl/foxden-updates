@@ -1,17 +1,18 @@
 {
-  "version": "1.2.1",
+  "version": "1.2.2",
   "channel": "beta",
   "notes": [
-    "Player kills only, checked frame by frame in the kill feed: AI targets like 'Light AA' and 'AAA' no longer count",
-    "Clips end before the scoreboard or respawn screen and start a beat earlier",
-    "Fights with no kill and no death only make a clip when they're really big",
-    "Gallery: Delete sends a clip to the Recycle Bin; + Edit and 'Make Resolve timeline' send picks to the Edit Builder"
+    "Clips important moments, not just kills: your big laughs, yells and hype (in a match, in the hangar or on Just Chatting) and chat moments",
+    "Every stream gives a mix: all your player kills plus the best reactions, fights and deaths",
+    "Reaction clips show the setup (about 12 s before) and the payoff",
+    "Reads your voice from a mic-only recording track when OBS records one (Audio Track 2)",
+    "Everything from 1.2.1: frame-checked player kills, cleaner endings, gallery Delete and send to Resolve"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/02cfdc89922b4893aee2ea3176537e612370bbbd/clipper/foxden_clipper_beta.pyw",
-      "sha256": "601fc8160ec46afdee4cebae36e278f3f20c56466636846c488c16c3dfa11406"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/fd2725c97afbd1534a34828a732f8c0b478c691c/clipper/foxden_clipper_beta.pyw",
+      "sha256": "a50534958402d11a83716fb93b6bafa1026e617365d0ef66c3eb31a94f05e85e"
     }
   ]
 }

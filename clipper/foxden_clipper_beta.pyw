@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -480,6 +480,8 @@ CLIPPER_DEFAULTS = {
     "smart_length": True,        # fit each clip to its fight: starts a beat before the first shot, ends after the last
     "min_seconds": 15,           # shortest clip when the fight is short (longest = seconds before + after)
     "fades": True,               # quick fade in and out on vertical clips so they start and end smoothly
+    "clip_reactions": True,      # scans also pick your big reactions (laughs, yells, hype) and chat moments
+    "mic_track": "auto",         # recording track with only your mic (OBS 2nd track); auto = track 2 if there is one
 }
 
 MOMENT_WEIGHT = {   # how much a live-logged moment boosts that spot when the recording is scanned
@@ -1040,7 +1042,13 @@ def _read_meta(path, key):
     return out
 
 
-def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
+def audio_tracks(ffmpeg, path):
+    """How many sound tracks a recording has."""
+    err = _run([ffmpeg, "-hide_banner", "-i", path], timeout=60).stderr.decode("utf-8", "ignore")
+    return len(re.findall(r"Stream #\d+:\d+.*?: Audio:", err))
+
+
+def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None, mic_track=None):
     """One pass over a recording: per half second, the deep boom level (explosions, shots), the voice level
     (talking) and how much the picture moves (menus, hangar and loading screens barely move).
     Returns {"t": [...], "bass": [...], "voice": [...], "full": [...], "motion": [...]}."""
@@ -1048,7 +1056,12 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
     path = os.path.abspath(path)
     duration = probe(ffmpeg, path)[2]
     work = tempfile.mkdtemp(prefix="foxden_scan_")
-    graph = ("[0:a:{tr}]aresample=8000,asplit=3[a1][a2][a3];"
+    # the voice level comes from the mic's own track when the recording has one (OBS: a 2nd track with only
+    # the mic), else from the mid band of the mixed track
+    voice_src = ("[0:a:{}]aresample=8000[a3];".format(int(mic_track)) if mic_track is not None
+                 else "")
+    graph = (voice_src + ("[0:a:{tr}]aresample=8000,asplit=2[a1][a2];" if mic_track is not None
+                          else "[0:a:{tr}]aresample=8000,asplit=3[a1][a2][a3];") +
              "[a1]asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
              "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=full.txt[o1];"
              "[a2]lowpass=f=140,lowpass=f=140,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
@@ -1130,7 +1143,7 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None):
                for i in range(min(len(x) for x in tray))] if all(tray) else []
     return {"t": times, "full": [full[i][1] for i in range(n)], "bass": [bass[i][1] for i in range(n)],
             "voice": [voice[i][1] for i in range(n)], "motion": mot,
-            "spread": [v / 2.55 for v in carry(spread)], "has_motion": bool(motion),
+            "spread": [v / 2.55 for v in carry(spread)], "has_motion": bool(motion), "mic_track": mic_track is not None,
             "menu": [v >= 0.5 for v in carry(menu_kf)] if menu_kf else [False] * n,
             "kill": _kill_series(carry, kill, side) if kill else [0.0] * n,
             "feed": _feed_series(carry, feed, n)}
@@ -1522,6 +1535,76 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     return sorted(picked, key=lambda p: p["t"]), in_game
 
 
+REACTION_LIVE = {"manual": 30.0, "obs hotkey": 30.0, "chat clip": 30.0, "funny moment": 25.0, "chat hype": 20.0,
+                 "close call": 15.0, "loud moment": 10.0}
+
+
+def score_reactions(a, live=(), count=3, min_gap=45.0, avoid=()):
+    """Your big reactions: laughing, yelling, hype, rage. A sudden jump of your voice well above how you were
+    just talking, held for a moment, plus what chat and the live clipper flagged. Works anywhere: in a match,
+    in the hangar or on Just Chatting. Returns [{"t", "score", "kind", "window": (start, stop)}] by time."""
+    t, voice, bass = a["t"], a["voice"], a["bass"]
+    n = len(t)
+    if n < 40:
+        return []
+    step = (t[-1] - t[0]) / (n - 1)
+    own_mic = a.get("mic_track")
+    usual = _rolling_median(voice, max(2, int(30 / step)))
+    jump = [voice[i] - usual[i] for i in range(n)]
+    # with the mic mixed into the game sound, a reaction must be louder in the voice band than the game's bass,
+    # so explosions and gunfire don't count as yelling
+    clear = [own_mic or voice[i] - bass[i] >= 0 for i in range(n)]
+    hot = [1 if jump[i] >= 8 and clear[i] else 0 for i in range(n)]
+    span = max(1, int(3 / step))
+    scores, kinds = [], []
+    for i in range(n):
+        lo, hi = max(0, i - span), min(n, i + span + 1)
+        peak = max(jump[j] for j in range(lo, hi) if clear[j]) if any(clear[lo:hi]) else 0.0
+        sc = max(0.0, peak - 8.0) * 3.0 + sum(hot[lo:hi]) * 1.5
+        if jump[i] < 10 or not clear[i]:
+            sc *= 0.3                      # centre the pick on the loudest part
+        scores.append(sc)
+        kinds.append("reaction")
+    for lt, kind in live:
+        base = kind.split(" by ")[0]
+        w = REACTION_LIVE.get(base)
+        if not w:
+            continue
+        for i in range(max(0, int((lt - t[0] - 10) / step)), min(n, int((lt - t[0] + 2) / step) + 1)):
+            scores[i] += w * (1.0 - 0.02 * abs(t[i] - lt))
+            kinds[i] = base if base not in ("manual", "obs hotkey", "loud moment") else kinds[i]
+    order = sorted(range(n), key=lambda i: scores[i], reverse=True)
+    picked = []
+    for i in order:
+        if scores[i] < 25 or len(picked) >= count:
+            break
+        if all(abs(t[i] - p["t"]) >= min_gap for p in picked) and all(abs(t[i] - x) >= min_gap for x in avoid):
+            # a reaction needs its setup: what happened before it, then a beat after
+            start = max(0.0, t[i] - 12.0)
+            picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i], "target": "",
+                           "window": (start, t[i] + 6.0)})
+    return sorted(picked, key=lambda p: p["t"])
+
+
+def mix_moments(combat, reactions, count):
+    """The shorts for one recording: every kill of yours, then the best of the rest (fights, deaths,
+    reactions, chat moments) so a stream gives a mix, not only kills."""
+    kills = [m for m in combat if m.get("target") == "player"]
+    rest = sorted([m for m in combat if m not in kills] + list(reactions), key=lambda m: m["score"], reverse=True)
+    # reactions get at least a third of the slots when there are good ones
+    want_r = min(len(reactions), max(1, count // 3)) if reactions else 0
+    out = list(kills[:count])
+    for m in [m for m in rest if m in reactions][:want_r]:
+        if len(out) < count:
+            out.append(m)
+    for m in rest:
+        if len(out) >= count:
+            break
+        if m not in out:
+            out.append(m)
+    return sorted(out, key=lambda m: m["t"])
+
+
 def life_ends(a, t0, within=25.0):
     """When a fight ends your life, War Thunder shows the 'Destroyed by' card for a few seconds and then a menu
     (respawn map, spectator or hangar); a match ending goes to the results the same way. Returns the time the
@@ -1639,7 +1722,13 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
     prog = on_progress or (lambda p: None)
     size = probe(ff, path)
     start_wall = os.path.getmtime(path) - size[2]
-    a = combat_analysis(ff, path, 0, lambda p: prog(p * 0.4), stop)
+    mic = s.get("mic_track", "auto")
+    if mic == "auto":
+        try:
+            mic = 1 if audio_tracks(ff, path) >= 2 else None
+        except Exception:
+            mic = None
+    a = combat_analysis(ff, path, 0, lambda p: prog(p * 0.4), stop, mic_track=mic)
     if stop is not None and stop.is_set():
         return None
     verify_kills(ff, path, a, stop=stop)        # player kills only: read the kill feed frame by frame
@@ -1647,6 +1736,9 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
         return None
     length = s["seconds_before"] + s["seconds_after"]
     moments, in_game = score_combat(a, live, s["scan_count"], max(45.0, length))
+    if s.get("clip_reactions", True):
+        reactions = score_reactions(a, live, max(2, s["scan_count"] // 2), 45.0, [m["t"] for m in moments])
+        moments = mix_moments(moments, reactions, s["scan_count"])
     folder = os.path.join(base, slug(os.path.splitext(os.path.basename(path))[0], 40))
     if not moments:
         return 0, 0, folder
@@ -1664,7 +1756,10 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
         prog(0.4 + 0.6 * i / steps)
         t = m["t"]
         start, clip_len = clip_start(m, s["seconds_before"], length), length
-        if s.get("smart_length", True):
+        if m.get("window"):
+            start = m["window"][0]
+            clip_len = min(size[2] or 1e9, m["window"][1]) - start
+        elif s.get("smart_length", True):
             start, clip_end = action_window(a, t, m.get("end"), float(s.get("min_seconds", 15)), length,
                                             duration=size[2])
             clip_len = clip_end - start
