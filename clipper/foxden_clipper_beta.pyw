@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -49,6 +49,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(HERE, "auto_clipper_beta_config.json" if CHANNEL == "beta" else "auto_clipper_config.json")
 SWITCHER_CONFIG = os.path.join(HERE, "config.json")
 CRED_TARGET = "FoxDenAutoClipper/OBS"
+UPDATE_PENDING_PATH = os.path.join(HERE, "backups", "INSTALL_PENDING.json")
 SINGLE_INSTANCE_PORT = 47861
 TICK_MS = 1500
 RECONNECT_EVERY = 3
@@ -3164,54 +3165,663 @@ class GalleryPage(ctk.CTkFrame):
             self.reload()
 
 
+# ==== FoxDen smooth updates: begin ==========================================================
+# Shared by FoxDen Switcher and the FoxDen Auto Clipper. Edit tools/smooth_update_block.py in the
+# repo, then run tools/sync_smooth_update.py, so both apps keep the exact same code.
+# It expects the host app to define: ctk, tk, HERE, colours (BG, CARD, CARD2, ACCENT, ACCENT_HOVER,
+# ON_ACCENT, PURPLE, PURPLE_SOFT, LAVENDER, TEXT, MUTED, SIDEBAR, BORDER, GREEN, RED, AMBER, SUNSET),
+# make_button, make_label, gradient_strip, and the stdlib modules it imports.
+
+SU_ACTIVE = ("checking", "downloading", "installing", "restarting")
+
+
+def su_ver_tuple(text):
+    parts = []
+    for piece in str(text).strip().lstrip("vV").split("."):
+        digits = "".join(ch for ch in piece if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+def su_notes(raw):
+    """Changelog notes as a clean list of lines (manifests may give a list or one string)."""
+    if isinstance(raw, (list, tuple)):
+        items = [str(n).strip() for n in raw]
+    else:
+        items = [line.strip().lstrip("•-* ").strip() for line in str(raw or "").splitlines()]
+    return [n[:300] for n in items if n][:20]
+
+
+def su_fetch(url, user_agent, limit=1_000_000, timeout=15, progress=None):
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent, "Cache-Control": "no-cache"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        try:
+            total = int(getattr(resp, "headers", {}).get("Content-Length") or 0)
+        except Exception:
+            total = 0
+        chunks, got = [], 0
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            got += len(chunk)
+            if got > limit:
+                raise ValueError("The download was bigger than expected, so it was stopped.")
+            if progress and total:
+                progress(min(got / total, 1.0))
+        return b"".join(chunks)
+
+
+def su_plan(manifest, base, allowed):
+    """Check every file the manifest lists before anything is downloaded."""
+    files = manifest.get("files") or []
+    if not files:
+        raise ValueError("This update lists no files.")
+    base = Path(base).resolve()
+    plan = []
+    for f in files:
+        rel = str(f.get("path", "")).replace("\\", "/")
+        target = (base / rel).resolve()
+        ok = (rel and not rel.startswith("/") and ".." not in Path(rel).parts and base in target.parents and
+              allowed(rel, target) and str(f.get("url", "")).lower().startswith("https://") and
+              len(str(f.get("sha256", ""))) == 64)
+        if not ok:
+            raise ValueError("The update lists a file this app won't install: {}".format(rel or "(empty)"))
+        plan.append((rel, target, f["url"], str(f["sha256"]).lower()))
+    return plan
+
+
+def su_install(blobs, base, from_version, to_version, pending_path):
+    """Back up what gets replaced (backups\\v<old>), then swap each file in atomically.
+    A marker file lets the next start undo a half-finished install (PC switched off mid-way)."""
+    base = Path(base).resolve()
+    backup = base / "backups" / ("v" + from_version)
+    for rel, target, data in blobs:
+        if target.exists():
+            dest = backup / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(target, dest)
+    backup.mkdir(parents=True, exist_ok=True)
+    os.makedirs(os.path.dirname(pending_path), exist_ok=True)
+    tmp = pending_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"from": from_version, "to": to_version, "backup": str(backup)}, f)
+    os.replace(tmp, pending_path)
+    for rel, target, data in blobs:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        new = target.with_name(target.name + ".new")
+        with open(new, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(new, target)
+    os.remove(pending_path)
+    return backup
+
+
+def su_recover(pending_path, base):
+    """Run at start-up. Returns a note for the user if a cut-off install had to be undone, else ""."""
+    if not os.path.exists(pending_path):
+        return ""
+    note = ""
+    try:
+        with open(pending_path, "r", encoding="utf-8") as f:
+            info = json.load(f)
+        backup = Path(info["backup"])
+        base = Path(base).resolve()
+        if backup.is_dir():
+            for f in backup.rglob("*"):
+                if f.is_file():
+                    target = (base / f.relative_to(backup)).resolve()
+                    if base in target.parents:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = target.with_name(target.name + ".new")
+                        shutil.copy2(f, tmp)
+                        os.replace(tmp, target)
+        note = "An update was cut off last time, so v{} was put back. Close the app fully and open it again.".format(
+            info.get("from", "?"))
+    except Exception as exc:
+        return "An update was cut off and could not be undone by itself ({}). Use Settings > About > " \
+               "Restore previous version.".format(exc)
+    try:
+        os.remove(pending_path)
+    except OSError:
+        pass
+    return note
+
+
+class SmoothUpdater:
+    """One-click updates: check -> download in the background -> install -> restart by itself.
+
+    States: idle, checking, latest, downloading, ready, waiting (app busy, installs when free),
+    installing, restarting, error. Pages subscribe with on_change(callback)."""
+
+    def __init__(self, app, name, version, url, user_agent, allowed, pending_path, restart,
+                 busy=None, busy_text="", base=None):
+        self.app = app
+        self.name = name
+        self.version = version
+        self.url = url                    # a string, or a function returning one (the Switcher's link can change)
+        self.user_agent = user_agent
+        self.allowed = allowed
+        self.pending_path = pending_path
+        self.restart = restart            # restart(): start a fresh copy that waits for this one, then quit
+        self.busy = busy                  # busy(): True while installing now would interrupt something
+        self.busy_text = busy_text
+        self.base = base or HERE
+        self.state = "idle"
+        self.manifest = None
+        self.plan = None
+        self.blobs = None
+        self.progress = 0.0
+        self.error = ""
+        self.want_install = False
+        self.checked_at = ""
+        self._listeners = []
+        self._result = None
+        self._silent = False
+
+    # -- state ---------------------------------------------------------------
+    @property
+    def new_version(self):
+        return str((self.manifest or {}).get("version", ""))
+
+    @property
+    def new_notes(self):
+        return su_notes((self.manifest or {}).get("notes"))
+
+    def on_change(self, callback):
+        self._listeners.append(callback)
+        callback(self)
+
+    def _set(self, state, **fields):
+        self.state = state
+        for key, value in fields.items():
+            setattr(self, key, value)
+        for callback in list(self._listeners):
+            try:
+                callback(self)
+            except Exception:
+                pass
+
+    def _run(self, work, done, poll_ms=150):
+        """Run work() on a thread; call done(kind, payload) back on the Tk thread."""
+        box = {}
+
+        def runner():
+            try:
+                box["r"] = ("ok", work())
+            except Exception as exc:
+                box["r"] = ("err", str(exc) or exc.__class__.__name__)
+
+        threading.Thread(target=runner, daemon=True).start()
+
+        def poll():
+            if "r" not in box:
+                if self.state == "downloading":
+                    self._set("downloading")          # progress repaint
+                self.app.after(poll_ms, poll)
+                return
+            done(*box["r"])
+
+        self.app.after(poll_ms, poll)
+
+    # -- actions -------------------------------------------------------------
+    def check(self, silent=False):
+        if self.state in SU_ACTIVE or self.state in ("ready", "waiting"):
+            return
+        url = self.url() if callable(self.url) else self.url
+        if not str(url).lower().startswith("https://"):
+            if not silent:
+                self._set("error", error="The update link must start with https://")
+            return
+        self._silent = silent
+        if not silent:
+            self._set("checking", error="")
+
+        def work():
+            data = json.loads(su_fetch(url, self.user_agent).decode("utf-8"))
+            if not isinstance(data, dict) or "version" not in data:
+                raise ValueError("The update file has no version in it.")
+            return data
+
+        self._run(work, self._checked)
+
+    def _checked(self, kind, payload):
+        self.checked_at = time.strftime("%I:%M %p").lstrip("0")
+        if kind == "err":
+            if self._silent:
+                self._set("idle" if self.state in ("idle", "checking") else self.state)
+            else:
+                self._set("error", error="Couldn't reach the update server. Check the internet and try again.\n"
+                                         "({})".format(payload[:160]))
+            return
+        if su_ver_tuple(payload["version"]) <= su_ver_tuple(self.version):
+            self._set("latest", manifest=None, error="")
+            return
+        try:
+            plan = su_plan(payload, self.base, self.allowed)
+        except Exception as exc:
+            self._set("error", manifest=payload, error=str(exc))
+            return
+        self._set("downloading", manifest=payload, plan=plan, blobs=None, progress=0.0, error="")
+        self._download()
+
+    def _download(self):
+        plan = self.plan
+        total = len(plan)
+
+        def work():
+            blobs = []
+            for i, (rel, target, url, digest) in enumerate(plan):
+                def prog(frac, i=i):
+                    self.progress = (i + frac) / total
+                data = su_fetch(url, self.user_agent, limit=50_000_000, timeout=60, progress=prog)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError("{} didn't match its fingerprint, so nothing was changed.".format(rel))
+                blobs.append((rel, target, data))
+                self.progress = (i + 1) / total
+            return blobs
+
+        self._run(work, self._downloaded)
+
+    def _downloaded(self, kind, payload):
+        if kind == "err":
+            self.want_install = False
+            self._set("error", error="The download didn't finish: {}".format(payload[:200]))
+            return
+        self._set("ready", blobs=payload, progress=1.0)
+        if self.want_install:
+            self.install()
+
+    def install(self):
+        """The one button. Works from any state that has an update waiting."""
+        if self.state == "downloading":
+            self.want_install = True
+            self._set("downloading")
+            return
+        if self.state == "error" and not self.blobs:
+            self.check()
+            return
+        if self.state not in ("ready", "waiting", "error") or not self.blobs:
+            return
+        if self.busy is not None and self.busy():
+            self.want_install = True
+            self._set("waiting")
+            self.app.after(5000, self._retry_waiting)
+            return
+        self._set("installing", error="")
+        self.app.after(700, self._do_install)    # let "Installing..." paint before the disk work
+
+    def cancel_wait(self):
+        if self.state == "waiting":
+            self.want_install = False
+            self._set("ready")
+
+    def _retry_waiting(self):
+        if self.state == "waiting" and self.want_install:
+            self.install()
+
+    def _do_install(self):
+        try:
+            su_install(self.blobs, self.base, self.version, self.new_version, self.pending_path)
+        except Exception as exc:
+            self._set("error", error="Installing failed ({}). Nothing is lost: use Restore previous version "
+                                     "if the app misbehaves.".format(str(exc)[:160]))
+            return
+        try:
+            settings = self.app.cfg.setdefault("settings", {})
+            settings["just_updated"] = {"from": self.version, "to": self.new_version, "notes": self.new_notes}
+            self.app.save_cfg()
+        except Exception:
+            pass
+        self._set("restarting")
+        self.app.after(2200, self.restart)
+
+
+class WhatsNewDialog(ctk.CTkToplevel if ctk is not None else object):
+    """A small sheet with one version's changes. Optional action button (e.g. Update now)."""
+
+    def __init__(self, app, title, version, notes, action=None, action_text=""):
+        super().__init__(app)
+        self.app = app
+        self.title(title)
+        self.configure(fg_color=BG)
+        self.resizable(False, False)
+        width, height = 560, 520
+        try:
+            x = app.winfo_rootx() + max((app.winfo_width() - width) // 2, 0)
+            y = app.winfo_rooty() + max((app.winfo_height() - height) // 3, 0)
+            self.geometry("{}x{}+{}+{}".format(width, height, x, y))
+        except Exception:
+            self.geometry("{}x{}".format(width, height))
+        self.transient(app)
+        gradient_strip(self, height=4).pack(fill="x")
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.pack(fill="x", padx=28, pady=(22, 6))
+        make_label(head, "WHAT'S NEW", size=12, bold=True, color=ACCENT).pack(anchor="w")
+        make_label(head, "Version {}".format(version), size=26, bold=True).pack(anchor="w", pady=(2, 0))
+        body = ctk.CTkScrollableFrame(self, fg_color=CARD, corner_radius=14)
+        body.pack(fill="both", expand=True, padx=24, pady=(10, 12))
+        for note in (notes or ["Small fixes and polish."]):
+            row = ctk.CTkFrame(body, fg_color="transparent")
+            row.pack(fill="x", padx=10, pady=6)
+            make_label(row, "●", size=11, color=ACCENT).pack(side="left", anchor="n", padx=(0, 10), pady=(3, 0))
+            make_label(row, note, color=TEXT, wraplength=430, justify="left").pack(side="left", fill="x")
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.pack(fill="x", padx=24, pady=(0, 20))
+        self.close_btn = make_button(foot, "Got it", self.destroy, width=110)
+        self.close_btn.pack(side="right")
+        if action is not None:
+            def go():
+                self.destroy()
+                action()
+            self.action_btn = make_button(foot, action_text or "Update now", go, kind="primary", width=170)
+            self.action_btn.pack(side="right", padx=(0, 10))
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.after(50, self._focus)
+
+    def _focus(self):
+        try:
+            self.lift()
+            self.focus_force()
+        except Exception:
+            pass
+
+
+class UpdateCard(ctk.CTkFrame):
+    """The version card: name + version on the left, What's new and one smart button on the right,
+    a quiet status line under it. The button walks through Check -> Update -> Downloading -> Installing ->
+    Restarting by itself."""
+
+    def __init__(self, parent, app, updater, label, installed_notes):
+        super().__init__(parent, fg_color="transparent")
+        self.app = app
+        self.up = updater
+        self.installed_notes = installed_notes
+        card = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        card.pack(fill="x")
+        left = ctk.CTkFrame(card, fg_color="transparent")
+        left.pack(side="left", padx=22, pady=16)
+        make_label(left, label, bold=True).pack(anchor="w")
+        make_label(left, updater.version, size=15, color=LAVENDER).pack(anchor="w")
+        self.action = ctk.CTkButton(card, text="Check for updates", command=self.clicked, width=200, height=40,
+                                    corner_radius=10, fg_color=CARD2, hover_color=PURPLE_SOFT, text_color=TEXT,
+                                    text_color_disabled=LAVENDER, font=ctk.CTkFont(size=14, weight="bold"))
+        self.action.pack(side="right", padx=(8, 18), pady=16)
+        self.whats_new = ctk.CTkButton(card, text="WHAT'S NEW", command=self.show_whats_new, width=120, height=40,
+                                       corner_radius=10, fg_color="transparent", hover_color=CARD2, text_color=TEXT,
+                                       font=ctk.CTkFont(size=13, weight="bold"))
+        self.whats_new.pack(side="right")
+        self.bar = ctk.CTkProgressBar(self, height=4, corner_radius=2, fg_color=CARD2, progress_color=ACCENT)
+        self.bar.set(0)
+        self.note = ctk.CTkLabel(self, text="", text_color=MUTED, anchor="e", justify="right",
+                                 font=ctk.CTkFont(size=13, slant="italic"))
+        self.note.pack(fill="x", pady=(8, 0))
+        updater.on_change(self.render)
+
+    def clicked(self):
+        st = self.up.state
+        if st in ("idle", "latest") or (st == "error" and not self.up.blobs):
+            self.up.check()
+        elif st == "waiting":
+            self.up.cancel_wait()
+        else:
+            self.up.install()
+
+    def show_whats_new(self):
+        if self.up.manifest and self.up.state not in ("latest", "idle"):
+            WhatsNewDialog(self.app, "What's new", self.up.new_version, self.up.new_notes,
+                           action=self.up.install, action_text="Update now")
+        else:
+            WhatsNewDialog(self.app, "What's new", self.up.version, self.installed_notes)
+
+    def _button(self, text, kind="secondary", enabled=True):
+        colours = {"primary": (ACCENT, ACCENT_HOVER, ON_ACCENT), "busy": (PURPLE_SOFT, PURPLE_SOFT, LAVENDER),
+                   "secondary": (CARD2, PURPLE_SOFT, TEXT)}[kind]
+        self.action.configure(text=text, fg_color=colours[0], hover_color=colours[1], text_color=colours[2],
+                              state="normal" if enabled else "disabled")
+
+    def render(self, up):
+        st, new = up.state, up.new_version
+        pct = int(round(up.progress * 100))
+        show_bar = st in ("downloading", "installing", "restarting")
+        if st in ("idle", "latest"):
+            self._button("Check for updates")
+            text = ("You're on the latest version. Checked at {}.".format(up.checked_at)
+                    if st == "latest" else "")
+            self.note.configure(text=text, text_color=MUTED)
+        elif st == "checking":
+            self._button("Checking...", "busy", False)
+            self.note.configure(text="Looking for updates...", text_color=MUTED)
+        elif st == "downloading":
+            if up.want_install:
+                self._button("Downloading {}%".format(pct), "busy", False)
+                self.note.configure(text="Downloading update. The app will restart by itself when it's done.",
+                                    text_color=MUTED)
+            else:
+                self._button("Update to {}".format(new), "primary")
+                self.note.configure(text="Version {} is here. Getting it ready in the background ({}%).".format(new, pct),
+                                    text_color=MUTED)
+        elif st == "ready":
+            self._button("Update to {}".format(new), "primary")
+            self.note.configure(text="Version {} is ready. One click installs it and restarts the app.".format(new),
+                                text_color=MUTED)
+        elif st == "waiting":
+            self._button("Cancel update")
+            self.note.configure(text=up.busy_text or "The update installs as soon as the app is free.", text_color=AMBER)
+        elif st == "installing":
+            self._button("Installing...", "busy", False)
+            self.note.configure(text="Installing update. The app will restart soon.", text_color=MUTED)
+        elif st == "restarting":
+            self._button("Restarting...", "busy", False)
+            self.note.configure(text="Installing update. The app will restart soon.", text_color=MUTED)
+        elif st == "error":
+            self._button("Try again" if not up.blobs else "Update to {}".format(new), "secondary")
+            self.note.configure(text=up.error, text_color=RED)
+        if show_bar:
+            self.bar.set(1.0 if st != "downloading" else up.progress)
+            if not self.bar.winfo_ismapped():
+                self.bar.pack(fill="x", padx=14, pady=(6, 0), before=self.note)
+        elif self.bar.winfo_ismapped():
+            self.bar.pack_forget()
+
+
+class SettingsShell(ctk.CTkFrame):
+    """A settings page with its own section list on the left (grouped, like a desktop app's settings)
+    and one section shown at a time on the right."""
+
+    def __init__(self, master, groups, footer=None):
+        super().__init__(master, fg_color=BG)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        nav = ctk.CTkFrame(self, fg_color=SIDEBAR, width=230, corner_radius=0)
+        nav.grid(row=0, column=0, sticky="ns")
+        nav.grid_propagate(False)
+        nav.pack_propagate(False)
+        make_label(nav, "SETTINGS", size=15, bold=True, color=TEXT).pack(anchor="w", padx=26, pady=(28, 10))
+        ctk.CTkFrame(nav, height=1, fg_color=BORDER).pack(fill="x", padx=20, pady=(0, 6))
+        self.stack = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        self.stack.grid(row=0, column=1, sticky="nsew")
+        self.stack.grid_columnconfigure(0, weight=1)
+        self.stack.grid_rowconfigure(0, weight=1)
+        self.sections, self.buttons, self.marks = {}, {}, {}
+        self.current = None
+        for gi, (group, items) in enumerate(groups):
+            if gi:
+                ctk.CTkFrame(nav, height=1, fg_color=BORDER).pack(fill="x", padx=20, pady=(10, 0))
+            make_label(nav, group, size=11, bold=True, color="#7d6c96").pack(anchor="w", padx=26, pady=(14, 4))
+            for name, build in items:
+                row = ctk.CTkFrame(nav, fg_color="transparent")
+                row.pack(fill="x", padx=(8, 14), pady=1)
+                mark = ctk.CTkFrame(row, width=4, height=26, corner_radius=2, fg_color=SIDEBAR)
+                mark.pack(side="left", padx=(0, 6))
+                button = ctk.CTkButton(row, text=name, anchor="w", height=38, corner_radius=8,
+                                       fg_color="transparent", hover_color=PURPLE_SOFT, text_color=MUTED,
+                                       font=ctk.CTkFont(size=14), command=lambda n=name: self.open(n))
+                button.pack(side="left", fill="x", expand=True)
+                pane = ctk.CTkScrollableFrame(self.stack, fg_color=BG)
+                pane.grid(row=0, column=0, sticky="nsew")
+                pane.grid_columnconfigure(0, weight=1)
+                make_label(pane, name.upper(), size=20, bold=True, color=LAVENDER).pack(anchor="w", padx=36,
+                                                                                         pady=(30, 16))
+                build(pane)
+                self.sections[name], self.buttons[name], self.marks[name] = pane, button, mark
+        if footer is not None:
+            ctk.CTkFrame(nav, height=1, fg_color=BORDER).pack(fill="x", padx=20, pady=(12, 8))
+            text, command = footer
+            ctk.CTkButton(nav, text=text, anchor="w", height=36, corner_radius=8, fg_color="transparent",
+                          hover_color="#3a1518", text_color="#ff8a8f", font=ctk.CTkFont(size=14, weight="bold"),
+                          command=command).pack(fill="x", padx=(18, 14))
+        self.open(groups[0][1][0][0])
+
+    def open(self, name):
+        self.current = name
+        for key, button in self.buttons.items():
+            active = key == name
+            button.configure(fg_color=CARD if active else "transparent", text_color=TEXT if active else MUTED,
+                             font=ctk.CTkFont(size=14, weight="bold" if active else "normal"))
+            self.marks[key].configure(fg_color=ACCENT if active else SIDEBAR)
+        self.sections[name].tkraise()
+
+
+def su_section_title(parent, text):
+    make_label(parent, text, size=13, bold=True, color=MUTED).pack(anchor="w", padx=36, pady=(18, 8))
+
+
+def su_toggle_row(parent, title, detail, variable, command):
+    """A setting with a title, a line of explanation, and a switch on the right."""
+    row = ctk.CTkFrame(parent, fg_color="transparent")
+    row.pack(fill="x", padx=36, pady=(4, 10))
+    sw = ctk.CTkSwitch(row, text="", variable=variable, command=command, progress_color=PURPLE, width=46,
+                       switch_width=44, switch_height=22)
+    sw.pack(side="right", anchor="n", pady=(2, 0))
+    text = ctk.CTkFrame(row, fg_color="transparent")
+    text.pack(side="left", fill="x", expand=True)
+    make_label(text, title, size=15, bold=True).pack(anchor="w")
+    if detail:
+        make_label(text, detail, size=12, color=MUTED, wraplength=540, justify="left").pack(anchor="w", pady=(2, 0))
+    return sw
+
+
+class UpdateToast(ctk.CTkFrame):
+    """Top-bar pill after a restart: 'Updated to vX  ·  What's new'. Goes away by itself."""
+
+    def __init__(self, bar, app, version, notes, ms=25000):
+        super().__init__(bar, fg_color=PURPLE_SOFT, corner_radius=14)
+        make_label(self, "✓  Updated to {}".format(version), size=13, bold=True, color=TEXT).pack(
+            side="left", padx=(14, 6), pady=6)
+        ctk.CTkButton(self, text="What's new", width=90, height=28, corner_radius=8, fg_color="transparent",
+                      hover_color=CARD2, text_color=ACCENT, font=ctk.CTkFont(size=13, weight="bold"),
+                      command=lambda: WhatsNewDialog(app, "What's new", version, notes)).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(self, text="✕", width=28, height=28, corner_radius=8, fg_color="transparent",
+                      hover_color=CARD2, text_color=MUTED, command=self.destroy).pack(side="left", padx=(0, 6))
+        self.after(ms, self._gone)
+
+    def _gone(self):
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
+def su_after_restart(app, bar, version, notes_fallback):
+    """On start-up: if the last run installed this version, say so (once)."""
+    settings = app.cfg.get("settings", {})
+    info = settings.pop("just_updated", None)
+    if not info:
+        return None
+    try:
+        app.save_cfg()
+    except Exception:
+        pass
+    if str(info.get("to")) != str(version):
+        return None
+    toast = UpdateToast(bar, app, version, su_notes(info.get("notes")) or notes_fallback)
+    toast.pack(side="right", padx=(0, 10), pady=12)
+    return toast
+
+# ==== FoxDen smooth updates: end ============================================================
+
+
+CLIPPER_RELEASE_NOTES = [
+    "Updates are one click now: the app finds them by itself, gets them ready in the background, installs and restarts on its own",
+    "If you're clipping or scanning, an update waits and installs by itself as soon as that's done",
+    "New Settings layout with its own section list: OBS and Twitch, About and updates",
+    "A What's new sheet shows what changed, the top bar shows when an update is ready, and 'Updated' after the restart",
+    "If an install is ever cut off (PC switched off), the next start puts the old version back",
+]
+
+
+def clipper_update_allowed(rel, target):
+    return "/" not in rel and target.parent == Path(HERE).resolve() and target.suffix.lower() in (".pyw", ".py")
+
+
 class ClipperSettingsPage(ctk.CTkFrame):
-    """OBS connection details, Twitch name and updates."""
+    """Settings with its own section list: OBS and Twitch, About and updates."""
+    SECTION_UPDATES = "About and updates"
 
     def __init__(self, master, app):
         super().__init__(master, fg_color=BG)
         self.app = app
-        self.update_info = None
-        self._upd = None
-        host = ctk.CTkScrollableFrame(self, fg_color=BG)
-        host.pack(fill="both", expand=True)
-        page_header(host, "Settings", "Where OBS lives, your Twitch name, and updates.").pack(
-            fill="x", padx=32, pady=(28, 14))
-
-        c = make_card(host)
-        c.pack(fill="x", padx=32, pady=8)
-        make_label(c, "OBS and Twitch", bold=True).pack(anchor="w", padx=20, pady=(18, 6))
-        make_label(c, "In OBS: Tools > WebSocket Server Settings > tick Enable. The password is typed at the top.",
-                   color=MUTED, size=12).pack(anchor="w", padx=20)
-        g = ctk.CTkFrame(c, fg_color="transparent")
-        g.pack(fill="x", padx=20, pady=(10, 18))
+        self.updater = app.updater
         self.host_var = tk.StringVar(value=str(app.cfg["obs"]["host"]))
         self.port_var = tk.StringVar(value=str(app.cfg["obs"]["port"]))
         self.twitch_var = tk.StringVar(value=app.cfg["settings"].get("twitch_name", ""))
-        for r, (label, var, w) in enumerate((("OBS host", self.host_var, 200), ("OBS port", self.port_var, 100),
-                                             ("Twitch name", self.twitch_var, 200))):
-            make_label(g, label, color=MUTED, size=12).grid(row=r, column=0, sticky="w", pady=3)
-            make_entry(g, var, width=w).grid(row=r, column=1, sticky="w", padx=10, pady=3)
-        make_button(g, "Save", self.save, kind="primary", width=90).grid(row=3, column=1, sticky="w", padx=10, pady=6)
+        self.upd_auto_var = tk.BooleanVar(value=bool(app.cfg["settings"].get("auto_update_check", True)))
+        self.shell = SettingsShell(self, [
+            ("GENERAL", [("OBS and Twitch", self.build_general)]),
+            ("APP", [(self.SECTION_UPDATES, self.build_about)]),
+        ], footer=("Quit", app.quit_app))
+        self.shell.pack(fill="both", expand=True)
 
-        u = make_card(host)
-        u.pack(fill="x", padx=32, pady=8)
-        make_label(u, "Updates ({} channel)".format("beta" if CHANNEL == "beta" else "full release"),
-                   bold=True).pack(anchor="w", padx=20, pady=(18, 6))
-        make_label(u, "This is v{}. {}".format(APP_VERSION, "Beta gets new features first and may have bugs. The full "
-                                               "release only gets them once they've been tested."
-                                               if CHANNEL == "beta" else "Updates arrive after they've been tested "
-                                               "in the beta."), color=MUTED, size=12, wraplength=740,
-                   justify="left").pack(anchor="w", padx=20)
-        row = ctk.CTkFrame(u, fg_color="transparent")
-        row.pack(fill="x", padx=20, pady=(8, 4))
-        self.check_btn = make_button(row, "Check for updates", self.check_updates, width=160)
-        self.check_btn.pack(side="left")
-        self.install_btn = make_button(row, "Install update", self.install_update, kind="primary", width=150)
-        self.upd_status = make_label(u, "", color=MUTED, size=12, wraplength=740, justify="left")
-        self.upd_status.pack(anchor="w", padx=20, pady=(4, 18))
+    def build_general(self, pane):
+        su_section_title(pane, "OBS")
+        make_label(pane, "In OBS: Tools > WebSocket Server Settings > tick Enable. The password is typed at the top.",
+                   color=MUTED, size=12).pack(anchor="w", padx=36)
+        g = ctk.CTkFrame(pane, fg_color="transparent")
+        g.pack(fill="x", padx=36, pady=(10, 4))
+        for r, (label, var, w) in enumerate((("OBS host", self.host_var, 200), ("OBS port", self.port_var, 100))):
+            make_label(g, label, color=MUTED, size=12, width=100).grid(row=r, column=0, sticky="w", pady=3)
+            make_entry(g, var, width=w).grid(row=r, column=1, sticky="w", padx=10, pady=3)
+        ctk.CTkFrame(pane, height=1, fg_color=BORDER).pack(fill="x", padx=36, pady=(14, 0))
+        su_section_title(pane, "TWITCH")
+        g2 = ctk.CTkFrame(pane, fg_color="transparent")
+        g2.pack(fill="x", padx=36, pady=(0, 4))
+        make_label(g2, "Twitch name", color=MUTED, size=12, width=100).grid(row=0, column=0, sticky="w", pady=3)
+        make_entry(g2, self.twitch_var, width=200).grid(row=0, column=1, sticky="w", padx=10, pady=3)
+        make_label(pane, "Chat hype and !clip from viewers come from this channel.", color=MUTED, size=12).pack(
+            anchor="w", padx=36, pady=(4, 0))
+        make_button(pane, "Save", self.save, kind="primary", width=110).pack(anchor="w", padx=36, pady=(16, 20))
+
+    def build_about(self, pane):
+        label = "Auto Clipper{} version".format(" Beta" if CHANNEL == "beta" else "")
+        self.card = UpdateCard(pane, self.app, self.updater, label, CLIPPER_RELEASE_NOTES)
+        self.card.pack(fill="x", padx=36)
+        su_section_title(pane, "UPDATES")
+        su_toggle_row(pane, "Look for updates by myself",
+                      "Checks when the app opens and every few hours, then gets the update ready in the background. "
+                      "It never installs without your click.", self.upd_auto_var, self.save_updates)
+        make_label(pane, ("Beta channel: new features first, they may have bugs. The full release only gets them "
+                          "once they've been tested." if CHANNEL == "beta" else
+                          "Full release channel: updates arrive after they've been tested in the beta."),
+                   color=MUTED, size=12, wraplength=680, justify="left").pack(anchor="w", padx=36, pady=(6, 4))
+        fold = make_more(pane, "Advanced")[1]
+        inner = ctk.CTkFrame(fold, fg_color="transparent")
+        inner.pack(fill="x", padx=28)
+        make_label(inner, "Installing keeps your settings and clips, checks each download against its fingerprint, "
+                          "and saves the old version in backups\\v<old version> next to the app.",
+                   color=MUTED, size=12, wraplength=680, justify="left").pack(anchor="w", pady=(4, 8))
+        make_button(inner, "Restore previous version", self.restore_backup, width=210).pack(anchor="w", pady=(0, 6))
+        self.upd_status = make_label(inner, "", color=MUTED, size=12, wraplength=680, justify="left")
+        self.upd_status.pack(anchor="w", pady=(0, 10))
 
     def refresh(self):
         pass
+
+    def open_updates(self):
+        self.shell.open(self.SECTION_UPDATES)
 
     def save(self):
         cfg = self.app.cfg
@@ -3225,119 +3835,48 @@ class ClipperSettingsPage(ctk.CTkFrame):
         if self.app.save_cfg():
             self.app.flash("Settings saved")
 
+    def save_updates(self):
+        self.app.cfg["settings"]["auto_update_check"] = bool(self.upd_auto_var.get())
+        if self.app.save_cfg():
+            self.app.flash("Saved update settings")
+
     @staticmethod
     def ver_tuple(v):
-        out = []
-        for part in str(v).split("."):
-            try:
-                out.append(int(part))
-            except ValueError:
-                out.append(0)
-        return tuple(out)
+        return su_ver_tuple(v)
 
     def check_updates(self, silent=False):
-        self.check_btn.configure(state="disabled", text="Checking...")
-        self.install_btn.pack_forget()
-        self._upd = None
-
-        def work():
-            try:
-                req = urllib.request.Request(UPDATE_URL, headers={"User-Agent": "FoxDenAutoClipper/" + APP_VERSION})
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    data = json.loads(resp.read(1_000_000).decode("utf-8"))
-                if "version" not in data:
-                    raise ValueError("The update file has no version.")
-                self._upd = ("ok", data)
-            except Exception as exc:
-                self._upd = ("err", str(exc))
-        threading.Thread(target=work, daemon=True).start()
-        self.after(300, lambda: self.poll_check(silent))
-
-    def poll_check(self, silent):
-        if self._upd is None:
-            self.after(300, lambda: self.poll_check(silent))
-            return
-        self.check_btn.configure(state="normal", text="Check for updates")
-        kind, data = self._upd
-        if kind == "err":
-            if not silent:
-                self.upd_status.configure(text="Could not check: " + data, text_color=RED)
-            return
-        if self.ver_tuple(data["version"]) > self.ver_tuple(APP_VERSION):
-            self.update_info = data
-            notes = data.get("notes") or []
-            if isinstance(notes, str):
-                notes = [notes]
-            self.upd_status.configure(text="Update available: v{}\n".format(data["version"]) +
-                                      "\n".join("• " + str(n) for n in notes[:8]), text_color=GREEN)
-            self.install_btn.pack(side="left", padx=10)
-            if silent:
-                self.app.flash("Auto Clipper update available: v{} (Settings)".format(data["version"]), AMBER, 12000)
-        elif not silent:
-            self.upd_status.configure(text="You're up to date (v{}).".format(APP_VERSION), text_color=GREEN)
+        self.updater.check(silent=silent)
 
     def install_update(self):
-        info = self.update_info
-        if not info:
-            return
+        self.updater.install()
+
+    def restore_backup(self):
         base = Path(HERE).resolve()
-        plan = []
-        for f in info.get("files") or []:
-            rel = str(f.get("path", "")).replace("\\", "/")
-            target = (base / rel).resolve()
-            ok = (rel and "/" not in rel and target.parent == base and target.suffix.lower() in (".pyw", ".py")
-                  and str(f.get("url", "")).lower().startswith("https://") and len(str(f.get("sha256", ""))) == 64)
-            if not ok:
-                messagebox.showerror("Update refused", "The update lists a file this app won't install:\n" + rel)
-                return
-            plan.append((rel, target, f["url"], str(f["sha256"]).lower()))
-        if not plan or not messagebox.askyesno(
-                "Install update", "Install v{}?\n\nA copy of the current version is saved in backups\\v{} next to "
-                "the app. Your settings are not touched. The app closes when it's done; open it again.".format(
-                    info["version"], APP_VERSION)):
+        root = base / "backups"
+        versions = [d for d in root.iterdir() if d.is_dir() and d.name.startswith("v")] if root.is_dir() else []
+        if not versions:
+            messagebox.showinfo("Restore", "There are no backups yet. A backup is made each time you install an update.")
             return
-        self.install_btn.configure(state="disabled")
-        self.upd_status.configure(text="Downloading...", text_color=MUTED)
-        self._dl = None
-
-        def work():
-            try:
-                blobs = []
-                for rel, target, url, digest in plan:
-                    req = urllib.request.Request(url, headers={"User-Agent": "FoxDenAutoClipper/" + APP_VERSION})
-                    with urllib.request.urlopen(req, timeout=30) as resp:
-                        data = resp.read(20_000_000)
-                    if hashlib.sha256(data).hexdigest() != digest:
-                        raise ValueError(rel + " did not match its fingerprint, nothing was changed.")
-                    blobs.append((target, data))
-                backup = base / "backups" / ("v" + APP_VERSION)
-                backup.mkdir(parents=True, exist_ok=True)
-                for target, _ in blobs:
-                    if target.exists():
-                        shutil.copy2(target, backup / target.name)
-                for target, data in blobs:
-                    tmp = str(target) + ".new"
-                    with open(tmp, "wb") as fh:
-                        fh.write(data)
-                    os.replace(tmp, target)
-                self._dl = ("ok", "")
-            except Exception as exc:
-                self._dl = ("err", str(exc))
-        threading.Thread(target=work, daemon=True).start()
-        self.after(300, self.poll_install)
-
-    def poll_install(self):
-        if self._dl is None:
-            self.after(300, self.poll_install)
+        latest = max(versions, key=lambda d: d.stat().st_mtime)
+        files = [f for f in latest.iterdir() if f.is_file() and f.suffix.lower() in (".pyw", ".py")]
+        if not files:
+            messagebox.showinfo("Restore", "The backup {} has no app files in it.".format(latest.name))
             return
-        kind, msg = self._dl
-        if kind == "err":
-            self.install_btn.configure(state="normal")
-            self.upd_status.configure(text="Update failed: " + msg, text_color=RED)
+        if not messagebox.askyesno("Restore previous version",
+                                   "Put {} back? The app restarts afterwards. Your settings and clips are not "
+                                   "touched.".format(latest.name)):
             return
-        messagebox.showinfo("Updated", "Updated to v{}. The app will close now; open it again.".format(
-            self.update_info["version"]))
-        self.app.quit_app()
+        try:
+            for f in files:
+                target = base / f.name
+                tmp = target.with_name(target.name + ".new")
+                shutil.copy2(f, tmp)
+                os.replace(tmp, target)
+        except Exception as exc:
+            messagebox.showerror("Restore failed", str(exc))
+            return
+        self.upd_status.configure(text="Restored {}. Restarting...".format(latest.name), text_color=GREEN)
+        self.after(1500, self.app.restart_app)
 
 
 class ClipperApp(ctk.CTk):
@@ -3357,6 +3896,12 @@ class ClipperApp(ctk.CTk):
         self.password_var = tk.StringVar(value="")
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
+        self.updater = SmoothUpdater(
+            self, APP_NAME, APP_VERSION, url=UPDATE_URL, user_agent="FoxDenAutoClipper/" + APP_VERSION,
+            allowed=clipper_update_allowed, pending_path=UPDATE_PENDING_PATH, restart=self.restart_app,
+            busy=self.busy_clipping,
+            busy_text="The Auto Clipper is clipping or scanning right now. The update installs by itself "
+                      "as soon as it's done.")
         self.build_topbar()
         self.build_sidebar()
         self.container = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
@@ -3373,7 +3918,9 @@ class ClipperApp(ctk.CTk):
         self.show_page("Auto Clipper")
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.after(TICK_MS, self.tick)
-        self.after(5000, lambda: self.pages["Settings"].check_updates(silent=True))
+        self.after(5000, self.recheck_updates)
+        self.updater.on_change(self.render_update_badge)
+        su_after_restart(self, self.topbar, APP_VERSION, CLIPPER_RELEASE_NOTES)
         saved = cred_load(CRED_TARGET) or (cred_load("FoxDenSwitcher/OBS") if self.remember_var.get() else None)
         if self.remember_var.get() and saved is not None:
             self.password_var.set(saved)
@@ -3384,12 +3931,16 @@ class ClipperApp(ctk.CTk):
         bar = ctk.CTkFrame(self, fg_color=BG, height=64, corner_radius=0)
         bar.grid(row=0, column=1, sticky="ew")
         bar.grid_propagate(False)
+        self.topbar = bar
         self.flash_label = make_label(bar, "", size=13, color=GREEN)
         self.flash_label.pack(side="left", padx=(32, 0))
 
         # connection: one tidy pill on the right. The password box only shows while you're not connected.
         pill = ctk.CTkFrame(bar, fg_color=CARD, corner_radius=14)
         pill.pack(side="right", padx=(0, 20), pady=10)
+        self.update_badge = ctk.CTkButton(bar, text="", command=self.update_badge_clicked, height=36, corner_radius=12,
+                                          fg_color=PURPLE, hover_color=PURPLE_HOVER, text_color="#ffffff",
+                                          font=ctk.CTkFont(size=13, weight="bold"))
         self.status_dot = make_label(pill, "\u25cf", size=14, color=MUTED)
         self.status_dot.pack(side="left", padx=(14, 6))
         self.status_chip = ctk.CTkLabel(pill, text="OBS not connected", text_color=TEXT, anchor="w",
@@ -3451,6 +4002,53 @@ class ClipperApp(ctk.CTk):
         ctk.CTkButton(low, text="Quit", command=self.quit_app, width=40, height=28, corner_radius=8,
                       fg_color="transparent", hover_color="#3a1518", text_color="#ff8a8f",
                       font=ctk.CTkFont(size=12)).pack(side="right")
+
+    # -- updates -------------------------------------------------------------
+    def busy_clipping(self):
+        page = self.pages.get("Auto Clipper") if hasattr(self, "pages") else None
+        if page is None:
+            return False
+        return bool(page.running or page.scanning or page.pending or page.waiting_save or not page.jobs.empty())
+
+    def recheck_updates(self):
+        if self.cfg["settings"].get("auto_update_check", True):
+            self.updater.check(silent=True)
+        self.after(3 * 3600 * 1000, self.recheck_updates)
+
+    def render_update_badge(self, up):
+        texts = {"downloading": "\u2191  Update to {}".format(up.new_version),
+                 "ready": "\u2191  Update to {}".format(up.new_version),
+                 "waiting": "\u2191  Update waiting", "installing": "Installing update...",
+                 "restarting": "Restarting..."}
+        text = texts.get(up.state)
+        if up.state == "downloading" and up.want_install:
+            text = "Downloading {}%".format(int(up.progress * 100))
+        if text is None:
+            if self.update_badge.winfo_ismapped():
+                self.update_badge.pack_forget()
+            return
+        self.update_badge.configure(text=text)
+        if not self.update_badge.winfo_ismapped():
+            self.update_badge.pack(side="right", padx=(0, 10), pady=12)
+
+    def update_badge_clicked(self):
+        self.show_page("Settings")
+        self.pages["Settings"].open_updates()
+        if self.updater.state in ("downloading", "ready"):
+            self.updater.install()
+
+    def restart_app(self):
+        """Start a fresh copy (it waits for this one to close), then quit."""
+        try:
+            lock = getattr(self, "instance_lock", None)
+            if lock is not None:
+                lock.close()
+            flags = 0x00000008 if os.name == "nt" else 0   # DETACHED_PROCESS
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "--restarted"], cwd=HERE,
+                             creationflags=flags, close_fds=True)
+        except Exception as exc:
+            messagebox.showinfo(APP_NAME, "The update is installed. Open the app again to use it.\n\n({})".format(exc))
+        self.quit_app()
 
     def show_page(self, name):
         self.current_page = name
@@ -3560,16 +4158,22 @@ class ClipperApp(ctk.CTk):
         self.destroy()
 
 
-def claim_single_instance():
-    """Only one Auto Clipper (beta or full) may run, or every moment would be clipped twice."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
-        sock.listen(1)
-        return sock
-    except OSError:
-        sock.close()
-        return None
+def claim_single_instance(wait=0.0):
+    """Only one Auto Clipper (beta or full) may run, or every moment would be clipped twice.
+    After an update restart, wait up to `wait` seconds for the old copy to finish closing."""
+    deadline = time.time() + wait
+    while True:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", SINGLE_INSTANCE_PORT))
+            sock.listen(1)
+            return sock
+        except OSError:
+            sock.close()
+            if time.time() < deadline:
+                time.sleep(0.5)
+                continue
+            return None
 
 
 def main():
@@ -3579,7 +4183,8 @@ def main():
         messagebox.showerror("Missing package", "The Auto Clipper needs two free packages.\n\nOpen a command window "
                              "and run:\npip install customtkinter obsws-python")
         return
-    lock = claim_single_instance()
+    note = su_recover(UPDATE_PENDING_PATH, HERE)
+    lock = claim_single_instance(wait=20.0 if "--restarted" in sys.argv else 0.0)
     if lock is None:
         root = tk.Tk()
         root.withdraw()
@@ -3587,6 +4192,9 @@ def main():
         return
     try:
         app = ClipperApp(load_config())
+        app.instance_lock = lock
+        if note:
+            app.after(1500, lambda: messagebox.showwarning("Update undone", note))
         app.report_callback_exception = lambda *exc: report_crash("".join(traceback.format_exception(*exc)))
         app.mainloop()
     except Exception:

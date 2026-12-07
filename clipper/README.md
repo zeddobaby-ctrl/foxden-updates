@@ -11,6 +11,8 @@ A separate app from FoxDen Switcher. It catches the best moments of every stream
 
 The two files are the same app except for the `CHANNEL` line near the top. Each one keeps its own settings file (`auto_clipper_config.json` or `auto_clipper_beta_config.json`). Only one can run at a time, so a moment is never clipped twice.
 
+**Updates (beta 1.2.0 and later):** Settings > About and updates. The app checks by itself, gets an update ready in the background, and one click installs it and restarts the app. While it's clipping or scanning, the update waits and installs as soon as that's done. The update code is shared with the Switcher: edit `tools/smooth_update_block.py`, then run `tools/sync_smooth_update.py`.
+
 **Release process:** change the beta file first, bump `APP_VERSION`, commit it, then point `beta.json` at that commit with each file's sha256. Once the beta has been tested, copy it over `foxden_clipper.pyw`, set `CHANNEL = "release"`, and update `release.json` the same way.
 
 ## Install (Windows, once)

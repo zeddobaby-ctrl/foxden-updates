@@ -13,3 +13,7 @@ In `~/.config/obs-studio/global.ini` set `[General] FirstRun=false` and an `[OBS
 5. `shot.py` takes screenshots of pages for previews.
 
 Linux OBS has no Browser Source, so "missing plugin" popups there are expected.
+6. `xvfb-run -a python3.12 ../updates/smooth_test.py switcher` (and `clipper`): the one-click update flow end to end.
+
+The update code (SmoothUpdater, UpdateCard, What's new sheet, Settings section list) is shared by both apps.
+Edit `tools/smooth_update_block.py`, then run `python tools/sync_smooth_update.py` to copy it into both.

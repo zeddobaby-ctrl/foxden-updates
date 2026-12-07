@@ -1,19 +1,18 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "channel": "beta",
   "notes": [
-    "Reads the game screen: never clips the hangar, respawn map, spectator view, scoreboard or results",
-    "Kills on players only: the 'Target destroyed' line plus a new kill feed line with your name and an enemy player (no AAA, howitzers, pillboxes or assists)",
-    "Double, triple and multi-kills ranked higher",
-    "Clips fit the fight: start ~4 s before the first shot, end after the last kill or on the death card (15-45 s), fade in and out",
-    "New Gallery page: Keep a clip for good; others move to Archive after 30 days and to the Recycle Bin 30 days later",
-    "moments.csv adds clip start, clip seconds, peak in clip and target columns"
+    "One-click updates: the app finds them by itself, gets them ready in the background, then one click installs and restarts it (no more reopening by hand)",
+    "If you're clipping or scanning, the update waits and installs by itself when that's done",
+    "New Settings layout with a section list: OBS and Twitch, About and updates",
+    "What's new sheet, an update pill in the top bar, and an 'Updated' note after the restart",
+    "Everything from 1.1.0: player kills only, clips that fit the fight, Gallery page"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/f25c14aee8cb2eca0b4ef533e4b3a416e6ca55aa/clipper/foxden_clipper_beta.pyw",
-      "sha256": "861be8912f60d630d1cf97e9fad96605052cdfbf11b31c18b51ecfd10bac5e97"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/16fc7d2dd2ba5dfedb6c9f6b6f59fe28b3c1c14e/clipper/foxden_clipper_beta.pyw",
+      "sha256": "fd5b742475a406147d22c698ba9de67ff09f573a0c9f141eb39542e24d0854a8"
     }
   ]
 }
