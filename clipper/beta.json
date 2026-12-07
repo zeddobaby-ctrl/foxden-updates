@@ -1,17 +1,18 @@
 {
-  "version": "1.2.3",
+  "version": "1.2.4",
   "channel": "beta",
   "notes": [
-    "A kill only counts as yours when the kill feed frame check confirms it (no more assists or teammates' kills)",
-    "Reactions on the hangar or respawn screen only make a clip when they're huge",
-    "Settings: the section buttons (General, OBS connection...) work again",
-    "Everything from 1.2.2: clips your big reactions and chat moments, not just kills"
+    "More rules: each moment says why it matters (hype kill, close call, long fight, ambush, comeback kill, laughing, big reaction) and these score higher",
+    "New 'signals' column at the end of moments.csv",
+    "Gallery opens instantly: clips load in the background and draw a few at a time; Keep and + Edit no longer redraw the whole list",
+    "Gallery folder picker: show only one VOD scan or live day",
+    "Everything from 1.2.3: kills only count when the kill feed check confirms them"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/1b645461da2d1154dc65c7b6dd51a1efeaa0363f/clipper/foxden_clipper_beta.pyw",
-      "sha256": "82389ec511e4292379c1f3417b65eeedd1b0a6c5bf61a7aa1a51f8e5ee0a4662"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/6327e590bd9bbd5952057c0aec4bebbcbec00c78/clipper/foxden_clipper_beta.pyw",
+      "sha256": "943b0e71f0a0839186a5a0cd7b5a12475997690674f3dc37031cfc151bfc4ea5"
     }
   ]
 }
