@@ -25,6 +25,10 @@ for n in ("askyesno", "askokcancel", "askyesnocancel", "askquestion"):
 for n in dir(filedialog):
     if n.startswith("ask"): setattr(filedialog, n, lambda *a, **k: "")
 simpledialog.askstring = lambda *a, **k: "Test Name"
+class _Ask:
+    def __init__(self, *a, **k): pass
+    def get_input(self): return "Test Scene"
+m.ctk.CTkInputDialog = _Ask
 from tkinter import colorchooser; colorchooser.askcolor = lambda *a, **k: (None, None); m.colorchooser.askcolor = colorchooser.askcolor
 import webbrowser; webbrowser.open = rec("browser"); m.webbrowser.open = rec("browser")
 m.cred_load = lambda *a, **k: None; m.cred_save = lambda *a, **k: None
