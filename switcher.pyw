@@ -66,7 +66,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.21.1"
+VERSION = "0.2.21.2"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -2676,9 +2676,6 @@ class BuilderPage(ctk.CTkFrame):
     """Scene Builder: arrange a scene's layers on a canvas, save the layout, build it in OBS."""
 
     CW, CH = 704, 396
-    SPOTS = (("br", "Bottom right"), ("bl", "Bottom left"), ("tr", "Top right"), ("tl", "Top left"),
-             ("big", "Big, centred"), ("full", "Full screen"))
-    CAM_KINDS = ("dshow_input", "av_capture_input", "v4l2_input", "video_capture")
 
     def __init__(self, master, app):
         super().__init__(master, fg_color=BG)
@@ -2698,7 +2695,7 @@ class BuilderPage(ctk.CTkFrame):
         self.loaded_scene = None   # the scene whose layers are on the canvas
         host = ctk.CTkScrollableFrame(self, fg_color=BG)
         host.pack(fill="both", expand=True)
-        page_header(host, "Scene Builder", "Choose where things sit in a scene. Pick the scene, then tap where your camera goes.").pack(
+        page_header(host, "Scene Builder", "Choose where things sit in a scene, like your camera box and overlays, by dragging them.").pack(
             fill="x", padx=32, pady=(28, 14))
 
         top = make_card(host)
@@ -2712,35 +2709,15 @@ class BuilderPage(ctk.CTkFrame):
         make_button(row, "Reload from OBS", self.load_from_obs, width=140).pack(side="left", padx=8)
         make_button(row, "+ New scene", self.new_scene, kind="link", width=110).pack(side="left")
 
-        quick = make_card(host)
-        quick.pack(fill="x", padx=32, pady=8)
-        make_label(quick, "Move your camera in one tap", bold=True).pack(anchor="w", padx=20, pady=(16, 2))
-        make_label(quick, "Pick which source is your camera, then tap where it should go. It moves in OBS "
-                          "straight away (its border moves with it). Tap another spot any time.",
-                   color=MUTED, size=12, wraplength=640, justify="left").pack(anchor="w", padx=20, pady=(0, 8))
-        crow = ctk.CTkFrame(quick, fg_color="transparent")
-        crow.pack(fill="x", padx=20, pady=(0, 8))
-        make_label(crow, "Camera", color=MUTED, width=80).pack(side="left")
-        self.cam_var = tk.StringVar()
-        self.cam_combo = make_combo(crow, self.cam_var, [], width=280)
-        self.cam_combo.pack(side="left")
-        tiles = ctk.CTkFrame(quick, fg_color="transparent")
-        tiles.pack(fill="x", padx=14, pady=(0, 16))
-        for col, (key, label) in enumerate(self.SPOTS):
-            tile = ctk.CTkFrame(tiles, fg_color="transparent")
-            tile.grid(row=0, column=col, padx=6)
-            pic = tk.Canvas(tile, width=112, height=63, bg="#0d0716", highlightthickness=1,
-                            highlightbackground=BORDER, cursor="hand2")
-            pic.pack()
-            x, y, w, h = self.spot_rect(key, (112.0, 63.0), 9 / 16)
-            pic.create_rectangle(x, y, x + w, y + h, fill=ACCENT, outline="")
-            pic.bind("<Button-1>", lambda _e, k=key: self.place_camera(k))
-            make_button(tile, label, lambda k=key: self.place_camera(k), kind="link", width=112, height=28).pack()
+        steps = ctk.CTkFrame(top, fg_color="transparent")
+        steps.pack(fill="x", padx=20, pady=(0, 16))
+        for n, text in enumerate(("Pick a scene above. Its layers show up as boxes on the picture below.",
+                                  "Click a box and drag it. Drag its orange corner to resize it.",
+                                  "Click Apply to OBS. Nothing changes in OBS until you do."), 1):
+            make_label(steps, "{}.  {}".format(n, text), color=MUTED, size=13).pack(anchor="w", pady=1)
 
-        fine = make_more(host, "Fine-tune: drag every layer yourself")[1]
-        host = fine
         canvas_card = make_card(host)
-        canvas_card.pack(fill="x", padx=24, pady=8)
+        canvas_card.pack(fill="x", padx=32, pady=8)
         self.canvas = tk.Canvas(canvas_card, width=self.CW, height=self.CH, bg="#0d0716", highlightthickness=0)
         self.canvas.pack(anchor="w", padx=16, pady=(16, 6))
         self.canvas.bind("<ButtonPress-1>", self.on_press)
@@ -2754,13 +2731,13 @@ class BuilderPage(ctk.CTkFrame):
         make_button(bar, "Center", self.center_selected, width=80, height=30).pack(side="right")
 
         right = make_card(host)
-        right.pack(fill="x", padx=24, pady=8)
+        right.pack(fill="x", padx=32, pady=8)
         make_label(right, "Layers (top of screen first)", bold=True).pack(anchor="w", padx=20, pady=(16, 6))
         self.list_frame = ctk.CTkScrollableFrame(right, fg_color="transparent", height=190)
         self.list_frame.pack(fill="x", padx=6, pady=(0, 10))
 
         add = make_card(host)
-        add.pack(fill="x", padx=24, pady=8)
+        add.pack(fill="x", padx=32, pady=8)
         make_label(add, "Add a layer", bold=True).pack(anchor="w", padx=20, pady=(16, 6))
         arow = ctk.CTkFrame(add, fg_color="transparent")
         arow.pack(fill="x", padx=20, pady=4)
@@ -2776,7 +2753,7 @@ class BuilderPage(ctk.CTkFrame):
         make_button(arow2, "Add", self.add_page, width=70).pack(side="left", padx=8)
 
         saved = make_card(host)
-        saved.pack(fill="x", padx=24, pady=8)
+        saved.pack(fill="x", padx=32, pady=8)
         body = make_more(saved, "Saved layouts (keep a copy of this arrangement)")[1]
         row2 = ctk.CTkFrame(body, fg_color="transparent")
         row2.pack(fill="x", padx=12, pady=(0, 6))
@@ -2790,13 +2767,13 @@ class BuilderPage(ctk.CTkFrame):
         make_button(row3, "Save layout", self.save_layout, width=110).pack(side="left", padx=8)
 
         go = ctk.CTkFrame(host, fg_color="transparent")
-        go.pack(fill="x", padx=24, pady=(6, 4))
+        go.pack(fill="x", padx=32, pady=(6, 4))
         make_button(go, "Apply to OBS", self.build, kind="primary", width=180, height=42).pack(side="left")
         make_button(go, "Reload animated pages", self.reload_pages, kind="link", width=170, height=42).pack(
             side="left", padx=(12, 0))
         make_label(host, "Apply sets the position, size, order and visibility of every layer in OBS. Other OBS "
                          "settings are untouched.", color=MUTED, size=12, wraplength=640,
-                   justify="left").pack(anchor="w", padx=24, pady=(4, 24))
+                   justify="left").pack(anchor="w", padx=32, pady=(4, 24))
 
     # -- helpers ---------------------------------------------------------------
 
@@ -2815,79 +2792,13 @@ class BuilderPage(ctk.CTkFrame):
             return
         names = [l["name"] for l in self.app.cfg.get("layouts", [])]
         self.layout_combo.configure(values=names or [""])
-        names = [l["source"] for l in self.layers]
-        self.cam_combo.configure(values=names or [""])
-        if self.cam_var.get() not in names:
-            self.cam_var.set(self.guess_camera())
-        used = set(names)
+        used = {l["source"] for l in self.layers}
         self.src_combo.configure(values=sorted((n for n in session.kinds if n not in used), key=str.lower) or [""])
         self.render_list()
         self.redraw()
 
     def scene(self):
         return self.scene_var.get().strip()
-
-    # -- one-tap camera spots -----------------------------------------------------
-
-    @staticmethod
-    def spot_rect(key, base, aspect):
-        """Where the camera goes for a spot: x, y, w, h in canvas pixels. aspect = height / width."""
-        bw, bh = base
-        m = bw * 0.02
-        if key == "full":
-            return 0.0, 0.0, bw, bh
-        w = bw * (0.62 if key == "big" else 0.26)
-        h = w * aspect
-        if key == "big":
-            return (bw - w) / 2, (bh - h) / 2, w, h
-        x = m if key in ("bl", "tl") else bw - w - m
-        y = m if key in ("tl", "tr") else bh - h - m
-        return x, y, w, h
-
-    def guess_camera(self):
-        names = [l["source"] for l in self.layers]
-        kinds = self.app.session.kinds
-        for name in names:
-            if any(k in kinds.get(name, "") for k in self.CAM_KINDS):
-                return name
-        for name in names:
-            low = name.lower()
-            if ("cam" in low or "face" in low) and "border" not in low:
-                return name
-        return ""
-
-    def place_camera(self, key):
-        app = self.app
-        if not app.need_connection():
-            return
-        scene, cam = self.scene(), self.cam_var.get().strip()
-        layer = next((l for l in self.layers if l["source"] == cam), None)
-        if layer is None:
-            messagebox.showinfo("Pick your camera", "Pick which source is your camera first.")
-            return
-        aspect = layer["h"] / layer["w"] if layer["w"] > 0 and layer["h"] > 0 else 9 / 16
-        if key == "full":
-            aspect = self.base[1] / self.base[0]
-        x, y, w, h = self.spot_rect(key, self.base, aspect)
-        movers = [layer] + [l for l in self.layers if "border" in l["source"].lower() and l is not layer]
-        client = app.session.client
-        try:
-            ids = {i["sourceName"]: i["sceneItemId"] for i in client.get_scene_item_list(scene).scene_items}
-            for l in movers:
-                if l["source"] in ids:
-                    client.set_scene_item_transform(scene, ids[l["source"]], rect_transform(x, y, w, h))
-                    l["x"], l["y"], l["w"], l["h"] = x, y, w, h
-                    l["orig"] = (x, y, w, h)
-                    if l is not layer and "browser" in app.session.kinds.get(l["source"], ""):
-                        # a border page renders at its real size so its glow isn't squashed
-                        client.set_input_settings(l["source"], {"width": int(round(w)), "height": int(round(h))}, True)
-        except Exception as exc:
-            app.on_obs_error(exc)
-            return
-        app.sync_animation(force=True)
-        self.redraw()
-        self.grab_preview()
-        app.flash("Moved '{}' to {}".format(cam, dict(self.SPOTS)[key].lower()), GREEN)
 
     # -- loading from OBS ------------------------------------------------------
 
@@ -5473,9 +5384,8 @@ def su_after_restart(app, bar, version, notes_fallback):
 
 
 SWITCHER_RELEASE_NOTES = [
-    "Scene Builder: move your camera in one tap (bottom right, top left, big, full screen...) and its border follows",
+    "Scene Builder is back to the drag editor, right at the top, with 3 simple steps on the page",
     "Scene Builder no longer lags: the scene picture loads in the background and clicks don't redraw the whole list",
-    "Dragging layers yourself is still there, under 'Fine-tune'",
 ]
 
 
