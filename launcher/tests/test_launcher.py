@@ -408,6 +408,21 @@ def gui_test(L, cfg):
         shot("7-apps")
         app.show_page("Settings")
         pump(1)
+        shell = app.pages["Settings"].shell
+        for name in ("Folders", "About and updates", "OBS and Twitch"):
+            shell.open(name)
+            pump(0.5)
+            pane = shell.sections[name]
+            outer = getattr(pane, "_parent_frame", pane)
+            x, y = outer.winfo_rootx() + outer.winfo_width() // 2, outer.winfo_rooty() + 60
+            hit = app.winfo_containing(x, y)
+            inside = False
+            while hit is not None:
+                if hit is outer:
+                    inside = True
+                    break
+                hit = hit.master
+            check("Settings section '{}' shows when clicked".format(name), inside)
         shot("8-settings")
         app.show_page("Stream day")
         pump(1)
