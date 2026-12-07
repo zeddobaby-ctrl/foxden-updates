@@ -1,6 +1,6 @@
 """End-to-end test of the one-click update flow in both apps (no network, no real restart).
 
-    xvfb-run -a python3.12 tests/updates/smooth_test.py switcher   (or: clipper)
+    xvfb-run -a python3.12 tests/updates/smooth_test.py switcher   (or: clipper, launcher)
 
 Checks: finds the update by itself, downloads in the background, top-bar badge, What's new sheet,
 one click -> Installing -> Restarting, file swapped + backup + no marker left, restart spawned with
@@ -14,7 +14,8 @@ faulthandler.dump_traceback_later(240, exit=True)
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 WHICH = sys.argv[1] if len(sys.argv) > 1 else "switcher"
 SRC = {"switcher": os.path.join(ROOT, "switcher.pyw"),
-       "clipper": os.path.join(ROOT, "clipper", "foxden_clipper_beta.pyw")}[WHICH]
+       "clipper": os.path.join(ROOT, "clipper", "foxden_clipper_beta.pyw"),
+       "launcher": os.path.join(ROOT, "launcher", "foxden_launcher.pyw")}[WHICH]
 FNAME = os.path.basename(SRC)
 WORK = "/tmp/smooth_" + WHICH
 FAILS = []
@@ -71,6 +72,9 @@ def make_app(m):
             json.dump({"obs": {"host": "localhost", "port": 4455}, "themes": [], "settings": {}},
                       open(os.path.join(WORK, "config.json"), "w"))
         app = m.App(m.load_config())
+    elif WHICH == "launcher":
+        m.pystray = None                       # no tray icon in the test
+        app = m.LauncherApp(m.load_config(), obs_probe=lambda: False)
     else:
         app = m.ClipperApp(m.load_config())
     errs = []
@@ -132,6 +136,11 @@ def main():
         check("clipper waits while clipping", up.state == "waiting", up.state)
         check("waiting note shown", "as soon as" in page.card.note.cget("text"), page.card.note.cget("text"))
         cp.running = False
+    if WHICH == "launcher":
+        app.watch.live = True
+        page.card.clicked(); pump(app, 1)
+        check("launcher waits while live", up.state == "waiting", up.state)
+        app.watch.live = False
 
     # 3) one click -> installing -> restarting -> restart
     if up.state != "waiting":

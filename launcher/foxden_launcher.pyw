@@ -277,7 +277,7 @@ def atomic_write_text(path, text):
 APPS = (
     # key, name shown, files to look for (best first), single-instance port, window title, starts with OBS
     {"key": "switcher", "name": "FoxDen Switcher", "files": ("switcher.pyw",), "port": 47855,
-     "title": "FoxDen Switcher", "with_obs": True,
+     "title": "FoxDen Switcher", "with_obs": True, "show_by_port": True,
      "what": "Scene themes, overlays and stream apps"},
     {"key": "clipper", "name": "Auto Clipper", "files": ("foxden_clipper_beta.pyw", "foxden_clipper.pyw"),
      "port": 47861, "title": "FoxDen Auto Clipper", "with_obs": True,
@@ -2137,7 +2137,7 @@ class StreamDayPage(ctk.CTkFrame):
         if w.live and w.session is not None:
             self.hero_title.configure(text="●  You're live", text_color=RED)
             self.hero_text.configure(text="Everything's running. Your recap shows up here when the stream ends.")
-            self.go_button.configure(text="Live", state="disabled")
+            self.go_button.configure(text="●  LIVE", state="disabled", fg_color=RED, text_color_disabled="#ffffff")
             if not self.live_card.winfo_ismapped():
                 self.live_card.pack(fill="x", padx=24, pady=(0, 14), after=self.hero_card())
             now = time.time()
@@ -2161,7 +2161,7 @@ class StreamDayPage(ctk.CTkFrame):
                 if on else "Opens OBS, starts the Switcher, the Auto Clipper{} and checks it's all ready.".format(
                     " and the BetterTok listener" if s.get("bettertok_on") else "")))
             self.go_button.configure(text="✓  All set" if on and app.all_ready() else
-                                     "▶  Start stream day", state="normal")
+                                     "▶  Start stream day", state="normal", fg_color=ACCENT)
         self.update_rows()
 
     def hero_card(self):
@@ -2419,7 +2419,7 @@ class RecapsPage(ctk.CTkFrame):
         acts.pack(fill="x", padx=24, pady=(0, 12))
         make_button(acts, "Open clips folder", lambda: open_path(clips_dir(self.app.cfg)), width=160).pack(
             side="left")
-        make_button(acts, "Build rough edit", self.app.build_edit, kind="purple", width=160).pack(side="left",
+        make_button(acts, "Open Edit Builder", self.app.build_edit, kind="purple", width=170).pack(side="left",
                                                                                                 padx=10)
         make_button(acts, "Open recap file", lambda: open_path(os.path.join(r["folder"], "recap.md")),
                     kind="ghost", width=150).pack(side="left")
@@ -2647,6 +2647,8 @@ class LauncherApp(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
         self.password_var = tk.StringVar(value="")
+        self.typed_password = ""         # a plain copy: the OBS watcher runs on its own thread and can't read Tk
+        self.password_var.trace_add("write", lambda *a: setattr(self, "typed_password", self.password_var.get()))
         self.updater = SmoothUpdater(
             self, APP_NAME, APP_VERSION, url=UPDATE_URL, user_agent="FoxDenLauncher/" + APP_VERSION,
             allowed=launcher_update_allowed, pending_path=UPDATE_PENDING_PATH, restart=self.restart_app,
@@ -2680,7 +2682,7 @@ class LauncherApp(ctk.CTk):
 
     # -- passwords -----------------------------------------------------------------
     def obs_password(self):
-        typed = self.password_var.get()
+        typed = self.typed_password
         if typed:
             return typed
         for target in OBS_CRED_TARGETS:
@@ -2771,7 +2773,7 @@ class LauncherApp(ctk.CTk):
         self.pages["Recaps"].show(recap)
 
     def flash(self, text, color=GREEN, ms=6000):
-        self.flash_label.configure(text=text[:100], text_color=color)
+        self.flash_label.configure(text=text if len(text) <= 78 else text[:77] + "…", text_color=color)
         if self.flash_job is not None:
             try:
                 self.after_cancel(self.flash_job)
@@ -2823,7 +2825,7 @@ class LauncherApp(ctk.CTk):
         """Show the app if it's running, else start it (in front, since you clicked)."""
         a = APP_BY_KEY[key]
         if self.app_running(key):
-            if not (a["port"] and ask_to_show(a["port"])) and os.name == "nt":
+            if not (a.get("show_by_port") and ask_to_show(a["port"])) and os.name == "nt":
                 self.restore_window(a["title"])
             return
         if self.start_app(key, minimized=False):
@@ -2949,8 +2951,8 @@ class LauncherApp(ctk.CTk):
             if self.start_bettertok():
                 started.append("BetterTok listener")
         if not quiet:
-            self.flash(("Started " + ", ".join(started) + ". " if started else "Everything's already running. ") +
-                       "Clipping starts by itself when you go live.", ACCENT, 12000)
+            self.flash(("Started " + ", ".join(started) + "." if started else "Everything's already running.") +
+                       " Go live when you're ready.", ACCENT, 12000)
         self.after(2500, self.refresh_tick)
 
     def all_ready(self):
