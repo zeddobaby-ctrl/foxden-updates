@@ -1,15 +1,14 @@
 {
-  "version": "0.2.21.1",
+  "version": "0.2.21.2",
   "notes": [
-    "Scene Builder: move your camera in one tap (bottom right, top left, big, full screen) and its border follows",
-    "Scene Builder no longer lags: the scene picture loads in the background and clicks don't redraw the whole list",
-    "Dragging layers yourself is still there, under Fine-tune"
+    "Scene Builder is back to the drag editor, right at the top, with 3 simple steps on the page",
+    "Scene Builder no longer lags: the scene picture loads in the background and clicks don't redraw the whole list"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/6b8521508491a06c832c91bfe3334c13d527c58e/switcher.pyw",
-      "sha256": "ee03965df82c297eeac61b095c05d7efa97af047394b7e5ebaa4fc164ab57fcf"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/677705189b31fb6fede02daaff08fee25120fe9c/switcher.pyw",
+      "sha256": "67b98e2ce3132918bb70ae9957145d011c2b5379a981b829819674013e7215d8"
     }
   ]
 }
