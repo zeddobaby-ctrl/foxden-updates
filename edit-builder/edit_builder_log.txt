@@ -16,3 +16,11 @@
 2026-12-06 21:58:23  Done: 3 clips, 0:21.0 long -> /tmp/real/_resolve/2026-12-11/2026-12-11_short.fcpxml
 2026-12-07 04:44:33  Building the short edit for 2026-12-07 from /tmp/real (Gallery picks)
 2026-12-07 04:44:34  Done: 3 clips, 0:59.0 long -> /tmp/real/_resolve/2026-12-07/2026-12-07_picks.fcpxml
+2026-12-07 04:45:34  Building the short edit for 2026-12-07 from /tmp/real (Gallery picks)
+2026-12-07 04:45:35  Done: 3 clips, 0:59.0 long -> /tmp/real/_resolve/2026-12-07/2026-12-07_picks.fcpxml
+2026-12-07 04:45:35  Building the short edit for 2026-12-08 from /tmp/real
+2026-12-07 04:45:35  Done: 4 clips, 0:28.0 long -> /tmp/real/_resolve/2026-12-08/2026-12-08_short.fcpxml
+2026-12-07 04:45:35  Building the long edit for 2026-12-09 from /tmp/real
+2026-12-07 04:45:36  FAILED: No player kills in the last 1000.0 hours of Auto Clipper scans.
+2026-12-07 04:45:38  Building the long edit for 2026-12-09 from /tmp/real
+2026-12-07 04:45:39  FAILED: No player kills in the last 1000.0 hours of Auto Clipper scans.
