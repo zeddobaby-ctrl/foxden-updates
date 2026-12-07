@@ -44,8 +44,11 @@ def _seg(ff, kind, secs, events, dst):
     if draws:
         v += "," + ",".join(draws)
     vol = 0.08 if kind in ("game", "spect") else 0.0
-    booms = "+".join("0.9*sin(2*PI*55*t)*between(t,{},{})".format(off, off + 0.4)
-                     for off, ev in events if ev == "boom") or "0"
+    sounds = ["0.9*sin(2*PI*55*t)*between(t,{},{})".format(off, off + 0.4) for off, ev in events if ev == "boom"]
+    # yell: you laughing / shouting, a loud voice-band sound for 2 s
+    sounds += ["0.5*(sin(2*PI*650*t)+sin(2*PI*1100*t))*between(t,{},{})".format(off, off + 2.0)
+               for off, ev in events if ev == "yell"]
+    booms = "+".join(sounds) or "0"
     a = "aevalsrc='{}':s=48000:d={}".format(booms, secs)
     noise = "anoisesrc=c=brown:a={}:d={}:r=48000".format(vol, secs)
     cmd = [ff, "-v", "error", "-y", "-f", "lavfi", "-t", str(secs), "-i", v, "-f", "lavfi", "-i", a,
