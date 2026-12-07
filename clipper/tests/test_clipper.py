@@ -75,7 +75,7 @@ class Helpers(unittest.TestCase):
         t = [i * 0.5 for i in range(200)]
         menu = [x >= 60 for x in t]
         a = {"t": t, "menu": menu, "bass": [-30] * 200}
-        self.assertAlmostEqual(ac.life_ends(a, 45.0), 57.5)
+        self.assertAlmostEqual(ac.life_ends(a, 45.0), 58.0)   # 2 s before the menu shows
         self.assertIsNone(ac.life_ends(a, 20.0))             # menu is 40 s later: not this fight
         self.assertIsNone(ac.life_ends(a, 62.0))             # already in a menu
 
@@ -195,6 +195,29 @@ class Gallery(unittest.TestCase):
         return ac.gallery_tidy(self.root, now=self.now + days_later * ac.DAY,
                                delete=lambda p: (self.deleted.append(p), os.remove(p)))
 
+    def test_delete_and_edit_picks(self):
+        a = self.clip("rec1/shorts/a.mp4", 2)
+        b = self.clip("rec1/shorts/b.mp4", 1)
+        items = {i["path"]: i for i in ac.gallery_items(self.root)}
+        ac.gallery_set(self.root, items[a], edit=True, kept=True)
+        ac.gallery_set(self.root, items[b], edit=True)
+        items = {i["path"]: i for i in ac.gallery_items(self.root)}
+        self.assertTrue(items[a]["edit"] and items[b]["edit"])
+        picks = sorted([i for i in items.values() if i["edit"]], key=lambda i: i["mtime"])
+        path = ac.write_edit_picks(self.root, picks)
+        with open(path, encoding="utf-8") as f:
+            lines = [l.strip() for l in f if l.strip() and not l.startswith("#")]
+        self.assertEqual(lines, [a, b])                       # oldest first
+        self.assertFalse([i for i in ac.gallery_items(self.root) if "_resolve" in i["path"]])
+        old = ac.send_to_recycle_bin
+        try:
+            ac.send_to_recycle_bin = lambda p: (self.deleted.append(p), os.remove(p))
+            ac.gallery_delete(self.root, items[a])
+        finally:
+            ac.send_to_recycle_bin = old
+        self.assertEqual(self.deleted, [a])
+        self.assertNotIn("rec1/shorts/a.mp4", ac.gallery_load(self.root)["clips"])
+
     def test_lifecycle(self):
         new = self.clip("rec1/shorts/new.mp4", 0.5)
         old = self.clip("rec1/shorts/old.mp4", 31)
@@ -280,6 +303,19 @@ class Screens(unittest.TestCase):
             self.assertFalse(ac.feed_state(self.shots[k]), k)
         self.assertGreaterEqual(ac.screen_state(self.shots["aikill"])[1], ac.KILL_TEXT_PCT)
 
+    def test_feed_lines_frame_check(self):
+        d = tempfile.mkdtemp(dir=TMP)
+        big = {k: media.read(media.make_screenshot(FF, os.path.join(d, k + ".bmp"), "game", k, size=(1920, 1080)))
+               for k in ("kill", "aikill", "aifeed", "feedonly")}
+        plain = media.read(media.make_screenshot(FF, os.path.join(d, "plain.bmp"), "game", False, size=(1920, 1080)))
+        lines = ac.feed_lines(big["kill"])
+        self.assertEqual(len(lines), 1, lines)
+        self.assertGreaterEqual(lines[0][2] - lines[0][1], ac.FEED_VICTIM_MIN)
+        self.assertTrue(ac.new_player_kill(plain, [big["kill"]]))
+        self.assertFalse(ac.new_player_kill(plain, [big["aikill"]]))        # no feed line: AI
+        self.assertFalse(ac.new_player_kill(plain, [big["aifeed"]]))        # short victim name: AI
+        self.assertFalse(ac.new_player_kill(big["feedonly"], [big["kill"]]))  # the line was already there
+
     def test_red_warning_and_scoreboard_strip_are_not_kills(self):
         for k in ("warn", "strip"):
             state, pct = ac.screen_state(self.shots[k])
@@ -318,7 +354,7 @@ SEGMENTS = [
     ("game", 30, [(18, "boom"), (19, "boom"), (20, "boom"), (21, "boom"), (22, "boom")]),
     ("card", 6, []),
     ("menu", 30, []),
-    ("game", 40, [(15, "aikill")]),
+    ("game", 40, [(15, "aikill"), (30, "aifeed")]),
     ("spect", 40, [(10, "boom"), (11, "boom"), (12, "boom"), (13, "boom")]),
 ]
 
@@ -390,6 +426,17 @@ class Scan(unittest.TestCase):
         self.assertGreaterEqual(start, 50.0)           # not on the menu before
         self.assertAlmostEqual(stop - start, 15, delta=0.01)
 
+    def test_verify_kills_frame_by_frame(self):
+        import copy
+        a = copy.deepcopy(self.a)
+        ac.verify_kills(FF, self.rec, a)
+        self.assertTrue(a.get("feed_checked"))
+        on = [a["t"][i] for i in range(len(a["t"])) if a["feed"][i]]
+        self.assertTrue(on and all(99 <= x <= 105 for x in on), on)   # only the player kill at 100
+        moments, _ = ac.score_combat(a, count=8)
+        self.assertEqual([m["target"] for m in moments if 95 <= m["t"] <= 104], ["player"])
+        self.assertFalse(any(215 <= m["t"] <= 245 and "kill" in m["kind"] for m in moments))
+
     def test_picks(self):
         moments, in_game = ac.score_combat(self.a, count=8)
         kinds = {round(m["t"]): m["kind"] for m in moments}
@@ -403,7 +450,7 @@ class Scan(unittest.TestCase):
         end = ac.clip_start(last[0], 30, 45) + 45
         self.assertTrue(170 <= end <= 177, end)
         self.assertEqual([m for m in moments if 95 <= m["t"] <= 104][0]["target"], "player")
-        self.assertFalse(any(215 <= m["t"] <= 228 and "kill" in m["kind"] for m in moments), kinds)
+        self.assertFalse(any(215 <= m["t"] <= 245 and "kill" in m["kind"] for m in moments), kinds)
         # nothing from the hangar, the respawn map or spectating
         self.assertFalse(any(t < 40 or 176 <= t <= 206 or t >= 246 for t in times), kinds)
 
