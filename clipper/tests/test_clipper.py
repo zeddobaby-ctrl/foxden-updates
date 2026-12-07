@@ -456,7 +456,7 @@ class Scan(unittest.TestCase):
 
     def test_reactions_found_anywhere(self):
         r = ac.score_reactions(self.a, count=3)
-        self.assertTrue(any(18 <= m["t"] <= 24 and m["kind"] == "reaction" for m in r), r)
+        self.assertTrue(any(18 <= m["t"] <= 24 and m["kind"] in ("reaction", "big reaction", "laughing") for m in r), r)
         self.assertFalse(any(148 <= m["t"] <= 156 for m in r), r)      # the explosions are not reactions
         m = [x for x in r if 18 <= x["t"] <= 24][0]
         self.assertLessEqual(m["window"][0], m["t"] - 10)                # shows the setup
@@ -539,6 +539,173 @@ class Scan(unittest.TestCase):
 
 
 # ------------------------------------------------------------- live, with fake OBS
+
+class Rules(unittest.TestCase):
+    """The extra moment rules (1.2.4): why a moment matters, not only that it was loud."""
+
+    def base(self, n=600):
+        t = [i * 0.5 for i in range(n)]
+        return {"t": t, "bass": [-35.0] * n, "voice": [-40.0] * n, "motion": [20.0] * n, "has_motion": True,
+                "menu": [False] * n, "kill": [0.0] * n, "feed": [False] * n}
+
+    def boom(self, a, sec):
+        i = int(sec * 2)
+        a["bass"][i - 2] = -40.0
+        a["bass"][i] = -12.0
+
+    def yell(self, a, sec, db=-14.0, length=2.0):
+        for k in range(int(sec * 2), int((sec + length) * 2)):
+            a["voice"][k] = db
+
+    def test_hype_kill_beats_a_quiet_kill(self):
+        a = self.base()
+        for x, (k0, yell) in enumerate(((100, True), (200, False))):
+            for i in range(k0 * 2, k0 * 2 + 4):
+                a["kill"][i] = 100.0
+                a["feed"][i] = True
+            if yell:
+                self.yell(a, k0 + 1)
+        m, _ = ac.score_combat(a)
+        hype = [x for x in m if 95 <= x["t"] <= 105][0]
+        quiet = [x for x in m if 195 <= x["t"] <= 205][0]
+        self.assertIn("hype kill", hype["signals"])
+        self.assertNotIn("hype kill", quiet["signals"])
+        self.assertGreater(hype["score"], quiet["score"])
+
+    def test_close_call_and_long_fight(self):
+        a = self.base()
+        for sec in (100, 103, 106, 109, 112, 115, 118):
+            self.boom(a, sec)
+        self.yell(a, 108)
+        m, _ = ac.score_combat(a)
+        fight = [x for x in m if 95 <= x["t"] <= 120]
+        self.assertTrue(fight, m)
+        self.assertEqual(fight[0]["kind"], "close call", fight)
+        self.assertIn("long fight", fight[0]["signals"])
+
+    def test_no_close_call_when_you_die(self):
+        a = self.base()
+        for sec in (100, 103, 106):
+            self.boom(a, sec)
+        self.yell(a, 104)
+        for i in range(115 * 2, 140 * 2):
+            a["menu"][i] = True
+        m, _ = ac.score_combat(a)
+        self.assertFalse(any(x["kind"] == "close call" for x in m), m)
+
+    def test_ambush_after_calm(self):
+        a = self.base()
+        self.boom(a, 150)
+        self.boom(a, 151.5)
+        boom = [1 if i in (300, 303) else 0 for i in range(len(a["t"]))]
+        rules = ac.moment_rules(a, boom, [True] * len(a["t"]), a["menu"], [], 0.5)
+        self.assertIn("ambush", rules(303)[1])
+        self.assertNotIn("ambush", rules(200)[1])
+        # a fight that was already going is not an ambush
+        boom[290] = 1
+        rules = ac.moment_rules(a, boom, [True] * len(a["t"]), a["menu"], [], 0.5)
+        self.assertNotIn("ambush", rules(303)[1])
+
+    def test_comeback_kill_after_a_death(self):
+        a = self.base()
+        for i in range(60 * 2, 80 * 2):
+            a["menu"][i] = True
+        for i in range(150 * 2, 150 * 2 + 4):
+            a["kill"][i] = 100.0
+            a["feed"][i] = True
+        m, _ = ac.score_combat(a)
+        k = [x for x in m if 145 <= x["t"] <= 155]
+        self.assertTrue(k and "comeback kill" in k[0]["signals"], m)
+
+    def test_laughing_and_big_reactions(self):
+        a = self.base()
+        for sec in (50, 51.5, 53, 54.5):            # laughing: short bursts close together
+            self.yell(a, sec, -22.0, 0.5)
+        self.yell(a, 200, -12.0, 2.0)                # one huge yell
+        r = ac.score_reactions(a, count=3)
+        kinds = {round(x["t"]): x["kind"] for x in r}
+        self.assertTrue(any(48 <= x["t"] <= 57 and x["kind"] == "laughing" for x in r), kinds)
+        self.assertTrue(any(198 <= x["t"] <= 203 and x["kind"] == "big reaction" for x in r), kinds)
+
+    def test_moments_csv_has_signals_last(self):
+        p = os.path.join(TMP, "m.csv")
+        ac.write_moments_csv(p, [{"time": "1:00", "kind": "kill", "target": "player",
+                                  "signals": "hype kill; long fight"}])
+        with open(p, newline="", encoding="utf-8") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[0][-2:], ["target", "signals"])
+        self.assertEqual(rows[1][-1], "hype kill; long fight")
+
+
+class GalleryFast(unittest.TestCase):
+    """Opening the Gallery must not freeze the app, even with hundreds of clips."""
+
+    def test_folders_and_views(self):
+        mk = lambda key, m, arch=False, kept=False: {"key": key, "mtime": m, "archived": arch, "kept": kept,
+                                                      "path": key, "rel": key}
+        items = [mk("2026-12-07 morning VOD/rec/shorts/a.mp4", 300), mk("2026-12-06 live/shorts/b.mp4", 200),
+                 mk("rescan 1.0.4/x/shorts/c.mp4", 100, kept=True), mk("loose.mp4", 50),
+                 mk("old/shorts/d.mp4", 400, arch=True)]
+        self.assertEqual(ac.gallery_folders(items), ["2026-12-07 morning VOD", "2026-12-06 live", "rescan 1.0.4",
+                                                     ac.TOP_FOLDER])
+        self.assertEqual([i["mtime"] for i in ac.gallery_view(items, "Clips", "2026-12-07 morning VOD")], [300])
+        self.assertEqual(len(ac.gallery_view(items, "Clips")), 4)
+        self.assertEqual(len(ac.gallery_view(items, "Kept")), 1)
+        self.assertEqual(len(ac.gallery_view(items, "Archive")), 1)
+        self.assertEqual(len(ac.gallery_view(items, "Clips", ac.TOP_FOLDER)), 1)
+
+    def test_open_gallery_with_many_clips_stays_responsive(self):
+        root = tempfile.mkdtemp(dir=TMP)
+        for f in range(6):
+            d = os.path.join(root, "folder %d" % f, "shorts")
+            os.makedirs(d)
+            for k in range(60):
+                with open(os.path.join(d, "clip_%02d.mp4" % k), "wb") as fh:
+                    fh.write(b"x")
+        cfg = ac.load_config()
+        cfg["clipper"] = {"out_dir": root, "auto_scan": False, "auto_record": False, "enabled_chat": False}
+        app = ac.ClipperApp(cfg)
+        errors = []
+        app.report_callback_exception = lambda *e: errors.append(e)
+        g = app.pages["Gallery"]
+        g.app.pages["Auto Clipper"].ffmpeg = lambda: ""      # no thumbnails needed here
+        app.update()
+        t0 = time.time()
+        app.show_page("Gallery")
+        app.update()
+        opened = time.time() - t0
+        deadline = time.time() + 20
+        while time.time() < deadline and (g.loading or len(g.rows) < min(g.SHOW, len(g.items)) or not g.items):
+            app.update()
+            time.sleep(0.01)
+        self.assertLess(opened, 0.5, "opening the page should return at once")
+        self.assertEqual(len(g.all_items), 360)
+        self.assertEqual(len(g.rows), g.SHOW)
+        # one folder only
+        g.show_folder("folder 2")
+        for _ in range(200):
+            app.update()
+            time.sleep(0.005)
+        self.assertEqual(len(g.items), 60)
+        self.assertTrue(all(i["key"].startswith("folder 2/") for i in g.items))
+        # Keep changes only its own row
+        first = g.items[0]
+        others = [g.rows[i["path"]] for i in g.items[1:4]]
+        g.toggle_keep(first)
+        app.update()
+        self.assertTrue(first["kept"])
+        self.assertTrue(all(r.winfo_exists() for r in others))
+        self.assertTrue(ac.gallery_load(root)["clips"][first["key"]]["kept"])
+        # opening the page again right away reuses the list (no new read)
+        g.loaded_at_before = g.loaded_at
+        app.show_page("Auto Clipper")
+        app.show_page("Gallery")
+        app.update()
+        self.assertFalse(g.loading)
+        self.assertEqual(g.loaded_at, g.loaded_at_before)
+        app.destroy()
+        self.assertFalse(errors, errors)
+
 
 class Live(unittest.TestCase):
     PORT = 4466

@@ -41,7 +41,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -105,6 +105,17 @@ def gradient_strip(parent, height=4, stops=SUNSET, bg=None):
     return canvas
 
 
+_FONTS = {}
+
+
+def ui_font(size=13, bold=False):
+    """One shared font object per size/weight: making a new font for every widget is slow on long lists."""
+    key = (size, bool(bold))
+    if key not in _FONTS:
+        _FONTS[key] = ctk.CTkFont(size=size, weight="bold" if bold else "normal")
+    return _FONTS[key]
+
+
 def make_button(parent, text, command, kind="secondary", width=None, height=38, anchor="center"):
     styles = {
         "primary": (ACCENT, ACCENT_HOVER, ON_ACCENT),
@@ -119,7 +130,7 @@ def make_button(parent, text, command, kind="secondary", width=None, height=38, 
     return ctk.CTkButton(
         parent, text=text, command=command, height=height, corner_radius=10,
         fg_color=fg, hover_color=hover, text_color=text_color, anchor=anchor,
-        font=ctk.CTkFont(size=14 if height >= 34 else 13, weight="bold" if kind in ("primary", "purple") else "normal"),
+        font=ui_font(14 if height >= 34 else 13, kind in ("primary", "purple")),
         **kwargs,
     )
 
@@ -162,7 +173,7 @@ def make_label(parent, text, size=13, bold=False, color=TEXT, **kwargs):
     size = 16 if (bold and size == 13) else LABEL_SIZES.get(size, size)
     return ctk.CTkLabel(
         parent, text=text, text_color=color, anchor=kwargs.pop("anchor", "w"),
-        font=ctk.CTkFont(size=size, weight="bold" if bold else "normal"), **kwargs,
+        font=ui_font(size, bold), **kwargs,
     )
 
 
@@ -1475,7 +1486,8 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     streak_span = 12.0
     player_set = set(player_on)
     span = max(1, int(6 / step))
-    scores, kinds = [], []
+    extra = moment_rules(a, boom, in_game, menu, player_on, step)
+    scores, kinds, signals = [], [], []
     for i in range(n):
         lo, hi = max(0, i - span), min(n, i + span + 1)
         booms = sum(boom[lo:hi])
@@ -1496,7 +1508,12 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             kind = {2: "double kill", 3: "triple kill"}.get(streak, "multi-kill")
         else:
             kind = "kill" if kills else ("big fight" if booms >= 3 else ("explosion" if booms >= 1 else "loud moment"))
+        bonus, sig, rename = extra(i)
+        sc += bonus
+        if rename and kind in ("big fight", "explosion", "loud moment"):
+            kind = rename
         kinds.append(kind)
+        signals.append(sig)
         if not in_game[i] or (a.get("has_motion") and motion[i] <= 3):   # still screen: respawn map, menu
             sc *= 0.1
         scores.append(sc)
@@ -1525,7 +1542,7 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             checks += 1
             if checks > 300 or life_ends(a, t[i]) is None:
                 continue
-        picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i]})
+        picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i], "signals": list(signals[i])})
     for p in picked:
         if any(-6.0 <= t[o] - p["t"] <= 15.0 for o in player_on):
             p["target"] = "player"
@@ -1538,7 +1555,95 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             p["end"] = end
             if p["kind"] not in ("kill", "double kill", "triple kill", "multi-kill"):
                 p["kind"] = "last stand"
+            elif p.get("target") == "player" and "died after" not in p["signals"]:
+                p["signals"].append("died after")
     return sorted(picked, key=lambda p: p["t"]), in_game
+
+
+RULE_BONUS = {"hype kill": 20.0, "close call": 15.0, "long fight": 10.0, "ambush": 8.0, "comeback kill": 10.0,
+              "reacts to explosion": 10.0}
+
+
+def moment_rules(a, boom, in_game, menu, player_on, step):
+    """Extra rules that look at more than one signal at once, so the clipper knows WHY a moment matters.
+    Returns f(i) -> (score bonus, [signal names], better kind or None). The rules:
+      hype kill           your kill, and your voice jumps within 6 s of it (you reacted to it)
+      close call          3+ big booms around you, you yell, and you are still alive 25 s later
+      long fight          6+ booms within 30 s: a real battle, not one shot
+      ambush              15 s of calm in a match, then 2+ booms within 3 s
+      comeback kill       your first kill after a death or a respawn (within 3 minutes)
+      reacts to explosion your voice jumps within 3 s after a boom (not a kill)"""
+    t, voice, bass = a["t"], a["voice"], a["bass"]
+    n = len(t)
+    own_mic = a.get("mic_track")
+    usual = _rolling_median(voice, max(2, int(30 / step)))
+    vjump = [(voice[i] - usual[i]) if (own_mic or voice[i] - bass[i] >= 0) else 0.0 for i in range(n)]
+    cum = [0]
+    for b in boom:
+        cum.append(cum[-1] + b)
+
+    def booms(lo, hi):
+        lo, hi = max(0, lo), min(n, hi)
+        return cum[hi] - cum[lo] if hi > lo else 0
+
+    def voice_peak(lo, hi):
+        lo, hi = max(0, lo), min(n, hi)
+        return max(vjump[lo:hi]) if hi > lo else 0.0
+    # each death / trip to the menus: the start of a menu stretch that came after 20 s of play
+    deaths, played = [], 0
+    for i in range(n):
+        if menu[i]:
+            if played >= int(20 / step) and (i == 0 or not menu[i - 1]):
+                deaths.append(t[i])
+            played = 0
+        elif in_game[i]:
+            played += 1
+    first_after = set()           # the first kill of yours after each death
+    for d in deaths:
+        later = [o for o in player_on if 0 < t[o] - d <= 180.0]
+        if later:
+            first_after.add(later[0])
+    s1, s3, s6, s15 = (max(1, int(x / step)) for x in (1, 3, 6, 15))
+    next_menu, nxt = [None] * n, None      # time of the next menu sample: a quick 'does this life end soon'
+    for i in range(n - 1, -1, -1):
+        next_menu[i] = nxt
+        if menu[i]:
+            nxt = t[i]
+
+    has_menu = any(menu)
+
+    def dies_soon(i):
+        if not has_menu:
+            return life_ends(a, t[i]) is not None
+        return next_menu[i] is not None and next_menu[i] - t[i] <= 25.0 and not menu[i]
+
+    def at(i):
+        sig, bonus, rename = [], 0.0, None
+        near = [o for o in player_on if -6.0 <= t[o] - t[i] <= 3.0]
+        if near:
+            o = near[-1]
+            if voice_peak(o, o + s6 + 1) >= 8:
+                sig.append("hype kill")
+            if o in first_after:
+                sig.append("comeback kill")
+        around = booms(i - s6, i + s6 + 1)
+        if not near and around >= 3 and voice_peak(i - s3, i + s6 + 1) >= 8 and in_game[i] and \
+                not dies_soon(i):
+            sig.append("close call")
+            rename = "close call"
+        if booms(i - s15, i + s15 + 1) >= 6:
+            sig.append("long fight")
+        if in_game[i] and booms(i - s15 - s3, i - s3) == 0 and booms(i - s3, i + 1) >= 2 and \
+                all(in_game[max(0, i - s15):i]):
+            sig.append("ambush")
+        if not near and "close call" not in sig:
+            hits = [j for j in range(max(0, i - s6), min(n, i + s1 + 1)) if boom[j]]
+            if hits and voice_peak(hits[0], hits[0] + s3 + 1) >= 10:
+                sig.append("reacts to explosion")
+        for name in sig:
+            bonus += RULE_BONUS.get(name, 0.0)
+        return bonus, sig, rename
+    return at
 
 
 REACTION_LIVE = {"manual": 30.0, "obs hotkey": 30.0, "chat clip": 30.0, "funny moment": 25.0, "chat hype": 20.0,
@@ -1563,17 +1668,36 @@ def score_reactions(a, live=(), count=3, min_gap=45.0, avoid=()):
     clear = [own_mic or voice[i] - bass[i] >= 0 for i in range(n)]
     hot = [1 if jump[i] >= 8 and clear[i] else 0 for i in range(n)]
     span = max(1, int(3 / step))
-    scores, kinds = [], []
+    # more rules: laughing = several separate bursts close together; a big yell = far above your usual;
+    # right after a boom = you reacted to something that happened in the game
+    bursts = [1 if hot[i] and (i == 0 or not hot[i - 1]) else 0 for i in range(n)]
+    boom = a.get("boom") or [0] * n
+    span4 = max(1, int(4 / step))
+    scores, kinds, signals = [], [], []
     for i in range(n):
         lo, hi = max(0, i - span), min(n, i + span + 1)
         peak = max(jump[j] for j in range(lo, hi) if clear[j]) if any(clear[lo:hi]) else 0.0
         sc = max(0.0, peak - 8.0) * 3.0 + sum(hot[lo:hi]) * 1.5
+        sig, kind = [], "reaction"
+        if peak >= 8:
+            if sum(bursts[max(0, i - span4):i + span4 + 1]) >= 3:
+                sig.append("laughing")
+                kind = "laughing"
+                sc += 10.0
+            if peak >= 16:
+                sig.append("big reaction")
+                kind = kind if kind == "laughing" else "big reaction"
+                sc += 10.0
+            if any(boom[max(0, i - span):i + 1]):
+                sig.append("reacts to explosion")
+                sc += 10.0
         if jump[i] < 10 or not clear[i]:
             sc *= 0.3                      # centre the pick on the loudest part
         if menu[i]:
             sc *= 0.4                      # the hangar or respawn screen is dull to watch: only huge ones stay
         scores.append(sc)
-        kinds.append("reaction")
+        kinds.append(kind)
+        signals.append(sig)
     for lt, kind in live:
         base = kind.split(" by ")[0]
         w = REACTION_LIVE.get(base)
@@ -1591,7 +1715,7 @@ def score_reactions(a, live=(), count=3, min_gap=45.0, avoid=()):
             # a reaction needs its setup: what happened before it, then a beat after
             start = max(0.0, t[i] - 12.0)
             picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i], "target": "",
-                           "window": (start, t[i] + 6.0)})
+                           "window": (start, t[i] + 6.0), "signals": signals[i]})
     return sorted(picked, key=lambda p: p["t"])
 
 
@@ -1790,7 +1914,7 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
                 hl = ""
         rows.append({"time": mmss(t), "kind": m["kind"], "score": m["score"], "start": mmss(start),
                      "seconds": round(clip_len, 1), "peak": round(t - start, 1),
-                     "target": m.get("target", ""),
+                     "target": m.get("target", ""), "signals": "; ".join(m.get("signals") or []),
                      "short": os.path.basename(short), "highlight": os.path.basename(hl)})
         if on_clip:
             on_clip(m["kind"], t, short)
@@ -1956,11 +2080,11 @@ def write_moments_csv(path, rows):
         w = csv.writer(f)
         # columns are only ever added at the end: other tools (the Edit Builder) read them by name
         w.writerow(["time in recording", "kind", "score", "vertical short", "horizontal highlight", "long-form segment",
-                    "clip start", "clip seconds", "peak in clip", "target"])
+                    "clip start", "clip seconds", "peak in clip", "target", "signals"])
         for r in rows:
             w.writerow([r.get("time", ""), r.get("kind", ""), r.get("score", ""), r.get("short", ""),
                         r.get("highlight", ""), r.get("long", ""), r.get("start", ""), r.get("seconds", ""),
-                        r.get("peak", ""), r.get("target", "")])
+                        r.get("peak", ""), r.get("target", ""), r.get("signals", "")])
 
 
 # --------------------------------------------------------------- naming ----
@@ -2207,6 +2331,35 @@ def gallery_tidy(root, now=None, archive_days=30, delete_days=30, delete=send_to
             except OSError:
                 pass
     return archived, deleted, errors
+
+
+ALL_FOLDERS = "All folders"
+TOP_FOLDER = "(top folder)"
+
+
+def gallery_folders(items):
+    """The clip folders (a live day, a recording or VOD scan), the one with the newest clip first.
+    A folder is the first part of a clip's path, so 'rescan 1.0.4/<recording>' shows as 'rescan 1.0.4'."""
+    newest = {}
+    for it in items:
+        if it["archived"]:
+            continue
+        top = it["key"].split("/", 1)[0] if "/" in it["key"] else TOP_FOLDER
+        newest[top] = max(newest.get(top, 0.0), it["mtime"])
+    return sorted(newest, key=lambda k: newest[k], reverse=True)
+
+
+def gallery_view(items, view="Clips", folder=ALL_FOLDERS):
+    """The clips a Gallery view shows: Clips / Kept / Archive, optionally only one folder."""
+    if view == "Kept":
+        out = [i for i in items if i["kept"]]
+    elif view == "Archive":
+        out = [i for i in items if i["archived"]]
+    else:
+        out = [i for i in items if not i["archived"]]
+    if folder and folder != ALL_FOLDERS:
+        out = [i for i in out if (i["key"].split("/", 1)[0] if "/" in i["key"] else TOP_FOLDER) == folder]
+    return out
 
 
 def make_thumb(ffmpeg, src, dst, height=96):
@@ -3227,9 +3380,14 @@ class ClipperPage(ctk.CTkFrame):
 
 class GalleryPage(ctk.CTkFrame):
     """Every clip, newest first: play, keep, archive. Unkept clips are archived after 30 days and go to the
-    Recycle Bin 30 days after that."""
+    Recycle Bin 30 days after that.
+    Kept light so opening it never freezes the app: the clips folder is read in the background, rows are
+    drawn a few at a time, Keep / + Edit change only their own row, and thumbnails are made one by one in
+    the background and only for rows still on screen."""
 
-    SHOW = 60
+    SHOW = 20          # rows per page ("Show more" adds this many)
+    BATCH = 4          # rows drawn per UI tick
+    FRESH = 20.0       # seconds: opening the page again within this keeps the list it already has
 
     def __init__(self, master, app):
         super().__init__(master, fg_color=BG)
@@ -3237,8 +3395,16 @@ class GalleryPage(ctk.CTkFrame):
         self.thumbs = {}            # path -> PhotoImage (kept so Tk doesn't drop them)
         self.thumb_jobs = queue.Queue()
         self.filter_var = tk.StringVar(value="Clips")
-        self.items = []
+        self.folder_var = tk.StringVar(value=ALL_FOLDERS)
+        self.all_items = []         # every clip, newest first (from the last background read)
+        self.items = []             # what the current view shows
+        self.rows = {}              # item path -> row frame
         self.limit = self.SHOW
+        self.gen = 0                # bumps on every redraw: queued work for older rows is dropped
+        self.loading = False
+        self.loaded_at = 0.0
+        self.load_root = None
+        self.blank = None
         top = ctk.CTkFrame(self, fg_color=BG)
         top.pack(fill="x")
         page_header(top, "Gallery", "Every clip in one place. Keep the ones you love: the rest move to the "
@@ -3247,19 +3413,26 @@ class GalleryPage(ctk.CTkFrame):
         bar = ctk.CTkFrame(top, fg_color="transparent")
         bar.pack(fill="x", padx=32, pady=(0, 6))
         ctk.CTkSegmentedButton(bar, values=["Clips", "Kept", "Archive"], variable=self.filter_var,
-                               command=lambda _v: self.reload(), selected_color=PURPLE,
+                               command=lambda _v: self.apply_view(), selected_color=PURPLE,
                                selected_hover_color=PURPLE_HOVER, unselected_color=CARD,
                                fg_color=CARD).pack(side="left")
-        make_button(bar, "Open folder", lambda: ClipperPage.open_path(self.root(), make=True),
-                    kind="ghost", width=120).pack(side="right")
-        make_button(bar, "Refresh", self.reload, kind="ghost", width=90).pack(side="right", padx=6)
+        self.folder_menu = ctk.CTkOptionMenu(bar, values=[ALL_FOLDERS], variable=self.folder_var, width=260,
+                                             command=lambda _v: self.apply_view(), fg_color=CARD,
+                                             button_color=PURPLE, button_hover_color=PURPLE_HOVER,
+                                             dropdown_fg_color=CARD, dynamic_resizing=False)
+        self.folder_menu.pack(side="left", padx=8)
+        make_button(bar, "Open folder", self.open_folder, kind="ghost", width=120).pack(side="right")
+        make_button(bar, "Refresh", lambda: self.reload(force=True), kind="ghost", width=90).pack(
+            side="right", padx=6)
         self.edit_btn = make_button(bar, "Make Resolve timeline", self.make_timeline, kind="primary", width=200)
         self.edit_btn.pack(side="right", padx=6)
         self.note = make_label(top, "", size=12, color=MUTED, wraplength=820, justify="left")
         self.note.pack(anchor="w", padx=34, pady=(0, 6))
         self.listing = ctk.CTkScrollableFrame(self, fg_color=BG)
         self.listing.pack(fill="both", expand=True, padx=20, pady=(0, 12))
+        self.done = queue.Queue()       # finished background work, run on the window's thread by _pump
         threading.Thread(target=self._thumb_worker, daemon=True).start()
+        self.after(60, self._pump)
         self.after(4000, self.auto_tidy)
 
     # -- data ---------------------------------------------------------------------
@@ -3270,22 +3443,63 @@ class GalleryPage(ctk.CTkFrame):
         return self.app.pages["Auto Clipper"].out_dir()
 
     def refresh(self):
+        """Called each time the page is opened: reuse a fresh list, else read the folder in the background."""
+        if self.load_root == self.root() and time.time() - self.loaded_at < self.FRESH:
+            return
         self.reload()
 
-    def reload(self):
+    def reload(self, force=False):
+        """Reads the clips folder in a background thread, then shows it. The page stays usable meanwhile."""
+        if self.loading and not force:
+            return
+        self.loading = True
         root = self.root()
+        if not self.all_items:
+            self.note.configure(text="Reading your clips...", text_color=MUTED)
+
+        def work():
+            try:
+                items, err = gallery_items(root), None
+            except Exception as exc:
+                items, err = [], exc
+            self.done.put(lambda: self._loaded(root, items, err))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pump(self):
+        """Background work hands its results to the window here (Tk must only be touched from its own thread)."""
         try:
-            items = gallery_items(root)
-        except Exception as exc:
-            items = []
-            self.note.configure(text="Could not read the clips folder: {}".format(exc), text_color=RED)
-        view = self.filter_var.get()
-        if view == "Kept":
-            items = [i for i in items if i["kept"]]
-        elif view == "Archive":
-            items = [i for i in items if i["archived"]]
-        else:
-            items = [i for i in items if not i["archived"]]
+            for _ in range(40):
+                self.done.get_nowait()()
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+        try:
+            self.after(60, self._pump)
+        except Exception:
+            pass
+
+    def _loaded(self, root, items, err):
+        self.loading = False
+        self.loaded_at = time.time()
+        self.load_root = root
+        self.all_items = items
+        folders = gallery_folders(items)
+        self.folder_menu.configure(values=[ALL_FOLDERS] + folders)
+        if self.folder_var.get() not in folders:
+            self.folder_var.set(ALL_FOLDERS)
+        self.apply_view()
+        if err is not None:
+            self.note.configure(text="Could not read the clips folder: {}".format(err), text_color=RED)
+
+    def show_folder(self, folder):
+        """Opens the Gallery on one folder (for example a VOD scan), newest clips first."""
+        self.filter_var.set("Clips")
+        self.folder_var.set(folder)
+        self.apply_view()
+
+    def apply_view(self):
+        items = gallery_view(self.all_items, self.filter_var.get(), self.folder_var.get())
         self.items = items
         self.limit = self.SHOW
         self.update_note()
@@ -3293,10 +3507,9 @@ class GalleryPage(ctk.CTkFrame):
 
     def update_note(self):
         s, now = self.s(), time.time()
-        everything = gallery_items(self.root())
-        soon = [i for i in everything if i["archived"] and (days_left(i, now, s["archive_days"], s["delete_days"])
-                                                             or 99) <= 7]
-        text = "{} clips here.".format(len(self.items))
+        soon = [i for i in self.all_items if i["archived"] and
+                (days_left(i, now, s["archive_days"], s["delete_days"]) or 99) <= 7]
+        text = "{} clip{} here.".format(len(self.items), "" if len(self.items) == 1 else "s")
         if not s["auto_tidy"]:
             text += " Auto tidy is off: nothing gets archived or deleted."
         elif soon:
@@ -3304,45 +3517,79 @@ class GalleryPage(ctk.CTkFrame):
                 len(soon), "" if len(soon) == 1 else "s", "it" if len(soon) == 1 else "them")
         self.note.configure(text=text, text_color=AMBER if soon and s["auto_tidy"] else MUTED)
 
+    def open_folder(self):
+        folder = self.folder_var.get()
+        path = self.root()
+        if folder not in (ALL_FOLDERS, TOP_FOLDER):
+            path = os.path.join(path, *folder.split("/"))
+        ClipperPage.open_path(path, make=True)
+
     # -- drawing ------------------------------------------------------------------
     def draw(self):
+        self.gen += 1
+        self.rows = {}
         for w in self.listing.winfo_children():
             w.destroy()
+        try:
+            self.listing._parent_canvas.yview_moveto(0)
+        except Exception:
+            pass
         if not self.items:
             make_label(self.listing, {"Kept": "No kept clips yet. Press Keep on a clip to save it for good.",
                                       "Archive": "The archive is empty."}.get(self.filter_var.get(),
                        "No clips yet. They show up here as soon as the clipper makes them."),
                        color=MUTED).pack(anchor="w", padx=14, pady=20)
             return
+        self._draw_from(0, self.gen)
+
+    def _draw_from(self, start, gen):
+        """Draws a few rows, then lets the app breathe before the next few."""
+        if gen != self.gen:
+            return
         s, now = self.s(), time.time()
-        for it in self.items[:self.limit]:
-            self.draw_row(it, s, now)
-        if len(self.items) > self.limit:
-            make_button(self.listing, "Show more ({} more)".format(len(self.items) - self.limit),
-                        self.show_more, kind="ghost").pack(pady=10)
+        stop = min(self.limit, len(self.items), start + self.BATCH)
+        for it in self.items[start:stop]:
+            self.draw_row(it, s, now, gen)
+        if stop < min(self.limit, len(self.items)):
+            self.after(15, lambda: self._draw_from(stop, gen))
+        elif len(self.items) > self.limit:
+            self.more_btn = make_button(self.listing, "Show more ({} more)".format(len(self.items) - self.limit),
+                                        self.show_more, kind="ghost")
+            self.more_btn.pack(pady=10)
 
     def show_more(self):
+        start = self.limit
         self.limit += self.SHOW
-        self.draw()
+        try:
+            self.more_btn.destroy()
+        except Exception:
+            pass
+        self._draw_from(start, self.gen)
 
-    def draw_row(self, it, s, now):
+    def draw_row(self, it, s, now, gen):
         row = make_card(self.listing)
         row.pack(fill="x", padx=12, pady=4)
-        thumb = ctk.CTkLabel(row, text="", width=96, height=96, fg_color=CARD2, corner_radius=8)
+        self.rows[it["path"]] = row
+        self.fill_row(row, it, s, now, gen)
+
+    def fill_row(self, row, it, s, now, gen):
+        if self.blank is None:
+            self.blank = tk.PhotoImage(width=96, height=96)     # an empty square until the picture is made
+        thumb = tk.Label(row, bg=CARD2, width=96, height=96, bd=0,
+                         image=self.thumbs.get(it["path"]) or self.blank)
         thumb.pack(side="left", padx=10, pady=10)
-        img = self.thumbs.get(it["path"])
-        if img is not None:
-            thumb.configure(image=img)
-        else:
-            self.thumb_jobs.put((it, thumb))
-        mid = ctk.CTkFrame(row, fg_color="transparent")
+        if it["path"] not in self.thumbs:
+            self.thumb_jobs.put((gen, it, thumb))
+        # plain Tk labels for the text: far cheaper to draw than rounded widgets, same look on a card
+        mid = tk.Frame(row, bg=CARD)
         mid.pack(side="left", fill="both", expand=True, pady=8)
         name = os.path.basename(it["rel"])
-        make_label(mid, name if len(name) <= 70 else name[:67] + "...", bold=True, size=13).pack(anchor="w")
-        folder = os.path.dirname(it["key"]) or "(top folder)"
+        tk.Label(mid, text=name if len(name) <= 70 else name[:67] + "...", bg=CARD, fg=TEXT, anchor="w",
+                 font=ui_font(16, True)).pack(anchor="w")
+        folder = os.path.dirname(it["key"]) or TOP_FOLDER
         info = "{}  ·  {}  ·  {:.0f} MB".format(time.strftime("%b %d, %I:%M %p", time.localtime(it["mtime"])),
                                                  folder, it["size"] / 1e6)
-        make_label(mid, info, size=12, color=MUTED).pack(anchor="w", pady=(2, 0))
+        tk.Label(mid, text=info, bg=CARD, fg=MUTED, anchor="w", font=ui_font(13)).pack(anchor="w", pady=(2, 0))
         left = days_left(it, now, s["archive_days"], s["delete_days"])
         if it["kept"]:
             status, color = "★ Kept for good", ACCENT
@@ -3354,8 +3601,8 @@ class GalleryPage(ctk.CTkFrame):
         else:
             status = "Moves to the archive in {} day{}".format(int(left + 0.99), "" if int(left + 0.99) == 1 else "s")
             color = MUTED
-        make_label(mid, status, size=12, color=color).pack(anchor="w", pady=(2, 0))
-        btns = ctk.CTkFrame(row, fg_color="transparent")
+        tk.Label(mid, text=status, bg=CARD, fg=color, anchor="w", font=ui_font(13)).pack(anchor="w", pady=(2, 0))
+        btns = tk.Frame(row, bg=CARD)
         btns.pack(side="right", padx=10)
         make_button(btns, "▶ Play", lambda p=it["path"]: ClipperPage.open_path(p), width=84,
                     height=32).pack(side="left", padx=3)
@@ -3369,25 +3616,36 @@ class GalleryPage(ctk.CTkFrame):
         make_button(btns, "Delete", lambda i=it: self.delete(i), kind="ghost", width=72,
                     height=32).pack(side="left", padx=3)
 
+    def redraw_row(self, it):
+        """Re-draws one row in place (after Keep / + Edit), without touching the rest of the list."""
+        row = self.rows.get(it["path"])
+        if row is None or not row.winfo_exists():
+            return
+        for w in row.winfo_children():
+            w.destroy()
+        self.fill_row(row, it, self.s(), time.time(), self.gen)
+
     def _thumb_worker(self):
         while True:
-            it, label = self.thumb_jobs.get()
+            gen, it, label = self.thumb_jobs.get()
+            if gen != self.gen:
+                continue                   # that row is gone (new view): skip it
             try:
                 ff = self.app.pages["Auto Clipper"].ffmpeg()
                 dst = thumb_path(self.root(), it)
                 if not os.path.isfile(dst) and ff:
                     make_thumb(ff, it["path"], dst)
                 if os.path.isfile(dst):
-                    self.after(0, lambda i=it, l=label, d=dst: self._set_thumb(i, l, d))
+                    self.done.put(lambda i=it, l=label, d=dst: self._set_thumb(i, l, d))
             except Exception:
                 pass
 
     def _set_thumb(self, it, label, path):
         try:
-            img = tk.PhotoImage(file=path)
+            img = self.thumbs.get(it["path"]) or tk.PhotoImage(file=path)
             self.thumbs[it["path"]] = img
             if label.winfo_exists():
-                label.configure(image=img)
+                label.configure(image=img, width=96, height=96)
         except Exception:
             pass
 
@@ -3395,16 +3653,24 @@ class GalleryPage(ctk.CTkFrame):
     def toggle_keep(self, it):
         try:
             gallery_set(self.root(), it, kept=not it["kept"])
+            it["kept"] = not it["kept"]
         except Exception as exc:
             messagebox.showerror("Could not save", str(exc))
-        self.reload()
+            return
+        if self.filter_var.get() == "Kept" and not it["kept"]:
+            self.apply_view()
+        else:
+            self.redraw_row(it)
+            self.update_note()
 
     def toggle_edit(self, it):
         try:
             gallery_set(self.root(), it, edit=not it["edit"])
+            it["edit"] = not it["edit"]
         except Exception as exc:
             messagebox.showerror("Could not save", str(exc))
-        self.reload()
+            return
+        self.redraw_row(it)
 
     def delete(self, it):
         if not messagebox.askyesno("Delete clip?", "Send {} to the Recycle Bin?\n\nYou can still restore it from "
@@ -3415,12 +3681,18 @@ class GalleryPage(ctk.CTkFrame):
             self.app.flash("Sent to the Recycle Bin: " + os.path.basename(it["rel"]))
         except Exception as exc:
             messagebox.showerror("Could not delete", str(exc))
-        self.reload()
+            return
+        self.all_items = [i for i in self.all_items if i["path"] != it["path"]]
+        self.items = [i for i in self.items if i["path"] != it["path"]]
+        row = self.rows.pop(it["path"], None)
+        if row is not None:
+            row.destroy()
+        self.update_note()
 
     def make_timeline(self):
         """Hands the clips marked '+ Edit' to the FoxDen Edit Builder, which writes a Resolve timeline."""
         root = self.root()
-        picks = sorted([i for i in gallery_items(root) if i["edit"]], key=lambda i: i["mtime"])
+        picks = sorted([i for i in (self.all_items or gallery_items(root)) if i["edit"]], key=lambda i: i["mtime"])
         if not picks:
             messagebox.showinfo("Make Resolve timeline", "Press + Edit on the clips you want first. They go on "
                                 "the timeline in the order they were recorded.")
@@ -3469,7 +3741,7 @@ class GalleryPage(ctk.CTkFrame):
                     a, d, errors = gallery_tidy(root, archive_days=s["archive_days"], delete_days=s["delete_days"])
                 except Exception as exc:
                     a, d, errors = 0, 0, [str(exc)]
-                self.after(0, lambda: self._tidied(a, d, errors))
+                self.done.put(lambda: self._tidied(a, d, errors))
             threading.Thread(target=work, daemon=True).start()
         self.after(3600 * 1000, self.auto_tidy)
 
