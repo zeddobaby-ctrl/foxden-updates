@@ -31,6 +31,11 @@ def _seg(ff, kind, secs, events, dst):
         boxes = {"kill": [(865, 200, 190, 24, "0xe6505a"), (1440, 706, 120, 14, "0xb7a468"),
                           (1640, 706, 200, 14, "0xc05a64")],
                  "aikill": [(865, 200, 190, 24, "0xe6505a")],
+                 # an AI kill that does get a feed line: your name, then a short red type name ('Light AA')
+                 "aifeed": [(865, 200, 190, 24, "0xe6505a"), (1440, 706, 120, 14, "0xb7a468"),
+                            (1640, 706, 60, 14, "0xc05a64")],
+                 # the feed line alone (stays on screen after the kill text is gone)
+                 "feedonly": [(1440, 706, 120, 14, "0xb7a468"), (1640, 706, 200, 14, "0xc05a64")],
                  "warn": [(880, 140, 160, 22, "0x861830")],
                  "strip": [(700, 260, 520, 16, "0xc05a5a")]}.get(ev, [])
         for x, y, bw, bh, col in boxes:
