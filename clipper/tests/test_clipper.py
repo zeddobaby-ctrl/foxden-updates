@@ -821,5 +821,125 @@ class Live(unittest.TestCase):
         self.assertEqual((w, h), (1080, 1920))
 
 
+class Recap(unittest.TestCase):
+    """Stream recaps: built from what the Clipper saw live, chat, the BetterTok log and the scan afterwards."""
+
+    def test_recap_from_files(self):
+        root = tempfile.mkdtemp(dir=TMP)
+        start = time.time() - 3600
+        with open(os.path.join(root, "live_moments.jsonl"), "w") as f:
+            f.write(json.dumps({"wall": start - 100, "kind": "kill"}) + "\n")       # an older stream
+            for d, k in ((60, "kill"), (70, "kill"), (900, "kill"), (1200, "laughing")):
+                f.write(json.dumps({"wall": start + d, "kind": k}) + "\n")
+        shorts = os.path.join(root, time.strftime("%Y-%m-%d") + " live", "shorts")
+        os.makedirs(shorts)
+        for n in ("2026-12-07_21-04-33_war-thunder_kill.mp4", "2026-12-07_21-09-00_war-thunder_laughing.mp4"):
+            open(os.path.join(shorts, n), "w").close()
+        bt = os.path.join(root, "_bettertok", time.strftime("%Y-%m-%d_%H-%M-%S", time.localtime(start + 5)))
+        os.makedirs(bt)
+        with open(os.path.join(bt, "events.jsonl"), "w") as f:
+            for fr in ({"event": "follow", "data": {"uniqueId": "newfox"}},
+                       {"event": "gift", "data": {"uniqueId": "g", "giftType": 2, "diamondCount": 20,
+                                                  "giftName": "Fox"}},
+                       {"event": "roomUser", "data": {"viewerCount": 12}}):
+                f.write(json.dumps(fr) + "\n")
+        s = ac.LiveSession(start)
+        for i in range(5):
+            s.add_chat(start + 125, "v%d" % i, "W")
+        s.add_chat(start + 125, "nightbot", "socials")
+        s.end = time.time()
+        r = ac.build_recap(s, root, ac.tiktok_logs(os.path.join(root, "_bettertok"), s.start, s.end))
+        self.assertEqual(r["kills"]["count"], 3)
+        self.assertEqual(r["kills"]["streaks"], [[60, 2]])
+        self.assertEqual(r["moments"], {"laughing": 1})
+        self.assertEqual([c["reason"] for c in r["clips"]], ["kill", "laughing"])
+        self.assertEqual((r["chat"]["messages"], r["chat"]["peaks"][0]["minute"]), (5, 2))
+        self.assertEqual((r["tiktok"]["followers"], r["tiktok"]["diamonds"]), (["newfox"], 20))
+        self.assertFalse(r["scan"]["done"])
+        folder = os.path.join(root, "Replay 2026-12-07")
+        os.makedirs(folder)
+        ac.write_moments_csv(os.path.join(folder, "moments.csv"), [
+            {"time": "0:10:00", "kind": "kill", "short": "a.mp4", "target": "player", "signals": "hype kill; long fight"},
+            {"time": "0:20:00", "kind": "kill", "short": "b.mp4", "target": "ai or assist"}])
+        scans = ac.scan_results(root, s.end - 5)
+        self.assertEqual(scans[0]["player_kills"], 1)
+        self.assertEqual(scans[0]["signals"], {"hype kill": 1, "long fight": 1})
+        r["scan"] = {"done": True, "running": False, "recordings": scans}
+        md = ac.recap_markdown(r)
+        self.assertIn("Player kills: 3", md)
+        self.assertIn("hype kill x1", md)
+        r["folder"] = ac.save_recap(root, r)
+        self.assertEqual([x["folder"] for x in ac.load_recaps(root)], [r["folder"]])
+
+    def test_app_makes_recap_when_stream_ends(self):
+        import fake_obs
+        d = tempfile.mkdtemp(dir=TMP)
+        obs = fake_obs.FakeOBS(4468, os.path.join(d, "x.mkv"), d, d).start()
+        out = os.path.join(d, "clips")
+        os.makedirs(out)
+        cfg = ac.load_config()
+        cfg["obs"] = {"host": "127.0.0.1", "port": 4468}
+        cfg["clipper"] = {"out_dir": out, "auto_scan": False, "auto_record": False, "auto_start": False}
+        app = ac.ClipperApp(cfg)
+        errors = []
+        app.report_callback_exception = lambda *e: errors.append(e)
+        page = app.pages["Auto Clipper"]
+        log = {}
+
+        def pump(sec, until=None):
+            end = time.time() + sec
+            while time.time() < end and not (until and until()):
+                app.update()
+                time.sleep(0.03)
+
+        try:
+            app.connect_clicked()
+            pump(1)
+            obs.streaming = True
+            page.stream_check_at = 0
+            pump(5, lambda: page.live_session is not None)
+            log["live"] = page.live_session is not None
+            for i in range(4):
+                page.events.put(("chat", time.monotonic(), "fan%d" % i, "LETS GO"))
+            with open(os.path.join(out, "live_moments.jsonl"), "a") as f:
+                f.write(json.dumps({"wall": time.time(), "kind": "kill"}) + "\n")
+            pump(1)
+            log["saved_session"] = os.path.isfile(ac.live_session_path(out))
+            obs.streaming = False
+            page.stream_check_at = 0
+            pump(8, lambda: app.current_page == "Recaps" and app.pages["Recaps"].showing)
+            r = app.pages["Recaps"].showing or {}
+            log["recap"] = r
+            log["session_file_gone"] = not os.path.exists(ac.live_session_path(out))
+            log["waiting"] = len(page.waiting_scan)
+            folder = os.path.join(out, "Replay 1")
+            os.makedirs(folder)
+            ac.write_moments_csv(os.path.join(folder, "moments.csv"), [
+                {"time": "0:01:00", "kind": "kill", "short": "a.mp4", "target": "player"}])
+            os.utime(os.path.join(folder, "moments.csv"), (time.time() + 5,) * 2)
+            page.recap_check_scans()
+            pump(5, lambda: not page.waiting_scan)
+            with open(os.path.join(r["folder"], "recap.json")) as f:
+                log["after_scan"] = json.load(f)["scan"]
+            app.show_page("Recaps")
+            pump(1)
+            log["list_rows"] = len(app.pages["Recaps"].body.winfo_children())
+        finally:
+            app.quit_app()
+            obs.stop()
+        self.assertFalse(errors, errors)
+        self.assertTrue(log["live"])
+        self.assertTrue(log["saved_session"])
+        r = log["recap"]
+        self.assertEqual(r["chat"]["messages"], 4)
+        self.assertEqual(r["kills"]["count"], 1)
+        self.assertTrue(os.path.isfile(os.path.join(r["folder"], "recap.md")))
+        self.assertTrue(log["session_file_gone"])
+        self.assertEqual(log["waiting"], 1)
+        self.assertTrue(log["after_scan"]["done"])
+        self.assertEqual(log["after_scan"]["recordings"][0]["player_kills"], 1)
+        self.assertGreaterEqual(log["list_rows"], 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
