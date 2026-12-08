@@ -7,25 +7,10 @@ One tray icon that runs the FoxDen apps for you, plus **Stream-day mode**. Free,
 - **Opens with Windows** and waits quietly in the tray (the fox near the clock). You can turn this off on the Apps page.
 - **When OBS opens**, it starts FoxDen Switcher and the Auto Clipper by itself, minimized so they don't cover the game. Each app has its own switch on the Apps page. The Edit Builder is off by default because it's for after the stream.
 - **Stream day** (one big button, or right-click the tray fox > Start stream day): opens OBS, starts the Switcher, the Auto Clipper and the BetterTok listener, then shows a "Ready to go live" list: OBS, the OBS connection, each app, the replay buffer, Twitch chat and BetterTok. The Auto Clipper starts clipping by itself the moment you go live.
-- **While you're live**: time live, player kills, clips made, Twitch chat per minute and TikTok viewers.
-- **After the stream**: a recap pops up and is saved in `D:\FoxDen Clips\_recaps\<date_time>\` as `recap.md` and `recap.json`:
-  - player kills seen live, kill streaks, and other moments (hype, close calls)
-  - the clips made live, each with a Play button
-  - Twitch chat: messages, chatters, and the 3 busiest minutes with a few messages from each
-  - TikTok LIVE from the BetterTok log: new followers, diamonds, top gifters, peak viewers, and chat peaks
-  - the Auto Clipper's scan of the recording (shorts, long pieces and player kills). That scan runs after the stream, so the recap updates by itself when it's done.
+- **While you're live**: time live, player kills and clips made (read from the Auto Clipper's files).
+- **After the stream**: the **Auto Clipper makes the stream recap** on its own Recaps page (kills, clips, Twitch chat peaks, TikTok stats, and its scan of the recording). The launcher's Stream day page shows your last stream and opens the Auto Clipper to see it in full. Recaps live in `D:\FoxDen Clips\_recaps\`.
 
-## Where things come from
-
-| Recap part | Source |
-| --- | --- |
-| Kills and moments | `D:\FoxDen Clips\live_moments.jsonl` (written by the Auto Clipper) |
-| Clips made live | `D:\FoxDen Clips\<date> live\shorts\` |
-| Twitch chat | read-only anonymous Twitch chat, only while live |
-| TikTok | the BetterTok listener's `events.jsonl` (default log folder `D:\FoxDen Clips\_bettertok`) |
-| Scan | `moments.csv` in each recording's folder |
-
-The launcher reuses the OBS password the Switcher or Auto Clipper already remembered (Windows Credential Manager), and borrows the OBS address and Twitch name from their settings on first run.
+The launcher reuses the OBS password the Switcher or Auto Clipper already remembered (Windows Credential Manager), and borrows the OBS address and clips folder from their settings on first run.
 
 ## Install (Windows, once)
 
@@ -45,4 +30,4 @@ Same one-click updater as the Switcher and Auto Clipper (Settings > About and up
 xvfb-run -a python3.12 launcher/tests/test_launcher.py [--shots DIR]
 ```
 
-Uses the fake OBS from `clipper/tests`, a fake Twitch chat and a fake BetterTok listener. It covers finding the apps, starting them when OBS opens and on stream day (and never twice), a whole stream from going live to the recap, the scan updating the recap later, and a launcher restart in the middle of a stream.
+Uses the fake OBS from `clipper/tests` and a fake BetterTok listener. It covers finding the apps, starting them when OBS opens and on stream day (and never twice), the OBS watcher (live, ended, OBS closed while live), the live numbers, the last recap from the Auto Clipper, and every Settings section opening.

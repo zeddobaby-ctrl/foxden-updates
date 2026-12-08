@@ -12,6 +12,9 @@ Two copies exist: foxden_clipper.pyw (full release) and foxden_clipper_beta.pyw 
 They are the same app apart from CHANNEL below. Only one can run at a time.
 """
 
+import collections
+import csv
+import datetime as dt
 import hashlib
 import json
 import math
@@ -41,7 +44,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.5"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -491,6 +494,9 @@ CLIPPER_DEFAULTS = {
     "smart_length": True,        # fit each clip to its fight: starts a beat before the first shot, ends after the last
     "min_seconds": 15,           # shortest clip when the fight is short (longest = seconds before + after)
     "fades": True,               # quick fade in and out on vertical clips so they start and end smoothly
+    "recap": True,               # make a stream recap when the stream ends (Recaps page)
+    "recap_popup": True,         # and show it
+    "bettertok_log_dir": "",     # BetterTok listener logs for the recap's TikTok part ("" = <clips>\_bettertok)
     "clip_reactions": True,      # scans also pick your big reactions (laughs, yells, hype) and chat moments
     "mic_track": "auto",         # recording track with only your mic (OBS 2nd track); auto = track 2 if there is one
 }
@@ -2123,6 +2129,501 @@ def mmss(seconds):
     return "{}:{:02d}:{:02d}".format(seconds // 3600, seconds // 60 % 60, seconds % 60)
 
 
+# ============================================================== stream recaps ====
+# After every stream: kills and streaks seen live, clips made live, Twitch chat peaks, TikTok stats from the
+# BetterTok listener's log, and (when it finishes) the scan of the recording. Saved in <clips>\_recaps.
+# The FoxDen Launcher reads the same recap.json files, so keep their keys.
+
+def _sibling_dirs(root):
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return []
+    return [os.path.join(root, n) for n in names if os.path.isdir(os.path.join(root, n))]
+
+
+# ================================================================ BetterTok (TikTok LIVE) ====
+
+def tiktok_event(frame):
+    """Normalise one BetterTok frame (desktop app or cloud format) to (kind, viewer, fields) or None.
+    Same rules as the listener, so the numbers match its summary."""
+    if not isinstance(frame, dict):
+        return None
+    d = frame.get("data") if isinstance(frame.get("data"), dict) else {}
+    if "event" in frame:                      # desktop app (TikFinity style, camelCase)
+        t = frame.get("event")
+        who = d.get("uniqueId") or d.get("nickname")
+        if t == "gift":
+            if d.get("giftType") == 1 and not d.get("repeatEnd"):
+                return None
+            count = d.get("repeatCount") or 1
+            return ("gift", who, {"diamonds": (d.get("diamondCount") or 0) * count, "gift": d.get("giftName"),
+                                  "count": count})
+        if t == "follow" or (t == "social" and "follow" in str(d.get("displayType", "")).lower()):
+            return ("follow", who, {})
+        if t == "chat":
+            return ("comment", who, {"text": d.get("comment", "")})
+        if t == "like":
+            return ("like", who, {"count": d.get("likeCount") or 1})
+        if t == "share":
+            return ("share", who, {})
+        if t == "member":
+            return ("join", who, {})
+        if t == "roomUser":
+            return ("viewers", None, {"count": d.get("viewerCount") or 0})
+        return None
+    t = frame.get("type")                     # cloud API (snake_case)
+    who = d.get("viewer_username") or d.get("display_name")
+    if t == "gift":
+        return ("gift", who, {"diamonds": d.get("gift_total_value", 0), "gift": d.get("gift_name"),
+                              "count": d.get("gift_count", 1)})
+    if t == "follow":
+        return ("follow", who, {})
+    if t == "comment":
+        return ("comment", who, {"text": d.get("comment", "")})
+    if t == "like":
+        return ("like", who, {"count": d.get("like_count") or d.get("count") or 1})
+    if t == "share":
+        return ("share", who, {})
+    if t == "join":
+        return ("join", who, {"viewers": d.get("current_viewers") or 0})
+    if t == "viewer_count":
+        return ("viewers", None, {"count": d.get("viewer_count") or d.get("current_viewers") or 0})
+    return None
+
+
+def stamp_of(folder_name):
+    try:
+        return dt.datetime.strptime(folder_name[:19], "%Y-%m-%d_%H-%M-%S").timestamp()
+    except ValueError:
+        return None
+
+
+def tiktok_logs(log_dir, start, end):
+    """BetterTok listener log files that belong to this stream (folders are named by their start time)."""
+    out = []
+    for folder in _sibling_dirs(log_dir):
+        ev = os.path.join(folder, "events.jsonl")
+        if not os.path.isfile(ev):
+            continue
+        began = stamp_of(os.path.basename(folder))
+        try:
+            changed = os.path.getmtime(ev)
+        except OSError:
+            continue
+        if began is not None and began > end + 60:
+            continue
+        if changed < start - 60:
+            continue
+        out.append(ev)
+    return out
+
+
+def tiktok_stats(files):
+    if not files:
+        return None
+    diamonds = collections.defaultdict(int)
+    gifts = collections.Counter()
+    followers, comments, likes, shares, joins, peak = [], 0, 0, 0, 0, 0
+    for path in files:
+        try:
+            f = open(path, "r", encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        with f:
+            for line in f:
+                try:
+                    ev = tiktok_event(json.loads(line))
+                except ValueError:
+                    continue
+                if not ev:
+                    continue
+                kind, who, x = ev
+                if kind == "gift":
+                    diamonds[who or "unknown"] += int(x.get("diamonds") or 0)
+                    gifts[x.get("gift") or "gift"] += int(x.get("count") or 1)
+                elif kind == "follow":
+                    followers.append(who or "unknown")
+                elif kind == "comment":
+                    comments += 1
+                elif kind == "like":
+                    likes += int(x.get("count") or 1)
+                elif kind == "share":
+                    shares += 1
+                elif kind == "join":
+                    joins += 1
+                    peak = max(peak, int(x.get("viewers") or 0))
+                elif kind == "viewers":
+                    peak = max(peak, int(x.get("count") or 0))
+    top = sorted(diamonds.items(), key=lambda kv: -kv[1])[:5]
+    return {"diamonds": sum(diamonds.values()), "top_gifters": [[n, d] for n, d in top],
+            "gifts": gifts.most_common(10), "followers": followers, "comments": comments, "likes": likes,
+            "shares": shares, "joins": joins, "peak_viewers": peak}
+
+
+class LogTail:
+    """Reads new lines of the BetterTok log while you're live, so TikTok chat gets a time (the log has none)."""
+
+    def __init__(self):
+        self.path, self.pos = None, 0
+
+    def poll(self, path):
+        if path != self.path:
+            self.path = path
+            try:
+                self.pos = os.path.getsize(path) if path else 0    # only count what arrives from now on
+            except OSError:
+                self.pos = 0
+            return []
+        if not path:
+            return []
+        out = []
+        try:
+            with open(path, "rb") as f:
+                f.seek(self.pos)
+                data = f.read()
+        except OSError:
+            return []
+        end = data.rfind(b"\n")
+        if end < 0:
+            return []
+        self.pos += end + 1
+        for raw in data[:end].splitlines():
+            try:
+                ev = tiktok_event(json.loads(raw.decode("utf-8", "ignore")))
+            except ValueError:
+                continue
+            if ev:
+                out.append(ev)
+        return out
+
+
+# ================================================================ the live session ====
+
+class LiveSession:
+    """What happens during one stream, kept as it goes so a recap can be made at the end.
+    Saved to a small file every minute, so closing the launcher mid-stream loses nothing."""
+
+    def __init__(self, start):
+        self.start = float(start)
+        self.end = None
+        self.chat = collections.Counter()           # minute into the stream -> Twitch messages
+        self.samples = collections.defaultdict(list)    # minute -> a few messages from it
+        self.chatters = set()
+        self.tiktok_chat = collections.Counter()
+        self.tiktok_samples = collections.defaultdict(list)
+        self.tiktok_viewers = collections.Counter()   # minute -> highest TikTok viewer count
+        self.lock = threading.Lock()
+
+    def minute(self, wall):
+        return max(0, int((wall - self.start) // 60))
+
+    def add_chat(self, wall, user, text):
+        if user in CHAT_BOTS:
+            return
+        m = self.minute(wall)
+        with self.lock:
+            self.chat[m] += 1
+            self.chatters.add(user)
+            if len(self.samples[m]) < 4 and text.strip() and not text.startswith("!"):
+                self.samples[m].append([user, text[:120]])
+
+    def add_tiktok(self, wall, ev):
+        kind, who, x = ev
+        m = self.minute(wall)
+        with self.lock:
+            if kind == "comment":
+                self.tiktok_chat[m] += 1
+                if len(self.tiktok_samples[m]) < 4 and str(x.get("text", "")).strip():
+                    self.tiktok_samples[m].append([who or "viewer", str(x.get("text"))[:120]])
+            elif kind == "viewers":
+                self.tiktok_viewers[m] = max(self.tiktok_viewers[m], int(x.get("count") or 0))
+
+    def chat_last(self, wall, minutes=5):
+        m = self.minute(wall)
+        with self.lock:
+            got = sum(self.chat.get(i, 0) for i in range(m - minutes + 1, m + 1))
+        return got / float(minutes)
+
+    def to_json(self):
+        with self.lock:
+            return {"start": self.start, "end": self.end,
+                    "chat": {str(k): v for k, v in self.chat.items()},
+                    "samples": {str(k): v for k, v in self.samples.items()},
+                    "chatters": sorted(self.chatters),
+                    "tiktok_chat": {str(k): v for k, v in self.tiktok_chat.items()},
+                    "tiktok_samples": {str(k): v for k, v in self.tiktok_samples.items()},
+                    "tiktok_viewers": {str(k): v for k, v in self.tiktok_viewers.items()}}
+
+    @classmethod
+    def from_json(cls, data):
+        s = cls(data["start"])
+        s.end = data.get("end")
+        s.chat.update({int(k): int(v) for k, v in (data.get("chat") or {}).items()})
+        for k, v in (data.get("samples") or {}).items():
+            s.samples[int(k)] = list(v)
+        s.chatters = set(data.get("chatters") or [])
+        s.tiktok_chat.update({int(k): int(v) for k, v in (data.get("tiktok_chat") or {}).items()})
+        for k, v in (data.get("tiktok_samples") or {}).items():
+            s.tiktok_samples[int(k)] = list(v)
+        s.tiktok_viewers.update({int(k): int(v) for k, v in (data.get("tiktok_viewers") or {}).items()})
+        return s
+
+
+# ================================================================ the recap ====
+
+KILL_KINDS = ("kill", "double kill", "triple kill", "multi-kill")
+
+
+def hms(seconds):
+    seconds = max(0, int(seconds))
+    return "{}:{:02d}:{:02d}".format(seconds // 3600, seconds // 60 % 60, seconds % 60)
+
+
+def length_text(seconds):
+    m = int(seconds // 60)
+    return "{} h {} min".format(m // 60, m % 60) if m >= 60 else "{} min".format(m)
+
+
+def clock(wall):
+    t = time.localtime(wall)
+    return time.strftime("%I:%M %p", t).lstrip("0")
+
+
+def peaks(counts, samples=None, top=3, gap=3, least=3):
+    """The busiest minutes, at least `gap` minutes apart, so one long hype moment isn't listed three times."""
+    picked = []
+    for minute, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
+        if n < least:
+            break
+        if any(abs(minute - p["minute"]) < gap for p in picked):
+            continue
+        picked.append({"minute": minute, "count": n, "samples": list((samples or {}).get(minute, []))[:3]})
+        if len(picked) >= top:
+            break
+    return sorted(picked, key=lambda p: p["minute"])
+
+
+def read_live_moments(root, start, end):
+    """Moments the Auto Clipper spotted live (kills, hype, close calls...) between start and end."""
+    out = []
+    try:
+        f = open(os.path.join(root, "live_moments.jsonl"), "r", encoding="utf-8")
+    except OSError:
+        return out
+    with f:
+        for line in f:
+            try:
+                m = json.loads(line)
+                wall = float(m.get("wall", 0))
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if start <= wall <= end:
+                out.append({"at": wall - start, "kind": str(m.get("kind", ""))})
+    return out
+
+
+def kill_streaks(kill_times, within=15.0):
+    """Group kills that came close together: [[t1, t2], [t3], ...]."""
+    streaks = []
+    for t in sorted(kill_times):
+        if streaks and t - streaks[-1][-1] <= within:
+            streaks[-1].append(t)
+        else:
+            streaks.append([t])
+    return streaks
+
+
+def live_clips(root, start, end):
+    """Clips the Auto Clipper made while you were live: '<date> live\\shorts\\*.mp4' made in the stream window."""
+    out = []
+    for folder in _sibling_dirs(root):
+        if not os.path.basename(folder).endswith(" live"):
+            continue
+        shorts = os.path.join(folder, "shorts")
+        try:
+            names = os.listdir(shorts)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(shorts, n)
+            if not n.lower().endswith(".mp4"):
+                continue
+            try:
+                t = os.path.getmtime(p)
+            except OSError:
+                continue
+            if start - 60 <= t <= end + 900:
+                out.append({"path": p, "at": max(0.0, t - start), "reason": clip_reason(n)})
+    return sorted(out, key=lambda c: c["at"])
+
+
+def clip_reason(name):
+    """'2026-12-01_21-04-33_war-thunder_kill.mp4' -> 'kill'."""
+    base = os.path.splitext(name)[0]
+    base = re.sub(r"-\d+$", "", base)
+    parts = base.split("_")
+    return parts[-1].replace("-", " ") if len(parts) >= 4 else ""
+
+
+def scan_results(root, after):
+    """The Auto Clipper's after-stream scans that finished after `after` (moments.csv in a recording folder)."""
+    out = []
+    for folder in _sibling_dirs(root):
+        name = os.path.basename(folder)
+        if name.startswith(("_", ".")) or name.endswith(" live") or name in ("Archive",):
+            continue
+        path = os.path.join(folder, "moments.csv")
+        try:
+            if os.path.getmtime(path) < after:
+                continue
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                rows = list(csv.DictReader(f))
+        except (OSError, ValueError, csv.Error):
+            continue
+        kinds = collections.Counter()
+        signals = collections.Counter()
+        shorts = longs = player = 0
+        for r in rows:
+            for sig in (r.get("signals") or "").split(";"):
+                if sig.strip():
+                    signals[sig.strip()] += 1
+            if r.get("vertical short"):
+                shorts += 1
+                kinds[r.get("kind", "")] += 1
+            if r.get("long-form segment"):
+                longs += 1
+            if (r.get("target") or "").strip() == "player":
+                player += 1
+        out.append({"folder": folder, "recording": name, "shorts": shorts, "long": longs, "player_kills": player,
+                    "kinds": dict(kinds), "signals": dict(signals)})
+    return out
+
+
+def scan_running(root):
+    try:
+        return any(n.startswith(".scan_") and n.endswith(".lock") for n in os.listdir(root))
+    except OSError:
+        return False
+
+
+def build_recap(session, root, tiktok_files=(), now=None):
+    now = now or time.time()
+    start, end = session.start, session.end or now
+    moments = read_live_moments(root, start, end)
+    kills = [m["at"] for m in moments if m["kind"] in KILL_KINDS]
+    streaks = kill_streaks(kills)
+    kinds = collections.Counter(m["kind"] for m in moments if m["kind"] not in KILL_KINDS)
+    clips = live_clips(root, start, end)
+    with session.lock:
+        chat = dict(session.chat)
+        samples = {k: list(v) for k, v in session.samples.items()}
+        chatters = len(session.chatters)
+        tchat = dict(session.tiktok_chat)
+        tsamples = {k: list(v) for k, v in session.tiktok_samples.items()}
+    tiktok = tiktok_stats(list(tiktok_files))
+    if tiktok is not None:
+        tiktok["chat_peaks"] = peaks(tchat, tsamples)
+    scans = scan_results(root, end)
+    return {
+        "app": "{} {}".format(APP_NAME, APP_VERSION),
+        "start": start, "end": end, "seconds": end - start,
+        "title": time.strftime("%a %b %d", time.localtime(start)).replace(" 0", " "),
+        "kills": {"count": len(kills), "times": kills, "best_streak": max((len(s) for s in streaks), default=0),
+                  "streaks": [[s[0], len(s)] for s in streaks if len(s) >= 2]},
+        "moments": dict(kinds),
+        "clips": clips,
+        "chat": {"messages": sum(chat.values()), "chatters": chatters,
+                 "per_minute": round(sum(chat.values()) / max((end - start) / 60.0, 1.0), 1),
+                 "peaks": peaks(chat, samples)},
+        "tiktok": tiktok,
+        "scan": {"done": bool(scans), "running": scan_running(root), "recordings": scans},
+    }
+
+
+def recap_markdown(r):
+    lines = ["# Stream recap: {}".format(r["title"]), "",
+             "{} to {} ({})".format(clock(r["start"]), clock(r["end"]), length_text(r["seconds"])), ""]
+    k = r["kills"]
+    lines += ["## Kills (seen live)", "",
+              "- Player kills: {}".format(k["count"]),
+              "- Best streak: {}".format(k["best_streak"] or "-")]
+    lines += ["- {} kills in a row at {}".format(n, hms(t)) for t, n in k["streaks"]]
+    if k["times"]:
+        lines.append("- Times: " + ", ".join(hms(t) for t in k["times"]))
+    lines += ["", "## Clips made live ({})".format(len(r["clips"])), ""]
+    lines += ["- {} {}: {}".format(hms(c["at"]), c["reason"] or "clip", os.path.basename(c["path"]))
+              for c in r["clips"]] or ["- None"]
+    if r["moments"]:
+        lines += ["", "Other moments: " + ", ".join("{} x{}".format(n, c) for n, c in
+                                                     sorted(r["moments"].items(), key=lambda kv: -kv[1]))]
+    c = r["chat"]
+    lines += ["", "## Twitch chat", "",
+              "- Messages: {} from {} chatters ({} a minute)".format(c["messages"], c["chatters"], c["per_minute"])]
+    for p in c["peaks"]:
+        lines.append("- Peak at {}: {} messages in a minute".format(hms(p["minute"] * 60), p["count"]))
+        lines += ["  - {}: {}".format(u, t) for u, t in p["samples"]]
+    t = r.get("tiktok")
+    lines += ["", "## TikTok LIVE (BetterTok)", ""]
+    if t:
+        lines += ["- New followers: {}".format(len(t["followers"])),
+                  "- Diamonds: {}".format(t["diamonds"]),
+                  "- Peak viewers: {}".format(t["peak_viewers"] or "-"),
+                  "- Comments: {}, likes: {}, shares: {}".format(t["comments"], t["likes"], t["shares"])]
+        if t["top_gifters"]:
+            lines.append("- Top gifters: " + ", ".join("{} ({})".format(n, d) for n, d in t["top_gifters"]))
+        for p in t.get("chat_peaks") or []:
+            lines.append("- Chat peak at {}: {} comments in a minute".format(hms(p["minute"] * 60), p["count"]))
+    else:
+        lines.append("- No BetterTok log for this stream.")
+    s = r["scan"]
+    lines += ["", "## After-stream scan", ""]
+    if s["recordings"]:
+        for x in s["recordings"]:
+            lines.append("- {}: {} shorts, {} long pieces, {} player kills".format(
+                x["recording"], x["shorts"], x["long"], x["player_kills"]))
+            if x.get("signals"):
+                lines.append("  - " + ", ".join("{} x{}".format(n, c) for n, c in
+                                                sorted(x["signals"].items(), key=lambda kv: -kv[1])))
+    else:
+        lines.append("- Still waiting for the Auto Clipper's scan of the recording.")
+    lines += ["", "_Made by {}_".format(r["app"])]
+    return "\n".join(lines) + "\n"
+
+
+def recaps_dir(root):
+    return os.path.join(root, "_recaps")
+
+
+def live_session_path(root):
+    return os.path.join(recaps_dir(root), "_live_session.json")
+
+
+def save_recap(root, recap):
+    folder = os.path.join(recaps_dir(root), time.strftime("%Y-%m-%d_%H-%M", time.localtime(recap["start"])))
+    os.makedirs(folder, exist_ok=True)
+    atomic_write_text(os.path.join(folder, "recap.json"), json.dumps(recap, indent=2))
+    atomic_write_text(os.path.join(folder, "recap.md"), recap_markdown(recap))
+    return folder
+
+
+def load_recaps(root, limit=60):
+    out = []
+    for folder in sorted(_sibling_dirs(recaps_dir(root)), reverse=True):
+        if os.path.basename(folder).startswith("_"):
+            continue
+        try:
+            with open(os.path.join(folder, "recap.json"), "r", encoding="utf-8") as f:
+                r = json.load(f)
+            r["folder"] = folder
+            out.append(r)
+        except (OSError, ValueError):
+            continue
+        if len(out) >= limit:
+            break
+    return out
+
+
 # ============================================================== gallery ====
 # Every clip in the clips folder shows in the Gallery. Clips you don't keep move to "Archive" after
 # 30 days, and archived clips go to the Recycle Bin 30 days after that. Kept clips are never touched.
@@ -2412,6 +2913,13 @@ class ClipperPage(ctk.CTkFrame):
         self.action_heat = None
         self.game_db = -100.0
         self.streaming = None            # OBS stream state as last seen (None = unknown)
+        self.stream_seconds = 0.0        # how long OBS says the stream has been live
+        self.live_session = None         # this stream's recap data (chat per minute, TikTok)
+        self.recap_tail = clipper.LogTail()
+        self.recap_saved_at = 0.0
+        self.recap_resumed_end = None
+        self.waiting_scan = []           # recaps waiting for the scan of the recording: [(folder, session json)]
+        self.recap_busy = False
         self.auto_started = False
         self.started_record = False
         self.stream_check_at = 0.0
@@ -2934,12 +3442,20 @@ class ClipperPage(ctk.CTkFrame):
                 self.update_status()
             elif kind == "ec_failed":
                 self.event_client = None
+            elif kind == "recap":
+                self.recap_ready(ev[1])
+            elif kind == "recap_scan":
+                self.recap_scan_done(ev[1], ev[2])
             elif kind == "chat_status" and self.running:
                 channel = self.chat.channel if self.chat else ""
                 self.chat_state = ("listening to #" + channel) if ev[1] == "listening" else "reconnecting to chat"
                 self.update_status()
-            elif kind == "chat" and self.running:
+            elif kind == "chat":
                 _, t, user, text = ev
+                if self.live_session is not None:
+                    self.live_session.add_chat(time.time(), user, text)
+                if not self.running:
+                    continue
                 if self.s["chat_command"] and text.strip().lower().startswith("!clip"):
                     self.trigger("chat clip by " + user, 3)
                 elif self.s["enabled_chat"]:
@@ -3002,7 +3518,9 @@ class ClipperPage(ctk.CTkFrame):
         if session.connected and now >= self.stream_check_at:
             self.stream_check_at = now + 3
             try:
-                live = bool(session.client.get_stream_status().output_active)
+                st = session.client.get_stream_status()
+                live = bool(st.output_active)
+                self.stream_seconds = float(getattr(st, "output_duration", 0) or 0) / 1000.0
             except Exception:
                 live = None
             if not self.record_dir:
@@ -3014,14 +3532,19 @@ class ClipperPage(ctk.CTkFrame):
                 self.went_live()
             elif live is False and self.streaming:
                 self.stream_ended()
+            elif live is False and self.live_session is not None:
+                self.finish_recap(self.recap_resumed_end)    # a stream that ended while the app was closed
             if live is not None:
                 self.streaming = live
+            if live and self.live_session is not None:
+                self.recap_tick()
         if (self.s["auto_scan"] and not self.streaming and not self.scanning and self.scan_stop is None
                 and now >= self.scan_check_at):
             self.scan_check_at = now + 180
             self.scan_new(auto=True)
 
     def went_live(self):
+        self.recap_start()
         if self.scan_stop is not None:       # never scan while live: it would take CPU from the stream
             self.scan_stop.set()
             self.auto_paused_scan = True
@@ -3038,6 +3561,7 @@ class ClipperPage(ctk.CTkFrame):
         self.update_status()
 
     def stream_ended(self):
+        self.finish_recap()
         if self.auto_started and self.running:
             self.stop()
         self.auto_started = False
@@ -3050,6 +3574,135 @@ class ClipperPage(ctk.CTkFrame):
         self.scan_check_at = time.monotonic() + 45   # give OBS time to finish writing the file
         if self.s["auto_scan"]:
             self.app.flash("Stream over: the recording will be scanned for highlights in about a minute", ACCENT, 12000)
+
+    # -- stream recap ------------------------------------------------------------
+
+    def recap_root(self):
+        return self.out_dir()
+
+    def recap_bt_dir(self):
+        return self.s.get("bettertok_log_dir") or os.path.join(self.recap_root(), "_bettertok")
+
+    def recap_load_state(self):
+        """On start-up: carry on with a stream that was live when the app closed, and recaps still waiting."""
+        root = self.recap_root()
+        try:
+            path = clipper.live_session_path(root)
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not data.get("end") and time.time() - float(data["start"]) < 16 * 3600:
+                self.live_session = clipper.LiveSession.from_json(data)
+                self.recap_resumed_end = os.path.getmtime(path)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        try:
+            with open(os.path.join(clipper.recaps_dir(root), "_waiting_for_scan.json"), "r", encoding="utf-8") as f:
+                self.waiting_scan = [tuple(x) for x in json.load(f)]
+        except (OSError, ValueError, TypeError):
+            self.waiting_scan = []
+
+    def recap_save_state(self):
+        self.recap_saved_at = time.time()
+        root = self.recap_root()
+        try:
+            os.makedirs(clipper.recaps_dir(root), exist_ok=True)
+            path = clipper.live_session_path(root)
+            if self.live_session is not None:
+                atomic_write_text(path, json.dumps(self.live_session.to_json()))
+            elif os.path.exists(path):
+                os.remove(path)
+            atomic_write_text(os.path.join(clipper.recaps_dir(root), "_waiting_for_scan.json"),
+                              json.dumps(self.waiting_scan))
+        except Exception:
+            traceback.print_exc()
+
+    def recap_start(self):
+        if not self.s.get("recap", True):
+            return
+        start = time.time() - (self.stream_seconds if self.stream_seconds > 0 else 0)
+        if self.live_session is None or abs(self.live_session.start - start) > 180:
+            self.live_session = clipper.LiveSession(start)
+        self.recap_tail = clipper.LogTail()
+        self.recap_save_state()
+
+    def recap_tick(self):
+        """While live: TikTok chat from the BetterTok log gets its time here, and the session is saved each minute."""
+        s, now = self.live_session, time.time()
+        files = clipper.tiktok_logs(self.recap_bt_dir(), s.start, now)
+        newest = max(files, key=os.path.getmtime) if files else None
+        for ev in self.recap_tail.poll(newest):
+            s.add_tiktok(now, ev)
+        if now - self.recap_saved_at >= 60:
+            self.recap_save_state()
+
+    def finish_recap(self, end=None):
+        session = self.live_session
+        if session is None:
+            return
+        self.live_session = None
+        session.end = end or time.time()
+        self.recap_save_state()
+        root, bt = self.recap_root(), self.recap_bt_dir()
+
+        def work():          # file reading off the window's thread; the result comes back through events
+            try:
+                recap = clipper.build_recap(session, root, clipper.tiktok_logs(bt, session.start, session.end))
+                recap["folder"] = clipper.save_recap(root, recap)
+                self.events.put(("recap", (recap, session.to_json())))
+            except Exception:
+                traceback.print_exc()
+        threading.Thread(target=work, daemon=True).start()
+
+    def recap_ready(self, value):
+        recap, data = value
+        if not recap["scan"]["done"]:
+            self.waiting_scan.append((recap["folder"], data))
+            self.recap_save_state()
+        self.app.flash("Stream recap ready: {} player kills, {} clips".format(recap["kills"]["count"],
+                                                                             len(recap["clips"])), ACCENT, 15000)
+        if self.s.get("recap_popup", True):
+            self.app.show_recap(recap)
+
+    def recap_check_scans(self):
+        """A scan just finished: add it to any recap that was waiting for it."""
+        if not self.waiting_scan or self.recap_busy:
+            return
+        root, waiting = self.recap_root(), list(self.waiting_scan)
+        self.recap_busy = True
+
+        def work():
+            done = []
+            for folder, data in waiting:
+                session = clipper.LiveSession.from_json(data)
+                if time.time() - (session.end or 0) > 12 * 3600:
+                    done.append((folder, None))         # gave up waiting
+                    continue
+                scans = clipper.scan_results(root, session.end)
+                if not scans:
+                    continue
+                try:
+                    with open(os.path.join(folder, "recap.json"), "r", encoding="utf-8") as f:
+                        old = json.load(f)
+                    old["scan"] = {"done": True, "running": False, "recordings": scans}
+                    atomic_write_text(os.path.join(folder, "recap.json"), json.dumps(old, indent=2))
+                    atomic_write_text(os.path.join(folder, "recap.md"), clipper.recap_markdown(old))
+                    done.append((folder, sum(x["player_kills"] for x in scans)))
+                except (OSError, ValueError, KeyError):
+                    done.append((folder, None))
+            self.events.put(("recap_scan", waiting, done))
+        threading.Thread(target=work, daemon=True).start()
+
+    def recap_scan_done(self, waiting, done):
+        self.recap_busy = False
+        gone = {f for f, _ in done}
+        self.waiting_scan = [w for w in self.waiting_scan if w[0] not in gone]
+        self.recap_save_state()
+        for folder, kills in done:
+            if kills is not None:
+                self.app.flash("Recap updated with the scan: {} player kills in the recording".format(kills), ACCENT,
+                               12000)
+        if getattr(self.app, "current_page", "") == "Recaps":
+            self.app.pages["Recaps"].refresh()
 
     def scan_folders(self):
         folders = [self.record_dir, self.s.get("record_dir", "")]
@@ -3294,6 +3947,7 @@ class ClipperPage(ctk.CTkFrame):
         self.update_status()
         if kind == "end":
             self.scan_check_at = time.monotonic() + 5     # look for the next new recording soon
+            self.recap_check_scans()
         if kind == "end":
             self.scan_bar.set(1)
             self.scan_lbl.configure(text=value, text_color=GREEN)
@@ -3377,6 +4031,187 @@ class ClipperPage(ctk.CTkFrame):
 
 
 # ===================================================================== app ====
+
+class RecapTile(ctk.CTkFrame):
+    def __init__(self, parent, label, value="-", color=TEXT):
+        super().__init__(parent, fg_color=CARD2, corner_radius=14)
+        self.value = make_label(self, value, size=26, bold=True, color=color)
+        self.value.pack(anchor="w", padx=16, pady=(12, 0))
+        make_label(self, label, size=12, color=MUTED).pack(anchor="w", padx=16, pady=(0, 12))
+
+
+def recap_open(path):
+    try:
+        if os.name == "nt":
+            os.startfile(path)
+        else:
+            subprocess.Popen(["xdg-open", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:
+        messagebox.showinfo(APP_NAME, "Couldn't open {}:\n\n{}".format(path, exc))
+
+
+class RecapsPage(ctk.CTkFrame):
+    """Stream recaps: the list, and one recap in full. Made by the Clipper when a stream ends."""
+
+    def __init__(self, master, app):
+        super().__init__(master, fg_color=BG)
+        self.app = app
+        self.body = ctk.CTkScrollableFrame(self, fg_color=BG)
+        self.body.pack(fill="both", expand=True, padx=8, pady=8)
+        self.showing = None
+
+    def root(self):
+        return self.app.pages["Auto Clipper"].out_dir()
+
+    def clear(self):
+        for w in self.body.winfo_children():
+            w.destroy()
+
+    def refresh(self):
+        if self.showing is not None:
+            self.show(self.showing)
+        else:
+            self.show_list()
+
+    def show_list(self):
+        self.showing = None
+        self.clear()
+        page_header(self.body, "Stream recaps", "One after every stream: kills, clips, chat peaks and TikTok. Saved "
+                                                "in {} as recap.md and recap.json.".format(recaps_dir(self.root()))).pack(
+            anchor="w", padx=24, pady=(18, 14))
+        recaps = load_recaps(self.root())
+        if not recaps:
+            card = make_card(self.body)
+            card.pack(fill="x", padx=24)
+            make_label(card, "No recaps yet. Keep the Auto Clipper open while you stream and your first one shows "
+                             "up here when the stream ends.", color=MUTED, wraplength=700, justify="left").pack(
+                anchor="w", padx=18, pady=18)
+            return
+        for r in recaps:
+            card = make_card(self.body)
+            card.pack(fill="x", padx=24, pady=(0, 8))
+            box = ctk.CTkFrame(card, fg_color="transparent")
+            box.pack(side="left", padx=18, pady=12, fill="x", expand=True)
+            make_label(box, "{}  ·  {}".format(r["title"], clock(r["start"])), bold=True).pack(anchor="w")
+            make_label(box, "{}   ·   {} player kills   ·   {} clips   ·   {} chat messages{}".format(
+                length_text(r["seconds"]), r["kills"]["count"], len(r["clips"]), r["chat"]["messages"],
+                "   ·   {} TikTok follows".format(len(r["tiktok"]["followers"])) if r.get("tiktok") else ""),
+                size=12, color=MUTED).pack(anchor="w")
+            make_button(card, "Open", lambda x=r: self.show(x), width=100, height=34).pack(side="right", padx=18)
+
+    def show(self, r):
+        try:        # read it again: the scan may have added to it since
+            with open(os.path.join(r["folder"], "recap.json"), "r", encoding="utf-8") as f:
+                fresh = json.load(f)
+            fresh["folder"] = r["folder"]
+            r = fresh
+        except (OSError, ValueError, KeyError):
+            pass
+        self.showing = r
+        self.clear()
+        b = self.body
+        head = ctk.CTkFrame(b, fg_color="transparent")
+        head.pack(fill="x", padx=24, pady=(14, 4))
+        make_button(head, "←  All recaps", self.show_list, kind="link", width=120, height=30).pack(anchor="w")
+        page_header(b, "Stream recap: " + r["title"], "{} to {}  ·  {}".format(
+            clock(r["start"]), clock(r["end"]), length_text(r["seconds"]))).pack(anchor="w", padx=24, pady=(4, 12))
+        tiles = ctk.CTkFrame(b, fg_color="transparent")
+        tiles.pack(fill="x", padx=18, pady=(0, 12))
+        t = r.get("tiktok")
+        vals = [("Player kills", r["kills"]["count"], ACCENT), ("Best streak", r["kills"]["best_streak"] or "-", TEXT),
+                ("Clips made", len(r["clips"]), TEXT), ("Chat messages", r["chat"]["messages"], TEXT)]
+        if t:
+            vals.append(("TikTok follows", len(t["followers"]), LAVENDER))
+        for i, (label, value, color) in enumerate(vals):
+            RecapTile(tiles, label, str(value), color).grid(row=0, column=i, sticky="ew", padx=6)
+            tiles.grid_columnconfigure(i, weight=1)
+        acts = ctk.CTkFrame(b, fg_color="transparent")
+        acts.pack(fill="x", padx=24, pady=(0, 12))
+        make_button(acts, "Open clips folder", lambda: recap_open(self.root()), width=160).pack(side="left")
+        make_button(acts, "Open recap file", lambda: recap_open(os.path.join(r["folder"], "recap.md")),
+                    kind="ghost", width=150).pack(side="left", padx=10)
+
+        def section(title):
+            card = make_card(b)
+            card.pack(fill="x", padx=24, pady=(0, 12))
+            make_label(card, title, bold=True).pack(anchor="w", padx=18, pady=(14, 6))
+            return card
+
+        def line(card, text, color=TEXT, size=13):
+            make_label(card, text, size=size, color=color, wraplength=760, justify="left").pack(anchor="w", padx=18,
+                                                                                               pady=1)
+
+        def end(card):
+            ctk.CTkFrame(card, height=8, fg_color="transparent").pack()
+
+        k = r["kills"]
+        card = section("Kills seen live")
+        if k["times"]:
+            line(card, "At " + ", ".join(hms(x) for x in k["times"]) + " into the stream.")
+            for at, n in k["streaks"]:
+                line(card, "★  {} kills in a row at {}".format(n, hms(at)), ACCENT)
+        else:
+            line(card, "No player kills were seen live (the scan below may still find some).", MUTED)
+        if r["moments"]:
+            line(card, "Other moments: " + ", ".join("{} ×{}".format(n, c) for n, c in
+                                                      sorted(r["moments"].items(), key=lambda kv: -kv[1])), MUTED, 12)
+        end(card)
+
+        card = section("Clips made live ({})".format(len(r["clips"])))
+        for c in r["clips"][:30]:
+            row = ctk.CTkFrame(card, fg_color="transparent")
+            row.pack(fill="x", padx=18, pady=1)
+            make_label(row, "{}   {}".format(hms(c["at"]), c["reason"] or "clip"), size=13).pack(side="left")
+            make_button(row, "Play", lambda p=c["path"]: recap_open(p), kind="ghost", width=70, height=28).pack(
+                side="right")
+        if not r["clips"]:
+            line(card, "None this time.", MUTED)
+        end(card)
+
+        c = r["chat"]
+        card = section("Twitch chat")
+        line(card, "{} messages from {} chatters, about {} a minute.".format(c["messages"], c["chatters"],
+                                                                            c["per_minute"]))
+        for p in c["peaks"]:
+            line(card, "▲  Peak at {}: {} messages in one minute".format(hms(p["minute"] * 60), p["count"]),
+                 ACCENT)
+            for u, text in p["samples"]:
+                line(card, "      {}: {}".format(u, text), MUTED, 12)
+        if not c["peaks"]:
+            line(card, "No big chat peaks." if c["messages"] else
+                 "No chat counted. Chat is read while clipping, from the Twitch name in Settings.", MUTED)
+        end(card)
+
+        card = section("TikTok LIVE")
+        if t:
+            line(card, "{} new followers  ·  {} diamonds  ·  peak {} viewers  ·  {} comments  ·  "
+                       "{} likes".format(len(t["followers"]), t["diamonds"], t["peak_viewers"] or "-", t["comments"],
+                                         t["likes"]))
+            if t["top_gifters"]:
+                line(card, "Top gifters: " + ", ".join("{} ({})".format(n, d) for n, d in t["top_gifters"]))
+            if t["followers"]:
+                line(card, "New followers: " + ", ".join(t["followers"][:25]) +
+                     (" and {} more".format(len(t["followers"]) - 25) if len(t["followers"]) > 25 else ""), MUTED, 12)
+            for p in t.get("chat_peaks") or []:
+                line(card, "▲  Chat peak at {}: {} comments in one minute".format(hms(p["minute"] * 60),
+                                                                                      p["count"]), ACCENT)
+        else:
+            line(card, "No BetterTok log for this stream.", MUTED)
+        end(card)
+
+        s = r["scan"]
+        card = section("After-stream scan")
+        if s["recordings"]:
+            for x in s["recordings"]:
+                line(card, "{}: {} shorts, {} long pieces, {} player kills".format(
+                    x["recording"], x["shorts"], x["long"], x["player_kills"]))
+                if x.get("signals"):
+                    line(card, ", ".join("{} ×{}".format(n, c) for n, c in
+                                         sorted(x["signals"].items(), key=lambda kv: -kv[1])), MUTED, 12)
+        else:
+            line(card, "Waiting for the scan of the recording. This recap updates by itself when it's done.", MUTED)
+        end(card)
+
 
 class GalleryPage(ctk.CTkFrame):
     """Every clip, newest first: play, keep, archive. Unkept clips are archived after 30 days and go to the
@@ -4341,6 +5176,8 @@ def su_after_restart(app, bar, version, notes_fallback):
 
 
 CLIPPER_RELEASE_NOTES = [
+    "New Recaps page: after every stream, a recap of player kills and streaks, clips made, Twitch chat peaks and TikTok stats",
+    "The recap adds the scan of the recording by itself when it finishes",
     "Updates are one click now: the app finds them by itself, gets them ready in the background, installs and restarts on its own",
     "If you're clipping or scanning, an update waits and installs by itself as soon as that's done",
     "New Settings layout with its own section list: OBS and Twitch, About and updates",
@@ -4508,6 +5345,8 @@ class ClipperApp(ctk.CTk):
             "Settings": ClipperSettingsPage(self.container, self),
         }
         self.pages["Gallery"] = GalleryPage(self.container, self)
+        self.pages["Recaps"] = RecapsPage(self.container, self)
+        self.pages["Auto Clipper"].recap_load_state()
         for page in self.pages.values():
             page.grid(row=0, column=0, sticky="nsew")
         self.show_page("Auto Clipper")
@@ -4582,7 +5421,7 @@ class ClipperApp(ctk.CTk):
             self.nav_marks[name] = mark
 
         for group, items in (
-            ("", (("Auto Clipper", "\u2702"), ("Gallery", "\u25A6"))),
+            ("", (("Auto Clipper", "\u2702"), ("Gallery", "\u25A6"), ("Recaps", "\u2605"))),
         ):
             if group:
                 make_label(side, group, size=11, bold=True, color="#7d6c96").pack(anchor="w", padx=24, pady=(14, 4))
@@ -4654,8 +5493,24 @@ class ClipperApp(ctk.CTk):
                              font=ctk.CTkFont(size=14, weight="bold" if active else "normal"))
             self.nav_marks[key].configure(fg_color=ACCENT if active else SIDEBAR)
         page = self.pages[name]
+        if name == "Recaps" and not getattr(self, "_opening_recap", False):
+            page.showing = None
         page.tkraise()
         page.refresh()
+
+    def show_recap(self, recap):
+        """Bring the window up on a recap (the stream just ended)."""
+        try:
+            self.deiconify()
+            self.lift()
+        except Exception:
+            pass
+        self._opening_recap = True
+        try:
+            self.show_page("Recaps")
+        finally:
+            self._opening_recap = False
+        self.pages["Recaps"].show(recap)
 
     def flash(self, text, color=GREEN, ms=5000):
         self.flash_label.configure(text=text[:90], text_color=color)

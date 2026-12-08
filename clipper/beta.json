@@ -1,18 +1,18 @@
 {
-  "version": "1.2.4",
+  "version": "1.2.5",
   "channel": "beta",
   "notes": [
+    "New Recaps page: after every stream, a recap of player kills and streaks, clips made, Twitch chat peaks and TikTok stats",
+    "The recap adds the scan of the recording by itself when it finishes (shorts, player kills, hype kills and other signals)",
     "More rules: each moment says why it matters (hype kill, close call, long fight, ambush, comeback kill, laughing, big reaction) and these score higher",
     "New 'signals' column at the end of moments.csv",
-    "Gallery opens instantly: clips load in the background and draw a few at a time; Keep and + Edit no longer redraw the whole list",
-    "Gallery folder picker: show only one VOD scan or live day",
-    "Everything from 1.2.3: kills only count when the kill feed check confirms them"
+    "Gallery opens instantly: clips load in the background and draw a few at a time; Keep and + Edit no longer redraw the whole list"
   ],
   "files": [
     {
       "path": "foxden_clipper_beta.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/6327e590bd9bbd5952057c0aec4bebbcbec00c78/clipper/foxden_clipper_beta.pyw",
-      "sha256": "943b0e71f0a0839186a5a0cd7b5a12475997690674f3dc37031cfc151bfc4ea5"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/f7f7196b75f1a4908b6a570154d60ff59e860b20/clipper/foxden_clipper_beta.pyw",
+      "sha256": "513e1febc496f4ea051cb2c9ea20be18636c4e22a6f585ce3b437185458d6a05"
     }
   ]
 }
