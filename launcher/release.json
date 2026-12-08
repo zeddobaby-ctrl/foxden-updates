@@ -1,17 +1,18 @@
 {
-  "version": "1.0.1",
+  "version": "1.1.0",
   "channel": "release",
   "notes": [
+    "Stream recaps now live in the Auto Clipper (its new Recaps page). The launcher shows your last stream and opens it there",
+    "Simpler live view: time live, player kills and clips made",
     "Fixed: clicking a section in Settings (Folders, About and updates) now opens it",
     "New app: one tray icon that starts FoxDen Switcher and the Auto Clipper when OBS opens",
-    "Stream-day mode: one button opens OBS, starts the apps and the BetterTok listener, and checks everything is ready",
-    "Stream recap after every stream: kills, clips, Twitch chat peaks and TikTok stats, plus the Auto Clipper's scan when it finishes"
+    "Stream-day mode: one button opens OBS, starts the apps and the BetterTok listener, and checks everything is ready"
   ],
   "files": [
     {
       "path": "foxden_launcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/76413b3c19e96a42182f09c3fd06d6c767a557f5/launcher/foxden_launcher.pyw",
-      "sha256": "0ed2979553fd8f79f2afcefe31926f25f5210e943f2e95c3a96a33032388f8dc"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/f7f7196b75f1a4908b6a570154d60ff59e860b20/launcher/foxden_launcher.pyw",
+      "sha256": "89c716ac5a419c1aeb932f050d92e18a6288622d2d4b0eee4b5461be189eb40c"
     }
   ]
 }
