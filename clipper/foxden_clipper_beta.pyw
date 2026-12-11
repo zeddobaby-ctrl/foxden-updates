@@ -44,7 +44,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.2.6"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -2850,9 +2850,91 @@ def gallery_folders(items):
     return sorted(newest, key=lambda k: newest[k], reverse=True)
 
 
+TOP_PICKS = 25                 # how many clips the "Top picks" view shows
+# live clips have no moments.csv: their name says why they were saved (..._<game>_<reason>.mp4)
+LIVE_PICK_SCORE = {"kill": 70.0, "manual": 60.0, "obs-hotkey": 60.0, "chat-clip": 55.0, "close-call": 40.0,
+                   "action-burst": 35.0, "funny-moment": 35.0, "chat-hype": 30.0, "loud-moment": 10.0}
+KILL_KINDS = ("kill", "double kill", "triple kill", "multi-kill")
+
+
+def _read_moments(csv_path, cache):
+    """{clip file name: row} from one moments.csv (vertical shorts and horizontal highlights both)."""
+    if csv_path in cache:
+        return cache[csv_path]
+    import csv
+    rows = {}
+    try:
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                for col in ("vertical short", "horizontal highlight"):
+                    if r.get(col):
+                        rows[r[col]] = r
+    except (OSError, ValueError):
+        pass
+    cache[csv_path] = rows
+    return rows
+
+
+def pick_score(it, cache=None):
+    """How good a clip is for the "Top picks" list, and why: (score, why) or (None, why) when it should not
+    be a pick (bot kills and assists, long-form pieces, the horizontal copy of a vertical short).
+    Your player kills rank first, then kills with a reaction, streaks, close calls and big reactions."""
+    cache = {} if cache is None else cache
+    parts = it["key"].split("/")
+    sub = parts[-2] if len(parts) >= 2 else ""
+    name = parts[-1]
+    if sub in ("long", "highlights"):
+        return None, "not a short"
+    if sub == "shorts" and len(parts) >= 3:
+        row = _read_moments(os.path.join(os.path.dirname(os.path.dirname(it["path"])), "moments.csv"), cache).get(name)
+    else:
+        row = None
+    if row is not None:
+        target = (row.get("target") or "").strip()
+        if target == "ai or assist":
+            return None, "bot kill or assist"
+        try:
+            sc = float(row.get("score") or 0)
+        except ValueError:
+            sc = 0.0
+        kind = (row.get("kind") or "").strip()
+        sig = [x.strip() for x in (row.get("signals") or "").split(";") if x.strip()]
+        sc = min(sc, 150.0)
+        if target == "player":
+            sc += 60.0
+        sc += {"double kill": 25.0, "triple kill": 45.0, "multi-kill": 60.0}.get(kind, 0.0)
+        sc += 10.0 * len(sig)
+        shown = [x for x in sig if x != kind]
+        why = kind + (" · " + ", ".join(shown) if shown else "")
+        return sc, why
+    # a live clip, or one without a moments.csv: go by the reason in its name
+    stem = os.path.splitext(name)[0]
+    reason = ""
+    for key in sorted(LIVE_PICK_SCORE, key=len, reverse=True):
+        if stem.endswith("_" + key) or stem.endswith("_" + key + "-2"):
+            reason = key
+            break
+    if not reason:
+        return 5.0, "saved clip"
+    return LIVE_PICK_SCORE[reason], reason.replace("-", " ") + " (live)"
+
+
+def gallery_rank(items):
+    """Adds 'pick' (score or None) and 'why' to each clip. Reads each moments.csv once."""
+    cache = {}
+    for it in items:
+        try:
+            it["pick"], it["why"] = pick_score(it, cache)
+        except Exception:
+            it["pick"], it["why"] = None, ""
+    return items
+
+
 def gallery_view(items, view="Clips", folder=ALL_FOLDERS):
-    """The clips a Gallery view shows: Clips / Kept / Archive, optionally only one folder."""
-    if view == "Kept":
+    """The clips a Gallery view shows: Top picks / Clips / Kept / Archive, optionally only one folder."""
+    if view == "Top picks":
+        out = [i for i in items if not i["archived"] and i.get("pick") is not None]
+    elif view == "Kept":
         out = [i for i in items if i["kept"]]
     elif view == "Archive":
         out = [i for i in items if i["archived"]]
@@ -2860,6 +2942,10 @@ def gallery_view(items, view="Clips", folder=ALL_FOLDERS):
         out = [i for i in items if not i["archived"]]
     if folder and folder != ALL_FOLDERS:
         out = [i for i in out if (i["key"].split("/", 1)[0] if "/" in i["key"] else TOP_FOLDER) == folder]
+    if view == "Top picks":
+        out = sorted(out, key=lambda i: (i["pick"], i["mtime"]), reverse=True)[:TOP_PICKS]
+        for n, it in enumerate(out):
+            it["rank"] = n + 1
     return out
 
 
@@ -4229,7 +4315,7 @@ class GalleryPage(ctk.CTkFrame):
         self.app = app
         self.thumbs = {}            # path -> PhotoImage (kept so Tk doesn't drop them)
         self.thumb_jobs = queue.Queue()
-        self.filter_var = tk.StringVar(value="Clips")
+        self.filter_var = tk.StringVar(value="Top picks")
         self.folder_var = tk.StringVar(value=ALL_FOLDERS)
         self.all_items = []         # every clip, newest first (from the last background read)
         self.items = []             # what the current view shows
@@ -4247,7 +4333,7 @@ class GalleryPage(ctk.CTkFrame):
             fill="x", padx=32, pady=(28, 8))
         bar = ctk.CTkFrame(top, fg_color="transparent")
         bar.pack(fill="x", padx=32, pady=(0, 6))
-        ctk.CTkSegmentedButton(bar, values=["Clips", "Kept", "Archive"], variable=self.filter_var,
+        ctk.CTkSegmentedButton(bar, values=["Top picks", "Clips", "Kept", "Archive"], variable=self.filter_var,
                                command=lambda _v: self.apply_view(), selected_color=PURPLE,
                                selected_hover_color=PURPLE_HOVER, unselected_color=CARD,
                                fg_color=CARD).pack(side="left")
@@ -4294,7 +4380,7 @@ class GalleryPage(ctk.CTkFrame):
 
         def work():
             try:
-                items, err = gallery_items(root), None
+                items, err = gallery_rank(gallery_items(root)), None
             except Exception as exc:
                 items, err = [], exc
             self.done.put(lambda: self._loaded(root, items, err))
@@ -4327,9 +4413,9 @@ class GalleryPage(ctk.CTkFrame):
         if err is not None:
             self.note.configure(text="Could not read the clips folder: {}".format(err), text_color=RED)
 
-    def show_folder(self, folder):
-        """Opens the Gallery on one folder (for example a VOD scan), newest clips first."""
-        self.filter_var.set("Clips")
+    def show_folder(self, folder, view="Clips"):
+        """Opens the Gallery on one folder (for example a VOD scan): newest clips first, or its top picks."""
+        self.filter_var.set(view)
         self.folder_var.set(folder)
         self.apply_view()
 
@@ -4344,7 +4430,12 @@ class GalleryPage(ctk.CTkFrame):
         s, now = self.s(), time.time()
         soon = [i for i in self.all_items if i["archived"] and
                 (days_left(i, now, s["archive_days"], s["delete_days"]) or 99) <= 7]
-        text = "{} clip{} here.".format(len(self.items), "" if len(self.items) == 1 else "s")
+        if self.filter_var.get() == "Top picks":
+            total = len(gallery_view(self.all_items, "Clips", self.folder_var.get()))
+            text = "Your best {} of {} clips, best first. Bot kills and assists are left out.".format(
+                len(self.items), total)
+        else:
+            text = "{} clip{} here.".format(len(self.items), "" if len(self.items) == 1 else "s")
         if not s["auto_tidy"]:
             text += " Auto tidy is off: nothing gets archived or deleted."
         elif soon:
@@ -4371,7 +4462,9 @@ class GalleryPage(ctk.CTkFrame):
             pass
         if not self.items:
             make_label(self.listing, {"Kept": "No kept clips yet. Press Keep on a clip to save it for good.",
-                                      "Archive": "The archive is empty."}.get(self.filter_var.get(),
+                                      "Archive": "The archive is empty.",
+                                      "Top picks": "No picks yet. Once the clipper scans a stream, its best "
+                                                   "moments show up here, best first."}.get(self.filter_var.get(),
                        "No clips yet. They show up here as soon as the clipper makes them."),
                        color=MUTED).pack(anchor="w", padx=14, pady=20)
             return
@@ -4419,6 +4512,9 @@ class GalleryPage(ctk.CTkFrame):
         mid = tk.Frame(row, bg=CARD)
         mid.pack(side="left", fill="both", expand=True, pady=8)
         name = os.path.basename(it["rel"])
+        if self.filter_var.get() == "Top picks" and it.get("rank"):
+            tk.Label(mid, text="#{}  ·  {}".format(it["rank"], it.get("why") or ""), bg=CARD, fg=ACCENT, anchor="w",
+                     font=ui_font(14, True)).pack(anchor="w")
         tk.Label(mid, text=name if len(name) <= 70 else name[:67] + "...", bg=CARD, fg=TEXT, anchor="w",
                  font=ui_font(16, True)).pack(anchor="w")
         folder = os.path.dirname(it["key"]) or TOP_FOLDER

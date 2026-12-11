@@ -707,6 +707,52 @@ class GalleryFast(unittest.TestCase):
         self.assertFalse(errors, errors)
 
 
+class TopPicks(unittest.TestCase):
+    """The Gallery's Top picks: a short ranked list, your kills first, no bot kills or assists."""
+
+    def test_ranking(self):
+        root = tempfile.mkdtemp(dir=TMP)
+        rec = os.path.join(root, "rescan", "rec1")
+        for sub in ("shorts", "highlights", "long"):
+            os.makedirs(os.path.join(rec, sub))
+        rows = [{"time": "1:00", "kind": "kill", "score": 90, "target": "player", "signals": "hype kill",
+                 "short": "kill_a.mp4", "highlight": "kill_a.mkv"},
+                {"time": "2:00", "kind": "kill", "score": 120, "target": "ai or assist", "short": "kill_b.mp4"},
+                {"time": "3:00", "kind": "big fight", "score": 70, "target": "", "short": "fight_c.mp4"},
+                {"time": "4:00", "kind": "double kill", "score": 110, "target": "player", "short": "dk_d.mp4"},
+                {"time": "5:00 to 9:00", "kind": "kill", "score": 200, "long": "01_long.mkv"}]
+        ac.write_moments_csv(os.path.join(rec, "moments.csv"), rows)
+        files = ["shorts/kill_a.mp4", "highlights/kill_a.mkv", "shorts/kill_b.mp4", "shorts/fight_c.mp4",
+                 "shorts/dk_d.mp4", "long/01_long.mkv"]
+        for f in files:
+            with open(os.path.join(rec, *f.split("/")), "wb") as fh:
+                fh.write(b"x")
+        live = os.path.join(root, "2026-12-10 live", "shorts")
+        os.makedirs(live)
+        for n in ("2026-12-10_20-00-00_war-thunder_kill.mp4", "2026-12-10_20-05-00_war-thunder_loud-moment.mp4"):
+            with open(os.path.join(live, n), "wb") as fh:
+                fh.write(b"x")
+        items = ac.gallery_rank(ac.gallery_items(root))
+        top = ac.gallery_view(items, "Top picks")
+        names = [os.path.basename(i["key"]) for i in top]
+        self.assertEqual(names[:2], ["dk_d.mp4", "kill_a.mp4"])          # your kills first, the streak on top
+        self.assertNotIn("kill_b.mp4", names)                             # bot kill / assist left out
+        self.assertNotIn("kill_a.mkv", names)                             # no horizontal duplicate
+        self.assertNotIn("01_long.mkv", names)                            # no long-form pieces
+        self.assertIn("2026-12-10_20-00-00_war-thunder_kill.mp4", names)  # live clips are ranked too
+        self.assertEqual(names[-1], "2026-12-10_20-05-00_war-thunder_loud-moment.mp4")
+        self.assertEqual([i["rank"] for i in top], list(range(1, len(top) + 1)))
+        self.assertIn("hype kill", [i for i in top if i["key"].endswith("kill_a.mp4")][0]["why"])
+        only = ac.gallery_view(items, "Top picks", "2026-12-10 live")
+        self.assertEqual(len(only), 2)
+
+    def test_top_picks_capped(self):
+        mk = lambda k: {"key": "d/shorts/x%d_war-thunder_kill.mp4" % k, "path": "/nope/x%d.mp4" % k,
+                        "mtime": k, "archived": False, "kept": False}
+        items = ac.gallery_rank([mk(k) for k in range(60)])
+        self.assertEqual(len(ac.gallery_view(items, "Top picks")), ac.TOP_PICKS)
+
+
 class Live(unittest.TestCase):
     PORT = 4466
 
