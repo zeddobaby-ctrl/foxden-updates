@@ -1,14 +1,19 @@
 {
-  "version": "0.2.21.2",
+  "version": "0.2.22.0",
   "notes": [
-    "Scene Builder is back to the drag editor, right at the top, with 3 simple steps on the page",
-    "Scene Builder no longer lags: the scene picture loads in the background and clicks don't redraw the whole list"
+    "New Metro 2033 Starting Soon screen: a lamp-lit metro tunnel in FoxDen colours with a gas mask filter countdown",
+    "Pick it on the Starting Soon page (or as a preset in Themes); the Dashboard countdown and go-live sequence drive it"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/677705189b31fb6fede02daaff08fee25120fe9c/switcher.pyw",
-      "sha256": "67b98e2ce3132918bb70ae9957145d011c2b5379a981b829819674013e7215d8"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/0c86b309ea7995f13bdafdd9256f4e87e267273b/switcher.pyw",
+      "sha256": "fb6be06bb6cd02ecf77539b24c2b381ecf724db2fe1161eee497abde82059618"
+    },
+    {
+      "path": "overlays/metro_2033_soon.html",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/0c86b309ea7995f13bdafdd9256f4e87e267273b/overlays/metro_2033_soon.html",
+      "sha256": "de1e94d5b24d6fe2f016953c4220c9fb8d36a6ccfb399221838d3d5b107b66b9"
     }
   ]
 }

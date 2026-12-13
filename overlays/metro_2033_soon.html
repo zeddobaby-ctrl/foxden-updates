@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FoxDen | Metro 2033 Starting Soon</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Oswald:wght@400;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --accent: #F2793A;
+    --accent-hot: #FF9A4A;
+    --russet: #B8461C;
+    --purple: #9B4DFF;
+    --purple-deep: #6E3BD9;
+    --plum: #120B1A;
+    --ink: #F6EEFF;
+    --title-font: "Bebas Neue", "Oswald", "Impact", sans-serif;
+  }
+  html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: var(--plum); }
+  body { position: relative; font-family: "Oswald", "Segoe UI", sans-serif; color: var(--ink); }
+  canvas { position: absolute; inset: 0; width: 1920px; height: 1080px; }
+  .grain { position: absolute; inset: -50%; width: 200%; height: 200%; pointer-events: none; opacity: .07;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='160' height='160' filter='url(%23n)'/></svg>");
+    animation: grain 1s steps(6) infinite; }
+  @keyframes grain { 0%{transform:translate(0,0)} 20%{transform:translate(-3%,2%)} 40%{transform:translate(2%,-3%)}
+    60%{transform:translate(-2%,-1%)} 80%{transform:translate(3%,3%)} 100%{transform:translate(0,0)} }
+  .vignette { position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse 75% 70% at 62% 46%, transparent 40%, rgba(10,4,16,.55) 75%, rgba(6,2,10,.92) 100%); }
+  .scan { position: absolute; inset: 0; pointer-events: none; opacity: .06;
+    background: repeating-linear-gradient(0deg, #000 0 2px, transparent 2px 4px); }
+
+  /* left column */
+  .col { position: absolute; left: 130px; top: 140px; width: 900px; }
+  .sign { display: inline-flex; align-items: stretch; border-radius: 10px; overflow: hidden;
+    box-shadow: 0 0 0 2px rgba(255,255,255,.08), 0 18px 40px rgba(0,0,0,.45), 0 0 60px rgba(242,121,58,.18);
+    animation: signIn 1.2s cubic-bezier(.2,.8,.2,1) both; }
+  .sign .m { width: 92px; display: grid; place-items: center; background: linear-gradient(160deg, var(--accent-hot), var(--accent) 45%, var(--russet));
+    font: 700 64px/1 "Oswald", sans-serif; color: #fff; text-shadow: 0 2px 0 rgba(0,0,0,.25); }
+  .sign .t { padding: 12px 26px 12px 22px; background: linear-gradient(180deg, #2A1C40, #1F1430); }
+  .sign .ru { font: 600 30px/1.05 "Oswald", sans-serif; letter-spacing: 3px; color: #fff; }
+  .sign .en { font: 400 17px/1.3 "Share Tech Mono", monospace; letter-spacing: 4px; color: #CDB8F2; text-transform: uppercase; }
+
+  .kicker { margin-top: 44px; display: flex; align-items: center; gap: 18px;
+    font: 400 26px/1 "Share Tech Mono", monospace; letter-spacing: 8px; color: var(--accent-hot); text-transform: uppercase;
+    animation: rise .9s .25s cubic-bezier(.2,.8,.2,1) both; }
+  .kicker .dot { width: 14px; height: 14px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 14px var(--accent), 0 0 30px var(--accent);
+    animation: blink 1.6s ease-in-out infinite; }
+  @keyframes blink { 0%,100%{opacity:1} 50%{opacity:.25} }
+
+  .headline { margin: 6px 0 0; font: 400 180px/.86 var(--title-font); letter-spacing: 4px; white-space: nowrap;
+    background: linear-gradient(100deg, #fff 0%, #FFE2CC 30%, var(--accent-hot) 55%, var(--accent) 72%, var(--purple) 100%);
+    background-size: 220% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
+    filter: drop-shadow(0 6px 0 rgba(18,11,26,.75)) drop-shadow(0 0 38px rgba(242,121,58,.28));
+    animation: rise 1s .35s cubic-bezier(.2,.8,.2,1) both, sheen 9s 1.4s ease-in-out infinite; }
+  @keyframes sheen { 0%,100%{background-position:0% 0} 50%{background-position:100% 0} }
+
+  .title { margin-top: 18px; font: 400 76px/1 var(--title-font); letter-spacing: 3px; color: #fff;
+    text-shadow: 0 4px 0 rgba(18,11,26,.8), 0 0 24px rgba(155,77,255,.55);
+    animation: rise 1s .5s cubic-bezier(.2,.8,.2,1) both; }
+  .game { margin-top: 14px; display: flex; align-items: center; gap: 16px;
+    font: 600 30px/1 "Oswald", sans-serif; letter-spacing: 10px; color: #D9C6FF; text-transform: uppercase;
+    animation: rise 1s .62s cubic-bezier(.2,.8,.2,1) both; }
+  .game .bar { width: 64px; height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--accent), var(--purple)); }
+
+  /* countdown: gas mask filter readout */
+  .filter { margin-top: 26px; width: 640px; padding: 22px 28px 24px; border-radius: 18px;
+    background: linear-gradient(160deg, rgba(42,28,64,.82), rgba(18,11,26,.78));
+    box-shadow: inset 0 0 0 2px rgba(155,77,255,.35), 0 24px 60px rgba(0,0,0,.5), 0 0 70px rgba(155,77,255,.14);
+    backdrop-filter: blur(4px); animation: rise 1s .75s cubic-bezier(.2,.8,.2,1) both; }
+  .filter .row { display: flex; align-items: center; justify-content: space-between; }
+  .filter .lbl { font: 400 20px/1 "Share Tech Mono", monospace; letter-spacing: 5px; color: #BFA8EC; text-transform: uppercase; }
+  .filter .lbl b { color: var(--accent-hot); font-weight: 400; }
+  .filter .time { font: 400 112px/1 "Bebas Neue", "Oswald", sans-serif; letter-spacing: 6px; color: #fff;
+    text-shadow: 0 0 22px rgba(242,121,58,.55); margin: 10px 0 14px; font-variant-numeric: tabular-nums; }
+  .filter .time.low { color: var(--accent-hot); animation: pulse 1s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.55} }
+  .cells { display: flex; gap: 6px; }
+  .cells i { flex: 1; height: 16px; border-radius: 3px; background: rgba(255,255,255,.08); transition: background .5s, box-shadow .5s; }
+  .cells i.on { background: linear-gradient(180deg, var(--accent-hot), var(--accent)); box-shadow: 0 0 10px rgba(242,121,58,.6); }
+  .cells i.on.p { background: linear-gradient(180deg, #B98BFF, var(--purple)); box-shadow: 0 0 10px rgba(155,77,255,.6); }
+
+  .tick { margin-top: 24px; height: 40px; overflow: hidden; font: 400 26px/40px "Share Tech Mono", monospace;
+    letter-spacing: 2px; color: #E7DAFF; animation: rise 1s .9s cubic-bezier(.2,.8,.2,1) both; }
+  .tick > span { display: block; white-space: nowrap; transition: transform .7s cubic-bezier(.6,0,.2,1), opacity .7s; }
+  .tick .chev { color: var(--accent); margin-right: 10px; }
+
+  /* bottom bar */
+  .bottom { position: absolute; left: 0; right: 0; bottom: 0; height: 96px; display: flex; align-items: center;
+    padding: 0 130px; gap: 40px; background: linear-gradient(0deg, rgba(10,5,16,.92), rgba(10,5,16,0));
+    animation: fade 1.2s 1s both; }
+  .brand { display: flex; align-items: center; gap: 0; font: 400 42px/1 "Bebas Neue", sans-serif; letter-spacing: 3px; }
+  .brand .o { color: var(--accent); } .brand .p { color: #C7A4FF; }
+  .handles { display: flex; gap: 34px; margin-left: auto; font: 600 26px/1 "Oswald", sans-serif; letter-spacing: 1px; }
+  .handle { display: flex; align-items: center; gap: 12px; }
+  .handle .ic { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; font: 700 17px/1 "Oswald"; }
+  .tw .ic { background: #9146FF; } .tt .ic { background: linear-gradient(135deg, #25F4EE, #FE2C55); color: #111; }
+
+  .fox { position: absolute; right: 120px; top: 120px; width: 150px; height: 150px;
+    filter: drop-shadow(0 10px 24px rgba(0,0,0,.55)) drop-shadow(0 0 30px rgba(242,121,58,.25));
+    animation: signIn 1.2s .2s cubic-bezier(.2,.8,.2,1) both, bob 6s 1.4s ease-in-out infinite; }
+  @keyframes bob { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-8px)} }
+  @keyframes rise { from{opacity:0; transform:translateY(26px)} to{opacity:1; transform:none} }
+  @keyframes signIn { from{opacity:0; transform:translateY(-20px) scale(.96)} to{opacity:1; transform:none} }
+  @keyframes fade { from{opacity:0} to{opacity:1} }
+  .flicker { animation: flick 7s infinite; }
+  @keyframes flick { 0%,91%,100%{opacity:1} 92%{opacity:.55} 93%{opacity:1} 95%{opacity:.7} 96%{opacity:1} }
+</style>
+</head>
+<body>
+<canvas id="c" width="1920" height="1080"></canvas>
+<div class="vignette"></div>
+
+<svg class="fox" viewBox="0 0 200 200" aria-hidden="true">
+  <defs>
+    <linearGradient id="coat" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FF9A4A"/><stop offset=".55" stop-color="#F2793A"/><stop offset="1" stop-color="#B8461C"/>
+    </linearGradient>
+    <linearGradient id="ear" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#B98BFF"/><stop offset="1" stop-color="#6E3BD9"/>
+    </linearGradient>
+    <radialGradient id="glass" cx=".4" cy=".35" r=".7">
+      <stop offset="0" stop-color="#FFE3B8"/><stop offset=".35" stop-color="#FF9A4A"/><stop offset="1" stop-color="#6E2A10"/>
+    </radialGradient>
+  </defs>
+  <circle cx="100" cy="100" r="96" fill="#1F1430" stroke="url(#coat)" stroke-width="6"/>
+  <path d="M42 92 L50 26 L88 66 Z" fill="url(#ear)"/>
+  <path d="M158 92 L150 26 L112 66 Z" fill="url(#ear)"/>
+  <path d="M54 40 L60 74 L78 66 Z" fill="#2A1C40" opacity=".7"/>
+  <path d="M146 40 L140 74 L122 66 Z" fill="#2A1C40" opacity=".7"/>
+  <path d="M40 88 Q100 46 160 88 L148 124 Q100 176 52 124 Z" fill="url(#coat)"/>
+  <path d="M52 124 Q76 120 100 160 Q124 120 148 124 Q100 182 52 124 Z" fill="#FFF3E8"/>
+  <!-- gas mask -->
+  <path d="M64 96 Q100 82 136 96 L132 132 Q100 156 68 132 Z" fill="#2A1C40" stroke="#120B1A" stroke-width="3"/>
+  <circle cx="82" cy="104" r="13" fill="url(#glass)" stroke="#120B1A" stroke-width="4"/>
+  <circle cx="118" cy="104" r="13" fill="url(#glass)" stroke="#120B1A" stroke-width="4"/>
+  <circle class="flicker" cx="78" cy="99" r="3.5" fill="#fff" opacity=".85"/>
+  <circle class="flicker" cx="114" cy="99" r="3.5" fill="#fff" opacity=".85"/>
+  <rect x="88" y="124" width="24" height="22" rx="6" fill="#3A2758" stroke="#120B1A" stroke-width="3"/>
+  <circle cx="100" cy="150" r="13" fill="#9B4DFF" stroke="#120B1A" stroke-width="3"/>
+  <circle cx="100" cy="150" r="6" fill="none" stroke="#120B1A" stroke-width="2" stroke-dasharray="3 2"/>
+</svg>
+
+<div class="col">
+  <div class="sign">
+    <div class="m">M</div>
+    <div class="t"><div class="ru">СТАНЦИЯ ЛИСЬЯ НОРА</div><div class="en">FoxDen Station &middot; Line 2033</div></div>
+  </div>
+  <div class="kicker"><span class="dot"></span><span id="kicker">Signal found &middot; stream starting</span></div>
+  <div class="headline" id="headline">STARTING SOON</div>
+  <div class="title" id="title">FOX HUNT</div>
+  <div class="game"><span class="bar"></span>Metro 2033<span class="bar"></span></div>
+
+  <div class="tick"><span id="line"><span class="chev">&gt;&gt;</span>Grab a snack. The tunnels are not going anywhere.</span></div>
+
+  <div class="filter" id="filter">
+    <div class="row"><div class="lbl">Gas mask filter</div><div class="lbl" id="state"><b>&#9679;</b> Air clean</div></div>
+    <div class="time" id="time">10:00</div>
+    <div class="cells" id="cells"></div>
+  </div>
+
+</div>
+
+<div class="bottom">
+  <div class="brand"><span class="o">Fox</span><span class="p">Den</span></div>
+  <div class="handles" id="handles"></div>
+</div>
+<div class="scan"></div>
+<div class="grain"></div>
+
+<script>
+(function () {
+  var q = new URLSearchParams(location.search);
+  function hex(v, d) { v = (v || "").replace(/[^0-9a-f]/gi, ""); return v.length === 6 || v.length === 3 ? "#" + v : d; }
+  var accent = hex(q.get("accent"), "#F2793A");
+  var root = document.documentElement.style;
+  root.setProperty("--accent", accent);
+  var font = q.get("font");
+  if (font) {
+    var l = document.createElement("link");
+    l.rel = "stylesheet";
+    l.href = "https://fonts.googleapis.com/css2?family=" + encodeURIComponent(font).replace(/%20/g, "+") + "&display=swap";
+    document.head.appendChild(l);
+    root.setProperty("--title-font", '"' + font.replace(/"/g, "") + '", "Bebas Neue", sans-serif');
+  }
+  var title = (q.get("title") || "FOX HUNT").trim();
+  document.getElementById("title").textContent = title;
+  document.getElementById("title").style.fontSize = title.length > 26 ? "54px" : title.length > 18 ? "64px" : "76px";
+
+  // social handles
+  var hs = document.getElementById("handles");
+  function addHandle(cls, ic, name) {
+    if (!name) return;
+    var d = document.createElement("div"); d.className = "handle " + cls;
+    var i = document.createElement("span"); i.className = "ic"; i.textContent = ic;
+    var t = document.createElement("span"); t.textContent = (name.charAt(0) === "@" ? "" : "@") + name;
+    d.appendChild(i); d.appendChild(t); hs.appendChild(d);
+  }
+  addHandle("tw", "TV", q.get("twitch"));
+  addHandle("tt", "TT", q.get("tiktok"));
+
+  // countdown (minutes + optional go = epoch ms the Switcher started it)
+  var minutes = parseFloat(q.get("minutes") || "0") || 0;
+  var go = parseFloat(q.get("go") || "0") || 0;
+  var total = minutes * 60000;
+  var end = (go > 0 ? go : Date.now()) + total;
+  var cellsEl = document.getElementById("cells"), N = 24, cells = [];
+  for (var k = 0; k < N; k++) { var c = document.createElement("i"); cellsEl.appendChild(c); cells.push(c); }
+  var timeEl = document.getElementById("time"), stateEl = document.getElementById("state");
+  if (total <= 0) {
+    document.getElementById("filter").style.display = "none";
+  }
+  function pad(n) { return (n < 10 ? "0" : "") + n; }
+  function tickClock() {
+    if (total <= 0) return;
+    var left = Math.max(0, end - Date.now()), s = Math.ceil(left / 1000);
+    timeEl.textContent = s >= 3600 ? Math.floor(s / 3600) + ":" + pad(Math.floor(s % 3600 / 60)) + ":" + pad(s % 60)
+                                    : pad(Math.floor(s / 60)) + ":" + pad(s % 60);
+    var frac = left / total, on = Math.ceil(frac * N);
+    for (var j = 0; j < N; j++) { cells[j].className = j < on ? (j < N * 0.35 ? "on p" : "on") : ""; }
+    if (s === 0) {
+      timeEl.textContent = "LIVE";
+      timeEl.className = "time";
+      stateEl.innerHTML = "<b>&#9679;</b> Going in";
+      document.getElementById("headline").textContent = "WE'RE LIVE";
+      document.getElementById("kicker").textContent = "Masks on · heading into the tunnels";
+    } else if (s <= 60) {
+      timeEl.className = "time low";
+      stateEl.innerHTML = "<b>&#9679;</b> Swap filter soon";
+    } else {
+      timeEl.className = "time";
+      stateEl.innerHTML = "<b>&#9679;</b> Air clean";
+    }
+  }
+  tickClock(); setInterval(tickClock, 250);
+
+  // rotating lines
+  var lines = [
+    "Grab a snack. The tunnels are not going anywhere.",
+    "Military-grade ammo is currency. Follows are free.",
+    "Masks on, filters fresh, lights low.",
+    "Drop a fox in chat if you made it to the station.",
+    "Something is moving in the dark. It's probably chat.",
+    "Next stop: the surface. Maybe. Hopefully."
+  ];
+  var li = 0, lineEl = document.getElementById("line");
+  setInterval(function () {
+    li = (li + 1) % lines.length;
+    lineEl.style.transform = "translateY(-40px)"; lineEl.style.opacity = "0";
+    setTimeout(function () {
+      lineEl.innerHTML = '<span class="chev">&gt;&gt;</span>';
+      lineEl.appendChild(document.createTextNode(lines[li]));
+      lineEl.style.transition = "none"; lineEl.style.transform = "translateY(40px)";
+      void lineEl.offsetWidth;
+      lineEl.style.transition = ""; lineEl.style.transform = "none"; lineEl.style.opacity = "1";
+    }, 700);
+  }, 6500);
+
+  // ---- tunnel scene ----
+  var cv = document.getElementById("c"), g = cv.getContext("2d");
+  var W = 1920, H = 1080, VX = 1270, VY = 470, FOCAL = 560, R = 1.0, SPACING = 0.9, SPEED = 0.55, RINGS = 34;
+  function rgb(h) { h = h.replace("#", ""); if (h.length === 3) h = h.replace(/(.)/g, "$1$1");
+    return [parseInt(h.substr(0, 2), 16), parseInt(h.substr(2, 2), 16), parseInt(h.substr(4, 2), 16)]; }
+  var A = rgb(accent);
+  var dust = [];
+  for (var d = 0; d < 140; d++) dust.push({ x: Math.random() * W, y: Math.random() * H, z: Math.random(), s: Math.random() * 0.4 + 0.1, p: Math.random() * 6.28 });
+  var lampSeed = []; for (var m = 0; m < 400; m++) lampSeed.push(Math.random());
+  var t0 = performance.now();
+
+  function proj(z) { return FOCAL / z; }
+
+  function frame(now) {
+    var t = (now - t0) / 1000;
+    // background fog
+    var bg = g.createRadialGradient(VX, VY, 10, VX, VY, 1300);
+    bg.addColorStop(0, "rgba(" + A[0] + "," + A[1] + "," + A[2] + ",0.55)");
+    bg.addColorStop(0.06, "#4A2348");
+    bg.addColorStop(0.25, "#26143A");
+    bg.addColorStop(0.6, "#160C22");
+    bg.addColorStop(1, "#0C0612");
+    g.fillStyle = bg; g.fillRect(0, 0, W, H);
+
+    var travel = t * SPEED, offs = travel % SPACING, base = Math.floor(travel / SPACING);
+    // rings from far to near
+    for (var i = RINGS; i >= 0; i--) {
+      var z = i * SPACING - offs + 0.35;
+      if (z <= 0.3) continue;
+      var r = proj(z) * R * 1.0;
+      var fade = Math.min(1, Math.max(0, (RINGS * SPACING - z) / (RINGS * SPACING)));
+      var near = Math.min(1, 1.6 / z);
+      // tunnel rib (circle, cut by the floor)
+      g.lineWidth = Math.max(1, 26 / z);
+      g.strokeStyle = "rgba(" + Math.round(70 + 60 * near) + "," + Math.round(44 + 30 * near) + "," + Math.round(96 + 60 * near) + "," + (0.18 + 0.5 * fade * near) + ")";
+      g.beginPath(); g.arc(VX, VY, r, Math.PI * 0.80, Math.PI * 2.20); g.stroke();
+      // bolts / segment lines
+      g.lineWidth = Math.max(1, 6 / z);
+      g.strokeStyle = "rgba(20,10,30," + (0.4 * fade) + ")";
+      g.beginPath(); g.arc(VX, VY, r * 0.985, Math.PI * 0.80, Math.PI * 2.20); g.stroke();
+      // cables along the right wall
+      g.strokeStyle = "rgba(10,6,16," + (0.55 * fade) + ")"; g.lineWidth = Math.max(1, 5 / z);
+      for (var cb = 0; cb < 3; cb++) {
+        var ang = -0.15 + cb * 0.07;
+        g.beginPath(); g.arc(VX, VY, r * 0.94, ang, ang + 0.0001 + 0.03); g.stroke();
+      }
+      // wall lamps every 3rd ring, alternating sides
+      var idx = base + i;
+      if (idx % 3 === 0) {
+        var side = (idx / 3) % 2 === 0 ? -0.22 : Math.PI + 0.22;
+        var lx = VX + Math.cos(side) * r * 0.92, ly = VY + Math.sin(side) * r * 0.92;
+        var seed = lampSeed[((idx % 400) + 400) % 400];
+        var flick = seed < 0.18 ? (Math.sin(t * 23 + seed * 50) > 0.2 ? 1 : 0.25) : 0.85 + 0.15 * Math.sin(t * 3 + seed * 10);
+        var lr = Math.max(4, 160 / z) * flick;
+        var gl = g.createRadialGradient(lx, ly, 0, lx, ly, lr);
+        gl.addColorStop(0, "rgba(255,214,160," + (0.95 * fade) + ")");
+        gl.addColorStop(0.15, "rgba(" + A[0] + "," + A[1] + "," + A[2] + "," + (0.55 * fade) + ")");
+        gl.addColorStop(1, "rgba(" + A[0] + "," + A[1] + "," + A[2] + ",0)");
+        g.fillStyle = gl; g.beginPath(); g.arc(lx, ly, lr, 0, 6.283); g.fill();
+      }
+      // purple emergency light every 7th ring on the ceiling
+      if (idx % 7 === 0) {
+        var px = VX, py = VY - r * 0.97, pr = Math.max(3, 120 / z) * (0.7 + 0.3 * Math.sin(t * 2.2 + idx));
+        var pg = g.createRadialGradient(px, py, 0, px, py, pr);
+        pg.addColorStop(0, "rgba(200,160,255," + (0.8 * fade) + ")");
+        pg.addColorStop(0.25, "rgba(155,77,255," + (0.45 * fade) + ")");
+        pg.addColorStop(1, "rgba(155,77,255,0)");
+        g.fillStyle = pg; g.beginPath(); g.arc(px, py, pr, 0, 6.283); g.fill();
+      }
+    }
+    // floor (track bed) — a dark wedge from the vanishing point
+    var FS = Math.sin(Math.PI * 0.2), FC = Math.cos(Math.PI * 0.2);   // where the ribs meet the track bed
+    var floorY = function (z) { return VY + proj(z) * FS; };
+    var fg = g.createLinearGradient(0, VY, 0, H);
+    fg.addColorStop(0, "rgba(24,13,34,0.2)"); fg.addColorStop(0.3, "rgba(16,9,24,0.6)"); fg.addColorStop(1, "rgba(10,5,16,0.85)");
+    g.fillStyle = fg; var K = 4000;
+    g.beginPath(); g.moveTo(VX, VY); g.lineTo(VX + FC * K, VY + FS * K); g.lineTo(VX - FC * K, VY + FS * K); g.closePath(); g.fill();
+    // sleepers
+    for (var s2 = RINGS * 2; s2 >= 0; s2--) {
+      var zz = s2 * SPACING * 0.5 - (travel % (SPACING * 0.5)) + 0.35;
+      if (zz <= 0.32) continue;
+      var y = floorY(zz), half = proj(zz) * 0.42, a = Math.min(0.7, 1.2 / zz);
+      g.fillStyle = "rgba(48,30,62," + a + ")";
+      g.fillRect(VX - half, y, half * 2, Math.max(1, 14 / zz));
+    }
+    // rails with light glints
+    var rails = [-0.24, 0.24];
+    for (var rr = 0; rr < 2; rr++) {
+      var gx = g.createLinearGradient(VX, VY, VX + rails[rr] * (H - VY) / FS, H);
+      gx.addColorStop(0, "rgba(" + A[0] + "," + A[1] + "," + A[2] + ",0.9)");
+      gx.addColorStop(0.5, "rgba(180,140,220,0.55)");
+      gx.addColorStop(1, "rgba(120,90,160,0.35)");
+      g.strokeStyle = gx; g.lineWidth = 4;
+      g.beginPath(); g.moveTo(VX, VY); g.lineTo(VX + rails[rr] * K, VY + FS * K); g.stroke();
+    }
+    // vanishing-point glow (light at the end of the tunnel)
+    var pulse = 0.85 + 0.15 * Math.sin(t * 0.9);
+    var vg = g.createRadialGradient(VX, VY, 0, VX, VY, 220 * pulse);
+    vg.addColorStop(0, "rgba(255,235,210,0.95)");
+    vg.addColorStop(0.12, "rgba(" + A[0] + "," + A[1] + "," + A[2] + ",0.6)");
+    vg.addColorStop(0.5, "rgba(155,77,255,0.18)");
+    vg.addColorStop(1, "rgba(155,77,255,0)");
+    g.fillStyle = vg; g.beginPath(); g.arc(VX, VY, 220 * pulse, 0, 6.283); g.fill();
+    // flashlight beam sweeping slowly
+    var sw = Math.sin(t * 0.25) * 0.12;
+    g.save(); g.globalCompositeOperation = "lighter";
+    var bx = W * 0.92, by = H + 40, ang2 = Math.atan2(VY - by, VX - bx) + sw;
+    var beam = g.createRadialGradient(bx, by, 0, bx, by, 1300);
+    beam.addColorStop(0, "rgba(255,200,150,0.07)"); beam.addColorStop(1, "rgba(255,200,150,0)");
+    g.fillStyle = beam; g.beginPath(); g.moveTo(bx, by);
+    g.arc(bx, by, 1300, ang2 - 0.16, ang2 + 0.16); g.closePath(); g.fill();
+    // dust in the air
+    for (var q2 = 0; q2 < dust.length; q2++) {
+      var p = dust[q2];
+      p.y -= p.s * 0.35; p.x += Math.sin(t * 0.6 + p.p) * 0.25;
+      if (p.y < -10) { p.y = H + 10; p.x = Math.random() * W; }
+      var al = 0.12 + 0.3 * p.z * (0.6 + 0.4 * Math.sin(t * 1.3 + p.p));
+      g.fillStyle = "rgba(255,210,170," + al + ")";
+      g.beginPath(); g.arc(p.x, p.y, 0.8 + p.z * 1.8, 0, 6.283); g.fill();
+    }
+    g.restore();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

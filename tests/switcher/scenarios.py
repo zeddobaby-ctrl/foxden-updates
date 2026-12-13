@@ -91,6 +91,24 @@ def run():
     check("go-live opens first scene", c.get_current_program_scene().current_program_scene_name == "Starting Soon")
     d.switch_now(); pump(1.5); flush_log("switch now")
     check("switch now goes to second scene", c.get_current_program_scene().current_program_scene_name == "War Thunder")
+    # Starting Soon page: Metro 2033 look goes into OBS and the countdown drives it
+    lp = app.pages["Starting Soon"]; app.show_page("Starting Soon"); pump(0.5)
+    check("Metro 2033 look listed", "Starting Soon: Metro 2033" in m.LOOK_NAMES)
+    lp.look_var.set("Starting Soon: Metro 2033"); lp.title_var.set("FOX HUNT"); lp.minutes_var.set("10")
+    # Linux OBS has no Browser Source: stand in a colour source for it so the URL round-trip can be checked
+    cl = app.session.client; real_create = cl.create_input
+    cl.create_input = lambda sc, nm, kind, st, en: real_create(sc, nm, "color_source_v3" if kind == "browser_source" else kind, st, en)
+    lp.apply(); pump(1.5); flush_log("metro apply")
+    cl.create_input = real_create
+    url = ""
+    try: url = c.get_input_settings(lp.SOURCE).input_settings.get("url", "")
+    except Exception as exc: url = "ERR %s" % exc
+    check("Metro 2033 screen set in OBS", "overlays/metro_2033_soon.html" in url and "title=FOX+HUNT" in url, url[-160:])
+    check("Starting Soon page reads it back", "Metro 2033" in lp.now_label.cget("text"), lp.now_label.cget("text"))
+    app.session.kinds[lp.SOURCE] = "browser_source"
+    d.cd_minutes.set("5"); d.start_countdown(); pump(1); flush_log("metro countdown")
+    url = c.get_input_settings(lp.SOURCE).input_settings.get("url", "")
+    check("countdown reaches the Metro 2033 screen", "go=" in url and "minutes=5" in url, url[-160:])
     # every page refresh while connected
     for name in app.pages:
         app.show_page(name); pump(0.4)
