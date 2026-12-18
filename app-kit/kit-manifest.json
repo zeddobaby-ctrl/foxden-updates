@@ -1,5 +1,5 @@
 {
-  "version": "1.0.1",
+  "version": "1.1.0",
   "files": [
     {
       "path": "README.md",
@@ -19,7 +19,7 @@
     },
     {
       "path": "foxkit.py",
-      "sha256": "9ec77339e1b2bfe6dabdaa10e38e5b165b7ef49a58e408725a32d59ac3285840"
+      "sha256": "b90062824b5515e38d074b09d497380362eb4d4a4469109cf49c495dd31e8856"
     },
     {
       "path": "kit/dashboard.html",
