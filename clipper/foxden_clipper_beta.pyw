@@ -44,7 +44,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.2.6"
+APP_VERSION = "1.3.0"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -499,11 +499,14 @@ CLIPPER_DEFAULTS = {
     "bettertok_log_dir": "",     # BetterTok listener logs for the recap's TikTok part ("" = <clips>\_bettertok)
     "clip_reactions": True,      # scans also pick your big reactions (laughs, yells, hype) and chat moments
     "mic_track": "auto",         # recording track with only your mic (OBS 2nd track); auto = track 2 if there is one
+    "tiktok_moments": True,      # TikTok LIVE moments (big gifts, follow waves, TikTok chat hype) make clips too
+    "tiktok_gift_min": 500,      # diamonds in one gift (a whole streak) that count as a big gift
+    "tiktok_hub": "ws://127.0.0.1:47880/",   # the FoxDen TikTok hub on this PC (read-only)
 }
 
 MOMENT_WEIGHT = {   # how much a live-logged moment boosts that spot when the recording is scanned
     "manual": 15.0, "chat clip": 12.0, "close call": 10.0, "funny moment": 9.0, "chat hype": 8.0,
-    "action burst": 8.0, "loud moment": 5.0, "obs hotkey": 15.0,
+    "action burst": 8.0, "loud moment": 5.0, "obs hotkey": 15.0, "tiktok gift": 10.0, "tiktok follows": 8.0,
 }
 
 LAYOUTS = {
@@ -797,6 +800,80 @@ class ChatListener:
             if not stop.is_set():
                 self.on_status("reconnecting")
             stop.wait(5)
+
+
+class TikTokHubClient:
+    """Read-only link to the FoxDen TikTok hub (the BetterTok listener 2.x) on this PC. Calls on_event(event)
+    for each live TikTok event and on_status(state) with "connected" / "waiting". Never sends anything to TikTok."""
+
+    def __init__(self, url, on_event, on_status=None):
+        self.url = url or CLIPPER_DEFAULTS["tiktok_hub"]
+        self.on_event = on_event
+        self.on_status = on_status or (lambda s: None)
+        self.stop_event = threading.Event()
+        self.ws = None
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def stop(self):
+        self.stop_event.set()
+        ws = self.ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    def run(self):
+        try:
+            import websocket          # websocket-client, installed with obsws-python
+        except ImportError:
+            self.on_status("off (websocket-client missing)")
+            return
+        stop, wait = self.stop_event, 3
+        while not stop.is_set():
+            try:
+                self.ws = websocket.create_connection(self.url, timeout=5)
+                self.ws.settimeout(2)
+                self.on_status("connected")
+                wait = 3
+                while not stop.is_set():
+                    try:
+                        raw = self.ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                    if not raw:
+                        break
+                    try:
+                        ev = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(ev, dict) and ev.get("type") not in ("hello", "stats"):
+                        self.on_event(ev)
+            except Exception:
+                pass
+            finally:
+                ws, self.ws = self.ws, None
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+            if not stop.is_set():
+                self.on_status("waiting")
+            stop.wait(wait)
+            wait = min(wait * 2, 30)
+
+
+def tiktok_moment(ev, gift_min=500):
+    """The clip reason for a TikTok hub event, or None. Big gifts name the gifter; small ones don't clip."""
+    t = ev.get("type")
+    if t == "gift" and int(ev.get("diamonds") or 0) >= max(1, int(gift_min or 1)):
+        return "tiktok gift by " + str(ev.get("user") or "viewer")
+    if t == "follow_wave":
+        return "tiktok follows"
+    return None
 
 
 def parse_privmsg(line):
@@ -1526,7 +1603,8 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     for lt, kind in live:
         base = kind.split(" by ")[0]
         w = {"manual": 30.0, "obs hotkey": 30.0, "kill": 30.0, "chat clip": 20.0, "close call": 12.0, "action burst": 10.0,
-             "funny moment": 6.0, "chat hype": 6.0, "loud moment": 1.0}.get(base, 3.0)
+             "funny moment": 6.0, "chat hype": 6.0, "tiktok gift": 8.0, "tiktok follows": 6.0,
+             "loud moment": 1.0}.get(base, 3.0)
         lo, hi = int((lt - t[0] - 15) / step), int((lt - t[0] + 3) / step)
         for i in range(max(0, lo), min(n, hi + 1)):
             add = w if in_game[i] or base in ("manual", "obs hotkey", "chat clip") else w * 0.1
@@ -1653,7 +1731,7 @@ def moment_rules(a, boom, in_game, menu, player_on, step):
 
 
 REACTION_LIVE = {"manual": 30.0, "obs hotkey": 30.0, "chat clip": 30.0, "funny moment": 25.0, "chat hype": 20.0,
-                 "close call": 15.0, "loud moment": 10.0}
+                 "tiktok gift": 20.0, "tiktok follows": 15.0, "close call": 15.0, "loud moment": 10.0}
 
 
 def score_reactions(a, live=(), count=3, min_gap=45.0, avoid=()):
@@ -2853,7 +2931,8 @@ def gallery_folders(items):
 TOP_PICKS = 25                 # how many clips the "Top picks" view shows
 # live clips have no moments.csv: their name says why they were saved (..._<game>_<reason>.mp4)
 LIVE_PICK_SCORE = {"kill": 70.0, "manual": 60.0, "obs-hotkey": 60.0, "chat-clip": 55.0, "close-call": 40.0,
-                   "action-burst": 35.0, "funny-moment": 35.0, "chat-hype": 30.0, "loud-moment": 10.0}
+                   "action-burst": 35.0, "funny-moment": 35.0, "tiktok-gift": 35.0, "chat-hype": 30.0,
+                   "tiktok-follows": 30.0, "loud-moment": 10.0}
 KILL_KINDS = ("kill", "double kill", "triple kill", "multi-kill")
 
 
@@ -2911,7 +2990,7 @@ def pick_score(it, cache=None):
     stem = os.path.splitext(name)[0]
     reason = ""
     for key in sorted(LIVE_PICK_SCORE, key=len, reverse=True):
-        if stem.endswith("_" + key) or stem.endswith("_" + key + "-2"):
+        if stem.endswith("_" + key) or stem.endswith("_" + key + "-2") or "_" + key + "-by-" in stem:
             reason = key
             break
     if not reason:
@@ -2996,6 +3075,8 @@ class ClipperPage(ctk.CTkFrame):
         self.scan_stop = None
         self.retry_at = 0.0
         self.chat_state = "off"
+        self.tiktok = None
+        self.tiktok_state = "off"
         self.action_heat = None
         self.game_db = -100.0
         self.streaming = None            # OBS stream state as last seen (None = unknown)
@@ -3075,13 +3156,15 @@ class ClipperPage(ctk.CTkFrame):
         self.action_var = tk.BooleanVar(value=s["enabled_action"])
         self.kills_var = tk.BooleanVar(value=s["enabled_kills"])
         self.screen_var = tk.BooleanVar(value=s["watch_screen"])
+        self.tiktok_var = tk.BooleanVar(value=s.get("tiktok_moments", True))
         for text, var in (("I get a kill or a hit ('Target destroyed' on screen, players and AI)", self.kills_var),
                           ("Skip clips while I'm in menus, the hangar, spectating or the respawn map",
                            self.screen_var),
                           ("Chat gets hyped or starts laughing", self.chat_var),
                           ("I get loud on the mic (yelling, laughing, close calls)", self.audio_var),
                           ("Big fights in the game (several explosions close together)", self.action_var),
-                          ("A viewer types !clip in chat", self.cmd_var)):
+                          ("A viewer types !clip in chat", self.cmd_var),
+                          ("TikTok LIVE: a big gift, a wave of follows, or TikTok chat gets hyped", self.tiktok_var)):
             ctk.CTkCheckBox(c1, text=text, variable=var, fg_color=ACCENT, hover_color=ACCENT_HOVER,
                             text_color=TEXT, command=self.save).pack(anchor="w", padx=20, pady=4)
         ctk.CTkFrame(c1, fg_color="transparent", height=8).pack()
@@ -3101,6 +3184,13 @@ class ClipperPage(ctk.CTkFrame):
         self.game_combo.grid(row=2, column=1, sticky="w", padx=12)
         self.game_lbl = make_label(g, "", color=MUTED, size=12)
         self.game_lbl.grid(row=2, column=2, sticky="w", padx=6)
+        self.gift_min_var = tk.StringVar(value=str(s.get("tiktok_gift_min", 500)))
+        make_label(g, "Big TikTok gift (diamonds)", color=MUTED, size=12).grid(row=3, column=0, sticky="w", pady=4)
+        gift_entry = make_entry(g, self.gift_min_var, width=80)
+        gift_entry.grid(row=3, column=1, sticky="w", padx=12)
+        gift_entry.bind("<FocusOut>", lambda e: self.save())
+        make_label(g, "Needs the TikTok hub running on this PC (the Launcher's Stream-day mode starts it).",
+                   color=MUTED, size=12).grid(row=4, column=0, columnspan=3, sticky="w", pady=(2, 4))
         self.sens_var.trace_add("write", lambda *a: self.save())
         self.mic_var.trace_add("write", lambda *a: self.save())
         self.game_var.trace_add("write", lambda *a: self.save())
@@ -3210,6 +3300,11 @@ class ClipperPage(ctk.CTkFrame):
         s["enabled_action"] = bool(self.action_var.get())
         s["enabled_kills"] = bool(self.kills_var.get())
         s["watch_screen"] = bool(self.screen_var.get())
+        tiktok_was = s.get("tiktok_moments", True)
+        s["tiktok_moments"] = bool(self.tiktok_var.get())
+        s["tiktok_gift_min"] = int(self._num(self.gift_min_var, 500, 1, 1000000))
+        if self.running and s["tiktok_moments"] != tiktok_was:
+            self.start_tiktok()
         game = self.game_var.get()
         s["game_input"] = "" if game.startswith("(") else game
         s["auto_start"], s["auto_record"], s["auto_scan"] = (
@@ -3266,6 +3361,8 @@ class ClipperPage(ctk.CTkFrame):
             parts = ["Auto clipping is ON."]
             if self.s["enabled_chat"] or self.s["chat_command"]:
                 parts.append("Chat: {}.".format(self.chat_state))
+            if self.s.get("tiktok_moments", True):
+                parts.append("TikTok: {}.".format(self.tiktok_state))
             if self.s["enabled_audio"]:
                 parts.append("Mic: {}.".format(self.mic_name() or "no mic found in OBS"))
             if self.s["enabled_action"]:
@@ -3344,6 +3441,8 @@ class ClipperPage(ctk.CTkFrame):
         self.gate = clipper.ClipGate(s["cooldown"], s["max_per_hour"])
         self.pending = self.waiting_save = None
         self.chat_state = "off"
+        self.tiktok = None
+        self.tiktok_state = "off"
         if s["enabled_chat"] or s["chat_command"]:
             channel = str(self.app.cfg["settings"].get("twitch_name", "")).strip()
             if channel:
@@ -3354,6 +3453,7 @@ class ClipperPage(ctk.CTkFrame):
                 self.chat.start()
             else:
                 self.chat_state = "off (type your Twitch name in Settings)"
+        self.start_tiktok()
         self.running = True
         self.screen_log = []
         self.kill_on = False
@@ -3413,11 +3513,40 @@ class ClipperPage(ctk.CTkFrame):
             self.events.put(("ec", ec))
         threading.Thread(target=work, daemon=True).start()
 
+    def start_tiktok(self):
+        """TikTok LIVE moments come from the FoxDen TikTok hub (read-only), when it's running on this PC."""
+        if self.tiktok is not None:
+            self.tiktok.stop()
+            self.tiktok = None
+        self.tiktok_state = "off"
+        if not self.s.get("tiktok_moments", True):
+            return
+        self.tiktok_state = "looking for the TikTok hub"
+        self.tiktok = clipper.TikTokHubClient(
+            self.s.get("tiktok_hub") or clipper.CLIPPER_DEFAULTS["tiktok_hub"],
+            lambda ev: self.events.put(("tiktok", time.monotonic(), ev)),
+            lambda st: self.events.put(("tiktok_status", st)))
+        self.tiktok.start()
+
+    def on_tiktok(self, t, ev):
+        if not self.running or not self.s.get("tiktok_moments", True):
+            return
+        if ev.get("type") == "chat" and self.s["enabled_chat"] and self.chat_heat is not None:
+            self.chat_heat.add(t, str(ev.get("user") or "viewer"), str(ev.get("text") or ""))
+            return
+        reason = clipper.tiktok_moment(ev, self.s.get("tiktok_gift_min", 500))
+        if reason:
+            self.trigger(reason, 3)
+
     def stop(self):
         self.running = False
         if self.chat is not None:
             self.chat.stop()
             self.chat = None
+        if self.tiktok is not None:
+            self.tiktok.stop()
+            self.tiktok = None
+            self.tiktok_state = "off"
         if getattr(self, "screen", None) is not None:
             self.screen.stop()
             self.screen = None
@@ -3546,6 +3675,11 @@ class ClipperPage(ctk.CTkFrame):
                     self.trigger("chat clip by " + user, 3)
                 elif self.s["enabled_chat"]:
                     self.chat_heat.add(t, user, text)
+            elif kind == "tiktok":
+                self.on_tiktok(ev[1], ev[2])
+            elif kind == "tiktok_status" and self.running:
+                self.tiktok_state = {"connected": "connected", "waiting": "hub not running"}.get(ev[1], ev[1])
+                self.update_status()
             elif kind == "meters" and self.running:
                 self.on_meters(ev[1], ev[2])
             elif kind == "screen" and self.running:

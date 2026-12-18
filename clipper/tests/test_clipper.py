@@ -176,6 +176,78 @@ class Helpers(unittest.TestCase):
 
 # ------------------------------------------------------------------------ gallery
 
+class TikTok(unittest.TestCase):
+    """TikTok LIVE moments from the FoxDen TikTok hub (a fake hub on a spare port)."""
+
+    def test_moment_rules(self):
+        self.assertEqual(ac.tiktok_moment({"type": "gift", "user": "lion_king", "diamonds": 1000}, 500),
+                         "tiktok gift by lion_king")
+        self.assertIsNone(ac.tiktok_moment({"type": "gift", "user": "rosie", "diamonds": 5}, 500))
+        self.assertEqual(ac.tiktok_moment({"type": "follow_wave", "count": 5}, 500), "tiktok follows")
+        self.assertIsNone(ac.tiktok_moment({"type": "follow", "user": "a"}, 500))
+        self.assertIsNone(ac.tiktok_moment({"type": "chat", "text": "hi"}, 500))
+
+    def test_live_clip_names_rank(self):
+        for reason, why in (("tiktok gift by lion_king", "tiktok gift (live)"), ("tiktok follows", "tiktok follows (live)")):
+            name = ac.clip_name("War Thunder", reason)
+            sc, got = ac.pick_score({"key": "2026-12-18/" + name, "path": os.path.join(TMP, name)})
+            self.assertEqual(got, why)
+            self.assertGreater(sc, 10)
+
+    def test_hub_client(self):
+        import asyncio
+        import socket
+        import websockets
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        got, states, ready = [], [], threading.Event()
+
+        async def hub(ws, *a):
+            await ws.send(json.dumps({"type": "hello", "recent": [{"type": "gift", "diamonds": 9999}]}))
+            await ws.send(json.dumps({"type": "stats", "viewers": 3}))
+            await ws.send(json.dumps({"type": "gift", "user": "lion_king", "diamonds": 1000}))
+            await ws.send(json.dumps({"type": "chat", "user": "fan", "text": "LETS GO"}))
+            await asyncio.sleep(1.5)
+
+        def serve():
+            async def main():
+                try:
+                    from websockets.asyncio.server import serve as srv
+                except ImportError:
+                    srv = websockets.serve
+                async with srv(hub, "127.0.0.1", port):
+                    ready.set()
+                    await asyncio.sleep(4)
+            asyncio.run(main())
+        threading.Thread(target=serve, daemon=True).start()
+        ready.wait(5)
+        c = ac.TikTokHubClient("ws://127.0.0.1:%d/" % port, got.append, states.append)
+        c.start()
+        deadline = time.time() + 5
+        while len(got) < 2 and time.time() < deadline:
+            time.sleep(0.05)
+        c.stop()
+        self.assertEqual([e["type"] for e in got], ["gift", "chat"])   # hello and stats are not moments
+        self.assertIn("connected", states)
+
+    def test_hub_client_waits_without_hub(self):
+        states = []
+        c = ac.TikTokHubClient("ws://127.0.0.1:9/", lambda e: None, states.append)
+        c.start()
+        deadline = time.time() + 5
+        while not states and time.time() < deadline:
+            time.sleep(0.05)
+        c.stop()
+        self.assertEqual(states[:1], ["waiting"])
+
+    def test_defaults(self):
+        self.assertTrue(ac.CLIPPER_DEFAULTS["tiktok_moments"])
+        self.assertEqual(ac.CLIPPER_DEFAULTS["tiktok_gift_min"], 500)
+        self.assertEqual(ac.MOMENT_WEIGHT["tiktok gift"], 10.0)
+
+
 class Gallery(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(dir=TMP)

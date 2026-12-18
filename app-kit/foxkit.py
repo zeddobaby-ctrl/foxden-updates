@@ -35,7 +35,7 @@ from urllib.parse import urlsplit
 # Apps do `from foxkit import BaseApp`; make that the same module when run as a script.
 sys.modules.setdefault("foxkit", sys.modules[__name__])
 
-KIT_VERSION = "1.0.1"
+KIT_VERSION = "1.1.0"
 ROOT = Path(__file__).resolve().parent
 APPS_DIR = ROOT / "apps"
 KIT_DIR = ROOT / "kit"
@@ -47,6 +47,7 @@ DEFAULT_CONFIG = {
     "twitch_channel": "",          # e.g. "zeddobaby" (lowercase, no #)
     "tiktok": True,                # read the BetterTok desktop app's local feed
     "tiktok_url": "ws://127.0.0.1:21213",
+    "tiktok_hub_url": "ws://127.0.0.1:47880/raw",   # FoxDen TikTok hub, used first when it's running
     "command_prefix": "!",
     "mods": [],                    # extra usernames treated as mods in apps
     "disabled_apps": [],           # app ids to skip on start
@@ -455,7 +456,7 @@ def tiktok_frame(kit, frame):
     kit.handle_tiktok(ev)
 
 
-def tiktok_loop(kit, url):
+def tiktok_loop(kit, url, hub_url=None):
     try:
         import websockets
     except ImportError:
@@ -468,9 +469,18 @@ def tiktok_loop(kit, url):
         while True:
             try:
                 kit.status["tiktok"] = "connecting"
-                async with websockets.connect(url) as ws:
-                    kit.status["tiktok"] = "connected to BetterTok"
-                    log("TikTok: connected to BetterTok")
+                ws, via = None, "BetterTok"
+                if hub_url:       # the FoxDen TikTok hub shares one BetterTok link with every FoxDen app
+                    try:
+                        ws = await websockets.connect(hub_url, open_timeout=3)
+                        via = "the FoxDen TikTok hub"
+                    except Exception:
+                        ws = None
+                if ws is None:
+                    ws = await websockets.connect(url)
+                async with ws:
+                    kit.status["tiktok"] = "connected to " + via
+                    log("TikTok: connected to " + via)
                     backoff = 2
                     async for raw in ws:
                         try:
@@ -647,7 +657,7 @@ def main():
         kit.status["twitch"] = "off (set twitch_channel in config.json)"
         log("Twitch: off. Put your channel name in config.json as twitch_channel.")
     if cfg.get("tiktok"):
-        threading.Thread(target=tiktok_loop, args=(kit, cfg["tiktok_url"]), daemon=True).start()
+        threading.Thread(target=tiktok_loop, args=(kit, cfg["tiktok_url"], cfg.get("tiktok_hub_url")), daemon=True).start()
 
     server = ThreadingHTTPServer(("127.0.0.1", cfg["port"]), make_handler(kit))
     server.daemon_threads = True
