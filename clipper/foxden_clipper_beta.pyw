@@ -44,7 +44,7 @@ try:
 except ImportError:
     obs = None
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 CHANNEL = "beta"             # "release" or "beta"
 APP_NAME = "FoxDen Auto Clipper" + (" Beta" if CHANNEL == "beta" else "")
 UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/clipper/{}.json".format(CHANNEL)
@@ -1142,10 +1142,24 @@ def audio_tracks(ffmpeg, path):
     return len(re.findall(r"Stream #\d+:\d+.*?: Audio:", err))
 
 
-def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None, mic_track=None):
+def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None, mic_track=None, dense=True,
+                    hwaccel="auto"):
     """One pass over a recording: per half second, the deep boom level (explosions, shots), the voice level
     (talking) and how much the picture moves (menus, hangar and loading screens barely move).
-    Returns {"t": [...], "bass": [...], "voice": [...], "full": [...], "motion": [...]}."""
+    Returns {"t": [...], "bass": [...], "voice": [...], "full": [...], "motion": [...]}.
+
+    Motion, menus and the kill feed are read on keyframes only (fast). The kill text is read twice a second
+    from every frame when dense is on: it is often up for only 1-2 s, and OBS recordings can have 2-8 s between
+    keyframes, so reading it on keyframes missed kills. hwaccel lets the graphics card decode that part."""
+    try:
+        return _combat_analysis(ffmpeg, path, track, on_progress, stop, mic_track, dense, hwaccel)
+    except RuntimeError:
+        if not (dense and hwaccel) or (stop is not None and stop.is_set()):
+            raise
+        return _combat_analysis(ffmpeg, path, track, on_progress, stop, mic_track, dense, "")
+
+
+def _combat_analysis(ffmpeg, path, track, on_progress, stop, mic_track, dense, hwaccel):
     import tempfile
     path = os.path.abspath(path)
     duration = probe(ffmpeg, path)[2]
@@ -1161,8 +1175,10 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None, mic_trac
              "[a2]lowpass=f=140,lowpass=f=140,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
              "ametadata=print:key=lavfi.astats.Overall.Peak_level:file=bass.txt[o2];"
              "[a3]highpass=f=300,lowpass=f=3000,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
-             "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=voice.txt[o3];"
-             "[1:v]scale=1920:1080,format=yuv420p,split=4[v1][v2][v3][v4];"
+             "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=voice.txt[o3];" +
+             ("[1:v]scale=1920:1080,format=yuv420p,split=3[v1][v2][v4];"
+              "[2:v]fps=2,scale=1920:1080,format=yuv420p[v3];" if dense else
+              "[1:v]scale=1920:1080,format=yuv420p,split=4[v1][v2][v3][v4];") +
              "[v1]scale=96:54,format=gray,tblend=all_mode=difference,split[m1][m2];"
              "[m1]signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=motion.txt[o4];"
              "[m2]lut=y='if(gt(val,16),255,0)',signalstats,"
@@ -1179,18 +1195,23 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None, mic_trac
              "[v3]crop={kw}:{kh}:{kx}:{ky},scale={kw2}:{kh2},format=gbrp,"
              "geq=g='{red}':b='{red}':r='{red}',format=gray,"
              "avgblur=sizeX=10:sizeY=1,lut=y='if(gt(val,65),255,0)',split=3[k1][k2][k3];"
-             "[k1]crop={cw}:{kh2}:{cx}:0,scale=1:{kh2}:flags=area,signalstats,"
-             "metadata=print:key=lavfi.signalstats.YMAX:file=kill.txt[o7];"
-             "[k2]crop={fw}:{kh2}:0:0,scale=1:{kh2}:flags=area,signalstats,"
-             "metadata=print:key=lavfi.signalstats.YMAX:file=kill_l.txt[o8];"
-             "[k3]crop={fw}:{kh2}:{rx}:0,scale=1:{kh2}:flags=area,signalstats,"
-             "metadata=print:key=lavfi.signalstats.YMAX:file=kill_r.txt[o9];" + _feed_graph()).format(
+             # row by row: a row whose side bands are red too is a wide bar (the team score bar, the
+             # scoreboard strip) and doesn't count; the best remaining row is the kill text
+             "[k1]crop={cw}:{kh2}:{cx}:0,scale=1:{kh2}:flags=area[km];"
+             "[k2]crop={fw}:{kh2}:0:0,scale=1:{kh2}:flags=area[kl];"
+             "[k3]crop={fw}:{kh2}:{rx}:0,scale=1:{kh2}:flags=area[kr];"
+             "[kl][kr]blend=all_mode=lighten[ks];"
+             "[km][ks]blend=all_expr='if(lte(B,{side}),A,0)',signalstats,"
+             "metadata=print:key=lavfi.signalstats.YMAX:file=kill.txt[o7];" + _feed_graph()).format(
                  tr=track, tw=TRAY_BOX[2], th=TRAY_BOX[3], tx=TRAY_BOX[0], ty=TRAY_BOX[1],
                  kw=KILL_BOX[2], kh=KILL_BOX[3], kx=KILL_BOX[0], ky=KILL_BOX[1],
                  kw2=KILL_BOX[2] // 2, kh2=KILL_BOX[3] // 2, red=RED_TEXT_EXPR,
-                 cw=KILL_MID[1] // 2, cx=KILL_MID[0] // 2, fw=KILL_SIDE // 2, rx=(KILL_BOX[2] - KILL_SIDE) // 2)
+                 cw=KILL_MID[1] // 2, cx=KILL_MID[0] // 2, fw=KILL_SIDE // 2, rx=(KILL_BOX[2] - KILL_SIDE) // 2,
+                 side=int(KILL_SIDE_MAX * 2.55))
     cmd = [ffmpeg, "-hide_banner", "-nostats", "-loglevel", "error", "-progress", "pipe:1",
-           "-i", path, "-skip_frame", "nokey", "-i", path, "-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 14)), []) + ["-f", "null", "-"]
+           "-i", path, "-skip_frame", "nokey", "-i", path] + \
+          ((["-hwaccel", hwaccel] if hwaccel else []) +
+            ["-skip_frame", "noref", "-skip_loop_filter", "all", "-i", path] if dense else []) + ["-filter_complex", graph] + sum((["-map", "[o%d]" % k] for k in range(1, 12)), []) + ["-f", "null", "-"]
     extra = {} if os.name == "nt" else {"preexec_fn": _nice}
     try:
         proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -1207,6 +1228,8 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None, mic_trac
                 break
         err = proc.stderr.read().decode("utf-8", "ignore")
         proc.wait()
+        if proc.returncode and hwaccel and not (stop is not None and stop.is_set()):
+            raise RuntimeError("graphics card decoding failed: " + err.strip()[-300:])   # retried without it
         full = _read_meta(os.path.join(work, "full.txt"), "RMS_level")
         bass = _read_meta(os.path.join(work, "bass.txt"), "Peak_level")
         voice = _read_meta(os.path.join(work, "voice.txt"), "RMS_level")
@@ -1215,7 +1238,7 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None, mic_trac
         tray = [_read_meta(os.path.join(work, "tray_%s.txt" % k), key)
                 for k, key in (("avg", "YAVG"), ("low", "YLOW"), ("high", "YHIGH"))]
         kill = _read_meta(os.path.join(work, "kill.txt"), "YMAX")
-        side = [_read_meta(os.path.join(work, "kill_%s.txt" % k), "YMAX") for k in ("l", "r")]
+        side = [[], []]                                    # side bands are already applied row by row
         feed = {k: _read_meta(os.path.join(work, "feed_%s.txt" % k), "YMAX") for k in ("g0", "r0", "g1", "r1")}
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1244,8 +1267,8 @@ def combat_analysis(ffmpeg, path, track=0, on_progress=None, stop=None, mic_trac
 
 
 def _feed_graph():
-    """ffmpeg graph part: per feed box, how much of its best row is gold runs and red runs (outputs o10-o13)."""
-    parts, k = ["[v4]split=2[f0][f1];"], 10
+    """ffmpeg graph part: per feed box, how much of its best row is gold runs and red runs (outputs o8-o11)."""
+    parts, k = ["[v4]split=2[f0][f1];"], 8
     for b, (x, y, w, h) in enumerate(FEED_BOXES):
         parts.append("[f{b}]crop={w}:{h}:{x}:{y},format=gbrp,split=2[fg{b}][fr{b}];".format(b=b, w=w, h=h, x=x, y=y))
         for c, expr in (("g", GOLD_TEXT_EXPR), ("r", RED_TEXT_EXPR)):
@@ -1364,52 +1387,116 @@ def screen_state(bmp):
             if i - 11 >= 0:
                 run -= row[i - 11]
             runs.append(1 if run * 255 > 65 * 21 else 0)
-        best["mid"] = max(best["mid"], 100.0 * sum(runs[mx:mx + mw]) / mw)
-        best["l"] = max(best["l"], 100.0 * sum(runs[:fw]) / fw)
-        best["r"] = max(best["r"], 100.0 * sum(runs[cols - fw:]) / fw)
-    return ("menu" if menu else "game"), kill_value(best["mid"], best["l"], best["r"])
+        # row by row, like the recording scan: a row that is red at the sides too is a bar, not words
+        best["mid"] = max(best["mid"], kill_value(100.0 * sum(runs[mx:mx + mw]) / mw,
+                                                  100.0 * sum(runs[:fw]) / fw, 100.0 * sum(runs[cols - fw:]) / fw))
+    return ("menu" if menu else "game"), best["mid"]
 
 
 FEED_VICTIM_MIN = 110                # px: a player victim 'name (vehicle)' is wider than any AI type name
+# The battle log stacks upward and status lines ('pilot is unconscious', 'set on fire') push the kill lines up,
+# so the frame check reads a taller strip than the quick scan does (found on the Dec 12-17 recordings).
+# Each line: killer, a small gold arrow and the weapon name (pale gold too), then the victim.
+FEED_SCAN_BOXES = ((1380, 590, 526, 152), (1380, 896, 526, 170))
+FEED_NAME_MIN = 150                  # px: your gold "^FoxDh^ ZeddoDab (vehicle) -> weapon" run (170-290 px
+                                     # seen). A teammate's line has only the gold arrow + weapon: 60-130 px
+FEED_NAME_GAP = 150                  # px: most between the end of your name and the victim (arrow + weapon)
 
 
-def feed_lines(bmp):
-    """Kill feed lines where you (gold) killed someone (red, to the right of your name), in a full-size
-    1920x1080 BMP: [(y, red_x0, red_x1)]. An enemy killing you (red then gold) is not one."""
-    w, h, px = read_bmp(bmp)
+def _bmp_rows(data):
+    """(w, h, row(y) -> bytes of that row, bytes per pixel) for a 24/32 bit BMP, top row first."""
+    import struct
+    if data[:2] != b"BM":
+        raise ValueError("not a BMP")
+    off = struct.unpack_from("<I", data, 10)[0]
+    w, h = struct.unpack_from("<ii", data, 18)
+    bpp = struct.unpack_from("<H", data, 28)[0]
+    if bpp not in (24, 32):
+        raise ValueError("unsupported BMP")
+    bpr = bpp // 8
+    stride = (w * bpr + 3) & ~3
+    top_down = h < 0
+    h = abs(h)
+
+    def row(y):
+        r = y if top_down else h - 1 - y
+        return data[off + r * stride: off + (r + 1) * stride]
+    return w, h, row, bpr
+
+
+def _runs(xs, gap):
+    """[(x0, x1, count)] runs of sorted x positions with no hole wider than gap."""
+    out = []
+    for x in xs:
+        if out and x - out[-1][1] <= gap:
+            out[-1][1] = x
+            out[-1][2] += 1
+        else:
+            out.append([x, x, 1])
+    return [tuple(r) for r in out]
+
+
+def feed_lines(bmp, step=2):
+    """Kill feed lines where YOU killed someone, at any size of BMP: [(y, red_x0, red_x1)] in 1920x1080 pixels.
+
+    A line is yours when a long gold run (your squad tag, name and vehicle) is followed, within an arrow and a
+    weapon name, by a red run (the victim). A teammate's kill (blue name, gold arrow, red victim) and an enemy
+    killing you (red, then gold) are not. Reads every 'step' px (in 1920 wide pixels) for speed."""
+    w, h, row, bpr = _bmp_rows(bmp)
     sx, sy = w / 1920.0, h / 1080.0
     lines = []
-    for x0, y0, bw, bh in FEED_BOXES:
+    for x0, y0, bw, bh in FEED_SCAN_BOXES:
+        xs = list(range(x0, x0 + bw, step))
+        cols = [(x, min(w - 1, int(x * sx)) * bpr) for x in xs]
         rows = []
-        for j in range(bh):
-            y = min(h - 1, int((y0 + j) * sy))
-            gold, red = [], []
-            for i in range(bw):
-                r, g, b = px(min(w - 1, int((x0 + i) * sx)), y)
-                if is_gold_text(r, g, b):
-                    gold.append(x0 + i)
-                elif is_red_text(r, g, b):
-                    red.append(x0 + i)
-            rows.append((y0 + j, gold, red))
+        for yy in range(y0, min(1080, y0 + bh), step):
+            data = row(min(h - 1, int(yy * sy)))
+            gold, red, blue = [], [], []
+            for x, i in cols:
+                b, g, r = data[i], data[i + 1], data[i + 2]
+                if r > 145:
+                    if r > 150 and g > 125 and b < 150 and r - b > 45 and 4 < r - g < 50:
+                        gold.append(x)
+                    elif r - g > 50 and r - b > 40 and -40 < g - b < 40:
+                        red.append(x)
+                elif b > 140 and b - r > 35 and b - g > 15:
+                    blue.append(x)
+            rows.append((yy, gold, red, blue))
         j = 0
         while j < len(rows):
-            y, gold, _ = rows[j]
-            if len(gold) < 12:
+            yy = rows[j][0]
+            # your name: the widest gold run across the next 12 px of rows (one line of letters, spaces between
+            # words), mostly text, not a solid gold patch
+            gold = sorted({x for _, gg, _, _ in rows[j:j + 6] for x in gg})
+            name = [r for r in _runs(gold, 40) if r[1] - r[0] >= FEED_NAME_MIN and
+                    0.12 <= r[2] * step / float(r[1] - r[0] + step) <= 0.95]
+            if not name:
                 j += 1
                 continue
-            band = rows[max(0, j - 2):j + 12]             # one text line is ~12-16 px tall
-            gx1 = max(max(g) for _, g, _ in band if g)
-            reds = sorted(x for _, _, rr in band for x in rr if x > gx1 - 4)
-            # keep the red run that starts after your name: drop stray pixels more than 40 px from the rest
-            if len(reds) >= 10:
-                run = [reds[0]]
-                for x in reds[1:]:
-                    if x - run[-1] > 40:
-                        break
-                    run.append(x)
-                if len(run) >= 10:
-                    lines.append((y, run[0], run[-1]))
-            j += 14
+            nx0, nx1, _c = max(name, key=lambda r: r[1] - r[0])
+            band = rows[max(0, j - 1):j + 9]               # one text line is ~12-16 px tall
+            # the arrow and the weapon name ('DM13', '30x170 APHE-I') are gold-ish too. On a teammate's line a
+            # blue name sits right before them (an enemy's: a red one); on yours your gold name starts the line
+            # (blue letters: 2+ separate blue bits in a row on 3+ rows; plain sky is one smooth blue run)
+            if sum(1 for _, _, _, bb in band
+                   if len(_runs([x for x in bb if nx0 - 40 <= x < nx0], step + 1)) >= 2) >= 3:
+                j += 1
+                continue
+            reds = sorted({x for _, _, rr, _ in band for x in rr if nx1 < x <= 1906})
+            victim = None
+            for rx0, rx1, cnt in _runs(reds, 40):
+                if rx0 - nx1 > FEED_NAME_GAP:
+                    break
+                if cnt >= 5:
+                    victim = (rx0, rx1)
+                    break
+            if victim:
+                if not (lines and abs(lines[-1][1] - victim[0]) <= 4 and abs(lines[-1][2] - victim[1]) <= 4
+                        and 0 < yy - lines[-1][0] <= 24):          # the same line read twice
+                    lines.append((yy, victim[0], victim[1]))
+                j += 9
+            else:
+                j += 1
     return lines
 
 
@@ -1451,24 +1538,60 @@ def verify_kills(ffmpeg, src, a, limit=400, stop=None):
     # as yours (Zeddo: only your kills on players), so nothing falls back to the rough check
     if len(onsets) > limit:
         onsets = sorted(sorted(onsets, key=lambda i: kill[i], reverse=True)[:limit])
-    failed = 0
+    failed, mine = 0, []
     for i in onsets:
         if stop is not None and stop.is_set():
             return a
         try:
             before = grab_frame(ffmpeg, src, t[i] - 1.5)
-            after = [grab_frame(ffmpeg, src, t[i] + d) for d in (0.5, 1.5, 2.5)]
+            after = [grab_frame(ffmpeg, src, t[i] + d) for d in (0.5, 1.5, 2.5, 3.5)]
         except Exception:
             failed += 1
             continue
         if new_player_kill(before, after):
+            mine.append(i)
             for k in range(i, min(n, i + 6)):
                 feed[k] = True
     if onsets and failed == len(onsets):
         return a                                           # frames can't be read at all: keep the quick check
     a["feed"] = feed
     a["feed_checked"] = True
+    a["kill_mine"] = mine        # the kill text pop-ups that were yours, one by one (a double kill = two)
     return a
+
+
+DARK_LUMA = 38.0             # mean brightness (0-255) of the middle of the picture under which a clip is too dark
+                             # to watch on a phone (night maps, smoke). Dusk on the Dec 17 footage is ~65
+BAD_SIGNALS = {"dark": 45.0}  # signals that make a clip a worse pick: how much they take off in Top picks
+
+
+def frame_luma(bmp, step=16):
+    """Mean brightness (0-255) of the middle of a BMP frame (the HUD edges left out)."""
+    w, h, row, bpr = _bmp_rows(bmp)
+    tot = cnt = 0
+    for y in range(int(h * 0.2), int(h * 0.8), max(1, h // 60)):
+        d = row(y)
+        for x in range(int(w * 0.25), int(w * 0.75), max(1, w // 120)):
+            i = x * bpr
+            tot += 0.114 * d[i] + 0.587 * d[i + 1] + 0.299 * d[i + 2]
+            cnt += 1
+    return tot / cnt if cnt else 0.0
+
+
+def mark_dark(ffmpeg, src, moments):
+    """Adds the 'dark' signal to moments whose picture is too dark to enjoy (checks 3 frames around each)."""
+    for m in moments:
+        vals = []
+        for d in (-2.0, 0.0, 2.0):
+            try:
+                vals.append(frame_luma(grab_frame(ffmpeg, src, m["t"] + d)))
+            except Exception:
+                pass
+        if vals and statistics.median(vals) < DARK_LUMA:
+            sig = m.setdefault("signals", [])
+            if "dark" not in sig:
+                sig.append("dark")
+    return moments
 
 
 def feed_state(bmp):
@@ -1506,6 +1629,8 @@ def _rolling_median(vals, half, stride=4):
 
 
 FIGHT_MIN_SCORE = 65.0
+KILL_PICKS_MAX = 40          # most extra clips for player kills past the per-recording count
+IMPACT_BEFORE_TEXT = 0.5     # s: the hit lands about this long before 'Target destroyed' shows (Dec 17 footage)
 
 
 def score_combat(a, live=(), count=8, min_gap=45.0):
@@ -1559,7 +1684,12 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
     # the feed line must be new: an older kill line can still be on screen when an AI kill pops up. A line
     # already there only counts when it belongs to a player kill a few seconds earlier (a streak)
     player_on = []
+    mine = set(a["kill_mine"]) if a.get("feed_checked") and "kill_mine" in a else None
     for i in onsets:
+        if mine is not None:             # checked frame by frame: each pop-up already told yours or not
+            if any(j in mine for j in range(i - 1, i + 2)):
+                player_on.append(i)
+            continue
         after = any(feed[i:min(n, i + int(4 / step) + 1)])
         before = any(feed[max(0, i - int(3 / step)):max(0, i - one // 2)])
         streak_on = (not a.get("feed_checked")) and player_on and t[i] - t[player_on[-1]] <= 15.0
@@ -1627,6 +1757,37 @@ def score_combat(a, live=(), count=8, min_gap=45.0):
             if checks > 300 or life_ends(a, t[i]) is None:
                 continue
         picked.append({"t": t[i], "score": round(scores[i], 1), "kind": kinds[i], "signals": list(signals[i])})
+    player_t = [t[o] for o in player_on]
+
+    def on_the_kill(p):
+        # the peak of a kill clip is the kill itself: the frame the kill text pops up, a beat after the hit.
+        # Edits cut around 'peak in clip', so it must sit on the impact, not on the loudest boom near it.
+        # Its streak is the kills that follow with no gap over streak_span
+        near = [x for x in player_t if -6.0 <= x - p["t"] <= 3.0]
+        if not near or p["kind"] not in KILL_KINDS:
+            return p
+        chain = [near[0]]
+        for x in player_t:
+            if x > chain[-1] and x - chain[-1] <= streak_span:
+                chain.append(x)
+        p["t"] = round(max(0.0, chain[0] - IMPACT_BEFORE_TEXT), 2)
+        p["kind"] = {1: "kill", 2: "double kill", 3: "triple kill"}.get(len(chain), "multi-kill")
+        p["last_kill"] = chain[-1]
+        return p
+    picked = [on_the_kill(p) for p in picked]
+    # every kill of yours on a player gets a clip, even past 'count' (a long stream has more than 8 of them).
+    # A streak is one clip: kills already in a pick's streak are covered
+    extra_kills = 0
+    for o in player_on:
+        if extra_kills >= KILL_PICKS_MAX:
+            break
+        if all(not (p["t"] - 1.0 <= t[o] <= p.get("last_kill", p["t"]) + 1.0) and abs(t[o] - p["t"]) > 3.0
+               for p in picked):
+            picked.append(on_the_kill({"t": t[o], "score": round(scores[o], 1), "kind": "kill",
+                                       "signals": list(signals[o])}))
+            extra_kills += 1
+    for p in picked:
+        p.pop("last_kill", None)
     for p in picked:
         if any(-6.0 <= t[o] - p["t"] <= 15.0 for o in player_on):
             p["target"] = "player"
@@ -1810,12 +1971,15 @@ def mix_moments(combat, reactions, count):
     rest = sorted([m for m in combat if m not in kills] + list(reactions), key=lambda m: m["score"], reverse=True)
     # reactions get at least a third of the slots when there are good ones
     want_r = min(len(reactions), max(1, count // 3)) if reactions else 0
-    out = list(kills[:count])
+    # every player kill stays (they are what Zeddo wants most); the other slots still get filled up to count,
+    # and the best reactions keep their share even on a stream full of kills
+    out = list(kills)
+    cap = max(count, len(kills) + want_r)
     for m in [m for m in rest if m in reactions][:want_r]:
-        if len(out) < count:
+        if len(out) < cap:
             out.append(m)
     for m in rest:
-        if len(out) >= count:
+        if len(out) >= max(count, len(kills)):
             break
         if m not in out:
             out.append(m)
@@ -1956,6 +2120,9 @@ def scan_recording(ff, path, s, base, live=(), stop=None, on_progress=None, on_c
     if s.get("clip_reactions", True):
         reactions = score_reactions(a, live, max(2, s["scan_count"] // 2), 45.0, [m["t"] for m in moments])
         moments = mix_moments(moments, reactions, s["scan_count"])
+    if stop is not None and stop.is_set():
+        return None
+    mark_dark(ff, path, moments)                # night maps and smoke rank lower in Top picks
     folder = os.path.join(base, slug(os.path.splitext(os.path.basename(path))[0], 40))
     if not moments:
         return 0, 0, folder
@@ -2982,7 +3149,8 @@ def pick_score(it, cache=None):
         if target == "player":
             sc += 60.0
         sc += {"double kill": 25.0, "triple kill": 45.0, "multi-kill": 60.0}.get(kind, 0.0)
-        sc += 10.0 * len(sig)
+        sc += 10.0 * len([x for x in sig if x not in BAD_SIGNALS])
+        sc -= sum(BAD_SIGNALS.get(x, 0.0) for x in sig)
         shown = [x for x in sig if x != kind]
         why = kind + (" · " + ", ".join(shown) if shown else "")
         return sc, why

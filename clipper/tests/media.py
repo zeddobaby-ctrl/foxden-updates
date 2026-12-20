@@ -10,6 +10,14 @@ import subprocess
 W, H, FPS = 640, 360, 10
 
 
+GOLD = "0xb7a468"
+
+
+def _letters(x, width, col, y=706, h=14):
+    """A run of 'letters' (12 px blocks with 6 px gaps) in 1920x1080 pixels."""
+    return [(xx, y, 12, h, col) for xx in range(x, x + width - 11, 18)]
+
+
 def _seg(ff, kind, secs, events, dst):
     sx = W / 1920.0
     if kind in ("menu", "spect"):
@@ -28,19 +36,34 @@ def _seg(ff, kind, secs, events, dst):
         # strip: a wide light red bar (scoreboard team strip). Only 'kill' is a kill.
         # aikill: the same kill line but no kill feed line (an AI target). kill also adds the feed line:
         # your gold name, then a red enemy player name.
-        boxes = {"kill": [(865, 200, 190, 24, "0xe6505a"), (1440, 706, 120, 14, "0xb7a468"),
-                          (1640, 706, 200, 14, "0xc05a64")],
+        # Feed text is drawn as letters (12 px blocks, 6 px gaps), like the real battle log: your gold
+        # '^FoxDh^ ZeddoDab (vehicle) -> weapon' run is ~220 px; a teammate's line has a blue name, then only the
+        # gold arrow + weapon (~90 px), then the red victim.
+        boxes = {"kill": [(865, 200, 190, 24, "0xe6505a")] + _letters(1404, 220, GOLD) +
+                         [(1650, 706, 200, 14, "0xc05a64")],
                  "aikill": [(865, 200, 190, 24, "0xe6505a")],
+                 # a kill whose text is up for only 1 s, between two keyframes (the feed line stays longer)
+                 "killshort": [(865, 200, 190, 24, "0xe6505a", 1.0)] + _letters(1404, 220, GOLD) +
+                              [(1650, 706, 200, 14, "0xc05a64")],
                  # an AI kill that does get a feed line: your name, then a short red type name ('Light AA')
-                 "aifeed": [(865, 200, 190, 24, "0xe6505a"), (1440, 706, 120, 14, "0xb7a468"),
-                            (1640, 706, 60, 14, "0xc05a64")],
+                 "aifeed": [(865, 200, 190, 24, "0xe6505a")] + _letters(1404, 220, GOLD) +
+                           [(1650, 706, 60, 14, "0xc05a64")],
                  # the feed line alone (stays on screen after the kill text is gone)
-                 "feedonly": [(1440, 706, 120, 14, "0xb7a468"), (1640, 706, 200, 14, "0xc05a64")],
+                 "feedonly": _letters(1404, 220, GOLD) + [(1650, 706, 200, 14, "0xc05a64")],
+                 # a teammate's kill: kill text (your assist) and their line, which is not yours
+                 "mate": [(865, 200, 190, 24, "0xe6505a")] + _letters(1400, 150, "0x5a6ad8") +
+                         _letters(1560, 90, GOLD) + [(1670, 706, 200, 14, "0xc05a64")],
+                 # a kill while War Thunder's team score bar (red and blue) runs across the top of the screen
+                 "killbar": [(865, 200, 190, 24, "0xe6505a"), (760, 84, 200, 8, "0x3c5ad2"),
+                             (960, 84, 200, 8, "0xe6505a")] + _letters(1404, 220, GOLD) +
+                            [(1650, 706, 200, 14, "0xc05a64")],
                  "warn": [(880, 140, 160, 22, "0x861830")],
                  "strip": [(700, 260, 520, 16, "0xc05a5a")]}.get(ev, [])
-        for x, y, bw, bh, col in boxes:
+        for box in boxes:
+            x, y, bw, bh, col = box[:5]
+            on_for = box[5] if len(box) > 5 else 3
             draws.append("drawbox=x={}:y={}:w={}:h={}:c={}:t=fill:enable='between(t,{},{})'".format(
-                int(x * sx), int(y * sx), int(bw * sx), max(2, int(bh * sx)), col, off, off + 3))
+                int(x * sx), int(y * sx), int(bw * sx), max(2, int(bh * sx)), col, off, off + on_for))
     if draws:
         v += "," + ",".join(draws)
     vol = 0.08 if kind in ("game", "spect") else 0.0
