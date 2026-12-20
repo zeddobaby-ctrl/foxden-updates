@@ -410,6 +410,101 @@ class Screens(unittest.TestCase):
             ac.read_bmp(b"\x89PNG....")
 
 
+# --------------------------------------------------------------- 1.4.0: smarter picks
+
+class Smarter(unittest.TestCase):
+    """Beta 1.4.0, from Zeddo's Dec 12-17 recordings: a teammate's kill passed as Zeddo's (the gold arrow and
+    weapon name in every feed line read as his name), short kill pop-ups between keyframes were missed, the team
+    score bar hid kill text, only 8 clips were cut per stream, and dark clips ranked like any other."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp(dir=TMP)
+        cls.shot = {k: media.read(media.make_screenshot(FF, os.path.join(cls.dir, k + ".bmp"), "game", k,
+                                                        size=(1920, 1080)))
+                    for k in ("kill", "mate", "killbar")}
+        cls.plain = media.read(media.make_screenshot(FF, os.path.join(cls.dir, "plain.bmp"), "game", False,
+                                                     size=(1920, 1080)))
+        # keyframes every 2 s (media: -g 20 at 10 fps). A 1 s kill text at 12.4 sits between two of them
+        cls.rec = media.make_recording(FF, os.path.join(cls.dir, "2026-12-19 20-00-00.mkv"), [
+            ("game", 70, [(12.4, "killshort"), (35, "mate"), (52, "killbar")])])
+
+    def test_teammate_kill_is_not_yours(self):
+        self.assertEqual(ac.feed_lines(self.shot["mate"]), [])
+        self.assertFalse(ac.new_player_kill(self.plain, [self.shot["mate"]]))
+        self.assertTrue(ac.new_player_kill(self.plain, [self.shot["kill"]]))
+
+    def test_kill_text_under_the_score_bar(self):
+        self.assertGreaterEqual(ac.screen_state(self.shot["killbar"])[1], ac.KILL_TEXT_PCT)
+        self.assertTrue(ac.new_player_kill(self.plain, [self.shot["killbar"]]))
+
+    def test_short_kill_text_found_and_only_your_kills_count(self):
+        def onsets(a):
+            k = a["kill"]
+            return [a["t"][i] for i in range(len(k)) if k[i] >= ac.KILL_TEXT_PCT and
+                    (i == 0 or k[i - 1] < ac.KILL_TEXT_PCT)]
+        quick = ac.combat_analysis(FF, self.rec, dense=False)
+        self.assertFalse(any(11.5 <= x <= 14 for x in onsets(quick)), onsets(quick))   # the old way missed it
+        a = ac.combat_analysis(FF, self.rec)
+        on = onsets(a)
+        for want in (12.4, 35, 52):
+            self.assertTrue(any(abs(x - want) <= 1.0 for x in on), (want, on))
+        ac.verify_kills(FF, self.rec, a)
+        mine = [a["t"][i] for i in range(len(a["t"])) if a["feed"][i] and (i == 0 or not a["feed"][i - 1])]
+        self.assertEqual(len(mine), 2, mine)
+        self.assertTrue(abs(mine[0] - 12.4) <= 1.0 and abs(mine[1] - 52) <= 1.0, mine)
+
+    def _kills_at(self, secs, n=1200):
+        t = [i * 0.5 for i in range(n)]
+        kill = [100.0 if any(k <= x < k + 2 for k in secs) else 0.0 for x in t]
+        return {"t": t, "bass": [-30.0] * n, "voice": [-50.0] * n, "motion": [20.0] * n, "has_motion": True,
+                "menu": [False] * n, "kill": kill, "feed": [k > 0 for k in kill], "feed_checked": True,
+                "kill_mine": [int(k / 0.5) for k in secs]}
+
+    def test_double_kill_counts_both_kills(self):
+        a = self._kills_at((100, 103.5, 200))
+        a["kill_mine"] = [int(100 / 0.5), int(103.5 / 0.5)]           # the kill at 200 was a teammate's
+        m, _ = ac.score_combat(a, count=8)
+        kills = [x for x in m if x["target"] == "player"]
+        self.assertEqual([x["kind"] for x in kills], ["double kill"], m)
+        self.assertFalse(any(195 <= x["t"] <= 205 and x["target"] == "player" for x in m), m)
+
+    def test_every_player_kill_gets_a_clip_with_the_peak_on_the_kill(self):
+        secs = (60, 150, 240, 330, 420, 510)
+        m, _ = ac.score_combat(self._kills_at(secs), count=2)
+        kills = [x for x in m if x["target"] == "player"]
+        self.assertEqual(len(kills), len(secs), m)
+        for x, k in zip(kills, secs):
+            self.assertAlmostEqual(x["t"], k - ac.IMPACT_BEFORE_TEXT, delta=0.01)
+
+    def test_mix_keeps_every_kill(self):
+        combat = [{"t": 100.0 * i, "score": 80, "kind": "kill", "target": "player"} for i in range(1, 11)]
+        combat.append({"t": 1150.0, "score": 60, "kind": "big fight", "target": ""})
+        reactions = [{"t": 20.0, "score": 30, "kind": "reaction", "window": (8, 26)}]
+        out = ac.mix_moments(combat, reactions, 3)
+        self.assertEqual(len([m for m in out if m.get("target") == "player"]), 10)
+        self.assertIn(20.0, [m["t"] for m in out])                          # a reaction still gets its slot
+        self.assertNotIn(1150.0, [m["t"] for m in out])
+
+    def test_dark_clips_rank_lower(self):
+        def shot(colour):
+            p = os.path.join(self.dir, colour + ".bmp")
+            subprocess.run([FF, "-v", "error", "-y", "-f", "lavfi", "-i", "color=c=%s:s=640x360" % colour,
+                            "-frames:v", "1", "-pix_fmt", "bgr24", p], check=True)
+            return media.read(p)
+        self.assertLess(ac.frame_luma(shot("0x101418")), ac.DARK_LUMA)
+        self.assertGreater(ac.frame_luma(shot("0x707a80")), ac.DARK_LUMA)
+        root = tempfile.mkdtemp(dir=TMP)
+        rec = os.path.join(root, "rec")
+        os.makedirs(os.path.join(rec, "shorts"))
+        ac.write_moments_csv(os.path.join(rec, "moments.csv"), [
+            {"time": "1:00", "kind": "kill", "score": 90, "target": "player", "signals": "", "short": "a.mp4"},
+            {"time": "2:00", "kind": "kill", "score": 90, "target": "player", "signals": "dark", "short": "b.mp4"}])
+        items = [{"key": "rec/shorts/" + n, "path": os.path.join(rec, "shorts", n)} for n in ("a.mp4", "b.mp4")]
+        lit, dark = (ac.pick_score(it)[0] for it in items)
+        self.assertLess(dark, lit - 40)
+
+
 # --------------------------------------------------------------- recording scan
 
 #  0- 40  hangar (menu, quiet), you laugh out loud at 20 (a reaction worth a clip, no kill)
