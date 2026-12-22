@@ -44,3 +44,24 @@ Without a window (for scheduled runs): `pythonw foxden_edit_builder.pyw --auto [
 - `<date>_<kind>_picks.txt`: the list of clips it used (long: plus YouTube chapters).
 
 The app's own settings live next to it in `edit_builder_config.json`.
+
+## Shot logic checker + rating (shot_logic.py, 1.0.0)
+
+Zeddo (2026-12-22): tell random explosions apart from things Zeddo caused, never cut before a double kill
+lands, and rate every shot. `shot_logic.py` runs on a 16:9 recording or highlight (the kill feed must be in
+the picture) and needs the Auto Clipper beta 1.4.0+ file next to it or in `../clipper/`.
+
+- Every boom (sharp bass hit) is tagged **yours** (your own kill feed line on a player confirms it within 9 s),
+  **bot** (only an AI target line) or **random** (nothing of yours: someone else's fight, a teammate's kill).
+  The red banner alone never counts, since it also shows for assists.
+- Only booms tagged yours may get a speed ramp or time curve.
+- The cut starts 1.5 s before your first boom (shows the cause) and ends 0.6 s after the LAST kill of the
+  chain is confirmed, so double and triple kills are never cut short. A long wait for a late credit (bombs)
+  is listed under `speed_up` instead of being cut.
+- Rating: +40 per player kill, +25 multi-kill, +10 banner in shot, +10 cause shown, +5 fast confirm,
+  -15 per random boom, -60 bot only, -40 dark, -100 menu. PASS = 60+ and no hard fail.
+
+    python shot_logic.py recording.mkv --start 2830 --end 2850
+    python shot_logic.py --batch shots.csv --json results.json      (columns video,start,end,label)
+
+Tests: `python -m unittest discover -s edit-builder/tests`.
