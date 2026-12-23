@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FoxDen | TikTok thank-yous</title>
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Oswald:wght@500;700&display=swap" rel="stylesheet">
+<style>
+  /* FoxDen Switcher sets ?text=...&kind=follow|gift|share|thanks&t=... on this page; it shows once, then hides.
+     Transparent background: add as a 1920x1080 Browser source on top of your game scenes. */
+  :root { --accent: #F2793A; --accent-hot: #FF9A4A; --purple: #9B4DFF; --plum: #120B1A; --ink: #F6EEFF; }
+  html, body { margin: 0; width: 1920px; height: 1080px; overflow: hidden; background: transparent; }
+  body { font-family: "Oswald", "Segoe UI", sans-serif; color: var(--ink); }
+  .toast { position: absolute; left: 60px; bottom: 150px; display: flex; align-items: center; gap: 22px;
+    max-width: 1100px; padding: 18px 34px 18px 18px; border-radius: 22px;
+    background: linear-gradient(120deg, rgba(42,28,64,.96), rgba(31,20,48,.96));
+    box-shadow: 0 0 0 3px rgba(155,77,255,.55), 0 18px 46px rgba(0,0,0,.5), 0 0 60px rgba(242,121,58,.25);
+    transform: translateX(-130%); opacity: 0; }
+  .toast.show { animation: inout var(--dur, 6s) cubic-bezier(.2,.8,.2,1) forwards; }
+  @keyframes inout {
+    0% { transform: translateX(-130%); opacity: 0; }
+    9% { transform: translateX(0); opacity: 1; }
+    88% { transform: translateX(0); opacity: 1; }
+    100% { transform: translateX(-130%); opacity: 0; } }
+  .badge { flex: none; width: 92px; height: 92px; border-radius: 18px; display: grid; place-items: center;
+    background: linear-gradient(150deg, var(--accent-hot), var(--accent) 50%, #B8461C); font-size: 52px;
+    box-shadow: inset 0 -4px 0 rgba(0,0,0,.18); }
+  .toast.follow .badge, .toast.share .badge { background: linear-gradient(150deg, #B57BFF, var(--purple) 50%, #6E3BD9); }
+  .kicker { font: 500 22px/1 "Oswald", sans-serif; letter-spacing: 6px; text-transform: uppercase; color: var(--accent-hot); }
+  .toast.follow .kicker, .toast.share .kicker { color: #CDB8F2; }
+  .text { margin-top: 6px; font: 400 58px/1.02 "Bebas Neue", "Oswald", Impact, sans-serif; letter-spacing: 1.5px;
+    color: #fff; text-shadow: 0 3px 0 rgba(18,11,26,.7); overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<div class="toast" id="toast"><div class="badge" id="badge"></div>
+  <div><div class="kicker" id="kicker"></div><div class="text" id="text"></div></div></div>
+<script>
+  const q = new URLSearchParams(location.search);
+  const text = (q.get("text") || "").slice(0, 140);
+  const kind = q.get("kind") || "thanks";
+  const secs = Math.min(15, Math.max(3, parseFloat(q.get("secs") || "6") || 6));
+  const looks = { follow: ["\u2665", "New follow"], gift: ["\u2605", "Gift"], share: ["\u21aa", "Shared"],
+                  thanks: ["\u2665", "Thank you"] };
+  const [icon, kick] = looks[kind] || looks.thanks;
+  if (text) {
+    const t = document.getElementById("toast");
+    document.getElementById("badge").textContent = icon;
+    document.getElementById("kicker").textContent = kick;
+    document.getElementById("text").textContent = text;   // textContent: viewer names are never treated as HTML
+    t.classList.add(kind in looks ? kind : "thanks");
+    t.style.setProperty("--dur", secs + "s");
+    t.classList.add("show");
+  }
+</script>
+</body>
+</html>

@@ -37,6 +37,33 @@ r4 = R(dict(st, tiktok_follow_fox=False))
 check(r4.decide({"type": "follow", "name": "I", "ts": 9}, 1) == [], "follow fox can be turned off")
 check(R(st).decide({"type": "chat", "text": "hi", "ts": 10}, 1) == [], "chat does nothing")
 
+
+# ---- 1b. thank-you engine (pure logic) ----
+E = m.ThankYouEngine
+e = E({})
+e.feed({"type": "follow", "name": "A", "ts": 1}, 0); check(e.due(10) is None, "thank-yous off by default")
+e = E({"tiktok_thanks": True})
+for i, n in enumerate(["Ann", "Bob", "Cat", "Dee", "Eli"]):
+    e.feed({"type": "follow", "name": n, "ts": i}, i * 1.0)
+check(e.due(5) is None, "waits while follows keep coming")
+d = e.due(8.5); check(d == ("follow", "Thanks for the follows, Ann, Bob and 3 others!"), "5 follows -> one thank-you (%s)" % (d,))
+e.feed({"type": "follow", "name": "Fay", "ts": 9}, 9)
+check(e.due(14) is None, "next one waits for the last to finish (6 s)")
+d = e.due(15.1); check(d == ("follow", "Thanks for the follow, Fay!"), "single follow wording (%s)" % (d,))
+e = E({"tiktok_thanks": True})
+e.feed({"type": "gift", "user": "g", "name": "Gus", "gift": "Rose", "count": 5, "diamonds": 5, "ts": 1}, 0)
+e.feed({"type": "gift", "user": "g", "name": "Gus", "gift": "Lion", "count": 1, "diamonds": 29999, "ts": 2}, 1)
+d = e.due(6); check(d == ("gift", "Gus, thank you for the 5x Rose and Lion!"), "gifts from one person added up (%s)" % (d,))
+e = E({"tiktok_thanks": True, "tiktok_thanks_share": "", "tiktok_thanks_gift": "Ty {name} for {gift} <b>"})
+e.feed({"type": "share", "name": "S", "ts": 1}, 0)
+check(e.due(1) is None, "empty wording line skips that kind")
+e.feed({"type": "gift", "user": "h", "name": "<script>", "gift": "Rose", "count": 1, "diamonds": 1, "ts": 3}, 0)
+d = e.due(5); check(d == ("gift", "Ty <script> for Rose <b>"), "custom wording (page shows it as plain text)")
+e = E({"tiktok_thanks": True})
+for i in range(30):
+    e.feed({"type": "share", "name": "s%d" % i, "ts": i}, 0)
+check(len(e.ready) <= 6, "a flood is trimmed to 6 waiting")
+
 # ---- 2. Reactions page + real OBS + pretend hub ----
 import websockets
 clients, loop_box = set(), {}
@@ -69,6 +96,8 @@ for sc in ("TT Main", "Gift Cam"):
 inputs = {i["inputName"] for i in c.get_input_list().inputs}
 if "Fox Reaction" not in inputs:
     c.create_input("TT Main", "Fox Reaction", "color_source_v3", {}, True)   # Linux OBS has no Browser Source
+if "TikTok Thank-yous" not in inputs:
+    c.create_input("TT Main", "TikTok Thank-yous", "color_source_v3", {}, True)
 c.set_current_program_scene("TT Main")
 
 json.dump({"obs": {"host": "localhost", "port": 4455}, "themes": [],
@@ -111,7 +140,26 @@ u = url_now(); check("event=win" in u and "Big+Spender" in u, "big gift -> GG fo
 check(scene_now() == "Gift Cam", "big gift -> Gift Cam scene")
 pump(3)
 check(scene_now() == "TT Main", "goes back to TT Main after 3 s")
-page.tt_on_var.set(False); page.tt_toggle(); pump(1)
+# thank-yous on screen
+page.th_on_var.set(True); page.tt_toggle(); pump(2)
+check(page.tt_link is not None and page.tt_state.cget("text") == "Hub connected", "thank-yous alone keep the hub link on")
+def th_url():
+    return c.get_input_settings("TikTok Thank-yous").input_settings.get("url", "")
+for i, n in enumerate(["Ann", "Bob", "Cat"]):
+    hub_send({"type": "follow", "user": n.lower(), "name": n, "ts": time.time() + i}); pump(0.3)
+pump(5)
+u = th_url(); check("kind=follow" in u and "Ann%2C+Bob+and+Cat" in u, "3 follows -> one on-screen thank-you (%s)" % u[-80:])
+hub_send({"type": "gift", "user": "g", "name": "Gus", "gift": "Rose", "count": 5, "diamonds": 5, "ts": time.time()}); pump(5)
+check("Ann" in th_url(), "gift waits until the follow thank-you is done")
+pump(4)
+u = th_url(); check("kind=gift" in u and "5x+Rose" in u, "gift thank-you shows next (%s)" % u[-80:])
+pump(7.5)
+check(th_url().endswith("tiktok_thanks.html"), "page emptied again after showing")
+page.th_test(); pump(0.5)
+check("Test+Viewer" in th_url(), "Show a test thank-you works")
+saved = json.load(open(os.path.join(work, "config.json")))["settings"]
+check(saved.get("tiktok_thanks") is True, "thank-yous setting saved")
+page.th_on_var.set(False); page.tt_on_var.set(False); page.tt_toggle(); pump(1)
 check(page.tt_link is None and page.tt_state.cget("text") == "Off", "switching off stops the hub link")
 page.tt_test(); pump(1)
 check("Test+Viewer" in url_now(), "Test a big gift button plays the fox")
@@ -120,7 +168,8 @@ check(not errors, "no Tk errors" + ("".join(errors)[-800:] if errors else ""))
 for sc in ("TT Main", "Gift Cam"):
     try: c.remove_scene(sc)
     except Exception: pass
-try: c.remove_input("Fox Reaction")
-except Exception: pass
+for i in ("Fox Reaction", "TikTok Thank-yous"):
+    try: c.remove_input(i)
+    except Exception: pass
 print("\n%d failed" % len(FAIL) if FAIL else "\nALL PASS", flush=True)
 os._exit(1 if FAIL else 0)
