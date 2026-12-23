@@ -66,7 +66,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.23.0"
+VERSION = "0.2.24.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -3556,6 +3556,132 @@ class TikTokRules:
         return out
 
 
+
+THANKS_DEFAULTS = {"tiktok_thanks": False, "tiktok_thanks_follow": "Thanks for the follow, {name}!",
+                   "tiktok_thanks_follows": "Thanks for the follows, {names}!",
+                   "tiktok_thanks_gift": "{name}, thank you for the {gift}!",
+                   "tiktok_thanks_share": "Thanks for sharing the stream, {name}!",
+                   "tiktok_thanks_gift_min": 1, "tiktok_thanks_secs": 6}
+
+
+class ThankYouEngine:
+    """FoxDen's own gift/follow/share thank-yous, from TikTok hub events. Pure logic (no OBS, no Tk).
+
+    feed(event, now) collects events; due(now) returns the thank-yous ready to show, as (kind, text).
+    Follows that arrive close together become one 'Thanks for the follows, A, B and 3 others!', gifts from the
+    same person are added up, one thank-you shows at a time, and a flood is trimmed so the stream never lags
+    minutes behind. The same messages could later go to chat, if a safe way to post there ever exists."""
+
+    BATCH = 4.0            # seconds to wait for more of the same before thanking
+    MAX_WAITING = 6        # keep at most this many thank-yous queued; drop the oldest follows first
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.follows = []      # (time, name)
+        self.gifts = {}        # user -> [first time, name, {gift: count}, diamonds]
+        self.ready = []        # (kind, text)
+        self.next_show = 0.0
+        self.seen = set()
+
+    def setting(self, key):
+        val = self.settings.get(key)
+        return THANKS_DEFAULTS[key] if val is None else val      # an empty wording line means "skip"
+
+    def secs(self):
+        try:
+            return min(15, max(3, int(self.setting("tiktok_thanks_secs"))))
+        except (TypeError, ValueError):
+            return THANKS_DEFAULTS["tiktok_thanks_secs"]
+
+    @staticmethod
+    def fill(template, **values):
+        out = str(template)
+        for key, val in values.items():
+            out = out.replace("{" + key + "}", str(val))
+        return out[:140]
+
+    @staticmethod
+    def names(names):
+        names = list(dict.fromkeys(n for n in names if n))
+        if not names:
+            return "everyone"
+        if len(names) == 1:
+            return names[0]
+        if len(names) <= 3:
+            return ", ".join(names[:-1]) + " and " + names[-1]
+        return "{}, {} and {} others".format(names[0], names[1], len(names) - 2)
+
+    def feed(self, ev, now):
+        if not self.setting("tiktok_thanks") or not isinstance(ev, dict):
+            return
+        key = (ev.get("type"), ev.get("ts"), ev.get("user"), ev.get("gift"), ev.get("count"))
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        if len(self.seen) > 2000:
+            self.seen.clear()
+        t = ev.get("type")
+        name = str(ev.get("name") or ev.get("user") or "").strip()[:24]
+        if t == "follow" and self.setting("tiktok_thanks_follow"):
+            self.follows.append((now, name))
+        elif t == "gift" and self.setting("tiktok_thanks_gift"):
+            try:
+                diamonds = int(ev.get("diamonds") or 0)
+                count = max(1, int(ev.get("count") or 1))
+            except (TypeError, ValueError):
+                diamonds, count = 0, 1
+            user = ev.get("user") or name
+            g = self.gifts.setdefault(user, [now, name, {}, 0])
+            gift = str(ev.get("gift") or "gift")[:24]
+            g[2][gift] = g[2].get(gift, 0) + count
+            g[3] += diamonds
+        elif t == "share" and self.setting("tiktok_thanks_share"):
+            self.ready.append(("share", self.fill(self.setting("tiktok_thanks_share"), name=name or "friend")))
+        self.trim()
+
+    def gift_text(self, name, gifts):
+        parts = ["{}x {}".format(n, g) if n > 1 else g for g, n in gifts.items()]
+        return self.fill(self.setting("tiktok_thanks_gift"), name=name or "friend", gift=self.names(parts),
+                         count=sum(gifts.values()))
+
+    def collect(self, now):
+        if self.follows and now - self.follows[-1][0] >= self.BATCH:
+            names = [n for _t, n in self.follows]
+            if len(names) == 1:
+                text = self.fill(self.setting("tiktok_thanks_follow"), name=names[0] or "friend")
+            else:
+                text = self.fill(self.setting("tiktok_thanks_follows"), names=self.names(names))
+            self.ready.append(("follow", text))
+            self.follows = []
+        try:
+            gmin = max(1, int(self.setting("tiktok_thanks_gift_min")))
+        except (TypeError, ValueError):
+            gmin = 1
+        for user, (first, name, gifts, diamonds) in list(self.gifts.items()):
+            if now - first >= self.BATCH:
+                del self.gifts[user]
+                if diamonds >= gmin or (diamonds == 0 and gmin <= 1):
+                    self.ready.append(("gift", self.gift_text(name, gifts)))
+        self.trim()
+
+    def trim(self):
+        while len(self.ready) > self.MAX_WAITING:
+            for i, (kind, _text) in enumerate(self.ready):
+                if kind != "gift":
+                    del self.ready[i]
+                    break
+            else:
+                del self.ready[0]
+
+    def due(self, now):
+        """The next thank-you to show now, or None. One at a time, each on screen for secs()."""
+        self.collect(now)
+        if not self.ready or now < self.next_show:
+            return None
+        self.next_show = now + self.secs() + 0.5
+        return self.ready.pop(0)
+
+
 class ReactionsPage(ctk.CTkFrame):
     """Fox reactions: pick an event, type a name, click Play. One browser source does it all."""
 
@@ -3641,6 +3767,7 @@ class ReactionsPage(ctk.CTkFrame):
         # -- 3b. TikTok LIVE (through the FoxDen TikTok hub)
         st = app.cfg.setdefault("settings", {})
         self.tt_rules = TikTokRules(st)
+        self.thanks = ThankYouEngine(st)
         self.tt_link = None
         self.tt_queue = queue.Queue()
         self.tt_return = None
@@ -3700,8 +3827,36 @@ class ReactionsPage(ctk.CTkFrame):
         make_label(rules, "Built-in limits: one follow fox every 15 s, one gift fox every 20 s, one scene switch a "
                           "minute, and never away from BRB, Starting Soon or Ending.", color=MUTED, size=12,
                    wraplength=720, justify="left").pack(anchor="w", padx=12, pady=(2, 12))
+        # thank-yous on screen
+        make_label(ct, "Thank-yous on screen", bold=True).pack(anchor="w", padx=20, pady=(14, 4))
+        self.th_on_var = tk.BooleanVar(value=bool(st.get("tiktok_thanks", False)))
+        ctk.CTkSwitch(ct, text="Thank TikTok followers, gifters and sharers on stream", variable=self.th_on_var,
+                      progress_color=ACCENT, text_color=TEXT, command=self.tt_toggle).pack(anchor="w", padx=20, pady=4)
+        self.th_note = make_label(ct, "", color=MUTED, size=12, wraplength=740, justify="left")
+        self.th_note.pack(anchor="w", padx=20, pady=(0, 6))
+        throw = ctk.CTkFrame(ct, fg_color="transparent")
+        throw.pack(fill="x", padx=20, pady=(0, 6))
+        make_button(throw, "Add to OBS", self.th_setup, kind="primary", width=130).pack(side="left")
+        make_button(throw, "Show a test thank-you", self.th_test, width=190).pack(side="left", padx=8)
+        _b, words = make_more(ct, "Change the wording")
+        self.th_vars = {}
+        for key, label in (("tiktok_thanks_follow", "One follow"), ("tiktok_thanks_follows", "Several follows"),
+                           ("tiktok_thanks_gift", "Gift"), ("tiktok_thanks_share", "Share")):
+            row = ctk.CTkFrame(words, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=3)
+            make_label(row, label, color=MUTED, width=130, anchor="w").pack(side="left")
+            var = tk.StringVar(value=st.get(key, THANKS_DEFAULTS[key]))
+            make_entry(row, var, width=460).pack(side="left")
+            self.th_vars[key] = var
+        make_label(words, "{name} is the viewer, {names} lists several, {gift} is what they sent. Leave a line "
+                          "empty to skip that kind. Several follows within 4 seconds share one thank-you, and gifts "
+                          "from one person are added up.", color=MUTED, size=12, wraplength=700,
+                   justify="left").pack(anchor="w", padx=12, pady=(4, 4))
+        make_button(words, "Save wording", self.th_save, kind="primary", width=130).pack(anchor="w", padx=12,
+                                                                                       pady=(2, 12))
         make_label(ct, "", size=4).pack()
-        if self.tt_on_var.get():
+        self.th_update_note()
+        if self.tt_on_var.get() or self.th_on_var.get():
             self.after(1500, self.tt_start)
 
         # -- 4. raid sound (set once)
@@ -3771,6 +3926,7 @@ class ReactionsPage(ctk.CTkFrame):
             scenes = ["Reactions"] + scenes
         self.scene_combo.configure(values=scenes)
         self.tt_scene_combo.configure(values=["(don't switch)"] + list(self.app.session.scenes))
+        self.th_update_note()
         self.update_ready()
 
     SOUND_SOURCE = "Raid Sound"
@@ -4118,6 +4274,7 @@ class ReactionsPage(ctk.CTkFrame):
     def tt_save(self, quiet=False):
         st = self.app.cfg.setdefault("settings", {})
         st["tiktok_reactions"] = bool(self.tt_on_var.get())
+        st["tiktok_thanks"] = bool(self.th_on_var.get())
         st["tiktok_follow_fox"] = bool(self.tt_follow_var.get())
         try:
             st["tiktok_gift_min"] = max(1, int(self.tt_min_var.get().strip()))
@@ -4137,7 +4294,8 @@ class ReactionsPage(ctk.CTkFrame):
 
     def tt_toggle(self):
         self.tt_save(quiet=True)
-        if self.tt_on_var.get():
+        self.th_update_note()
+        if self.tt_on_var.get() or self.th_on_var.get():
             self.tt_start()
         else:
             self.tt_stop()
@@ -4182,7 +4340,13 @@ class ReactionsPage(ctk.CTkFrame):
         except queue.Empty:
             pass
         except Exception:
-            pass        # one bad message never stops TikTok reactions
+            pass
+        try:
+            item = self.thanks.due(time.time())
+            if item is not None:
+                self.th_show(*item)
+        except Exception:
+            pass        # one bad message never stops TikTok reactions or thank-yous
         finally:
             if self.tt_link is not None:
                 self.after(300, self.tt_poll)
@@ -4203,11 +4367,14 @@ class ReactionsPage(ctk.CTkFrame):
             if msg.get("source") == "waiting":
                 self.tt_state.configure(text="Hub running, waiting for the BetterTok app", text_color=AMBER)
             return
+        self.thanks.feed(msg, time.time())
         self.tt_run(self.tt_rules.decide(msg, time.time(), self.app.session.active_scene or ""))
 
     def tt_mark_seen(self, ev):
         if isinstance(ev, dict):
-            self.tt_rules.seen.add((ev.get("type"), ev.get("ts"), ev.get("user"), ev.get("gift"), ev.get("count")))
+            key = (ev.get("type"), ev.get("ts"), ev.get("user"), ev.get("gift"), ev.get("count"))
+            self.tt_rules.seen.add(key)
+            self.thanks.seen.add(key)
 
     def tt_run(self, actions):
         session = self.app.session
@@ -4245,6 +4412,106 @@ class ReactionsPage(ctk.CTkFrame):
             session.active_scene = back
         except Exception:
             pass
+
+    # -- thank-yous on screen ---------------------------------------------------
+
+    TH_SOURCE = "TikTok Thank-yous"
+    TH_PAGE = "overlays/tiktok_thanks.html"
+
+    def th_url(self, kind="", text=""):
+        params = {"kind": kind, "text": text, "secs": str(self.thanks.secs()), "t": str(int(time.time() * 1000))}
+        params = {k: v for k, v in params.items() if v}
+        return (Path(PAGES_DIR) / self.TH_PAGE).as_uri() + ("?" + urlencode(params) if text else "")
+
+    def th_update_note(self):
+        try:
+            on = self.th_on_var.get()
+            have = self.TH_SOURCE in self.app.session.kinds
+        except Exception:
+            return
+        if not on:
+            text = "Off. BetterTok keeps thanking people in chat either way; this shows thank-yous on screen."
+        elif not have:
+            text = "On. Click 'Add to OBS' once so the thank-yous have somewhere to show."
+        else:
+            text = "On. Thank-yous show in the '{}' source, one at a time.".format(self.TH_SOURCE)
+        self.th_note.configure(text=text)
+
+    def th_save(self, quiet=False):
+        st = self.app.cfg.setdefault("settings", {})
+        for key, var in self.th_vars.items():
+            st[key] = var.get().strip()
+        if self.app.save_cfg() and not quiet:
+            self.app.flash("Thank-you wording saved", GREEN)
+
+    def th_setup(self):
+        app = self.app
+        if not app.need_connection():
+            return
+        scene = self.scene_var.get().strip() or "Reactions"
+        client = app.session.client
+        try:
+            if not (Path(PAGES_DIR) / self.TH_PAGE).exists():
+                messagebox.showwarning("Missing file", "{} was not found next to the app. Update the app and try "
+                                                       "again.".format(self.TH_PAGE))
+                return
+            existing = {i["inputName"] for i in client.get_input_list().inputs}
+            if self.TH_SOURCE in existing:
+                app.flash("'{}' is already in OBS".format(self.TH_SOURCE), AMBER)
+                return
+            have = scene in [x["sceneName"] for x in client.get_scene_list().scenes]
+            if not messagebox.askyesno(
+                    "Add to OBS",
+                    "Add a Browser source named '{}' to the OBS scene '{}'{}?\n\nIt is see-through until someone "
+                    "is thanked. Nothing else in OBS is changed and no scene is switched.".format(
+                        self.TH_SOURCE, scene, "" if have else " (this new scene will be created)")):
+                return
+            if not have:
+                client.create_scene(scene)
+            client.create_input(scene, self.TH_SOURCE, "browser_source",
+                                {"url": self.th_url(), "width": 1920, "height": 1080, "is_local_file": False}, True)
+        except Exception as exc:
+            app.on_obs_error(exc)
+            return
+        app.session.refresh()
+        self.th_update_note()
+        app.flash("Added '{}' to '{}'.".format(self.TH_SOURCE, scene), GREEN)
+
+    def th_show(self, kind, text):
+        session = self.app.session
+        if not session.connected or self.TH_SOURCE not in session.kinds:
+            return
+        try:
+            session.client.set_input_settings(self.TH_SOURCE, {"url": self.th_url(kind, text), "is_local_file": False},
+                                              True)
+            self._th_last = text
+        except Exception:
+            return
+        self.after((self.thanks.secs() + 1) * 1000, lambda t=text: self.th_reset(t))
+
+    def th_reset(self, text):
+        """Empty the page again once shown, so OBS doesn't replay an old thank-you when it starts."""
+        session = self.app.session
+        if getattr(self, "_th_last", None) != text or not session.connected:
+            return
+        try:
+            session.client.set_input_settings(self.TH_SOURCE, {"url": self.th_url(), "is_local_file": False}, True)
+            self._th_last = None
+        except Exception:
+            pass
+
+    def th_test(self):
+        self.th_save(quiet=True)
+        if not self.app.need_connection():
+            return
+        if self.TH_SOURCE not in self.app.session.kinds:
+            messagebox.showinfo("Set up first", "Click 'Add to OBS' first.")
+            return
+        eng = ThankYouEngine(dict(self.app.cfg.get("settings", {}), tiktok_thanks=True))
+        text = eng.gift_text("Test Viewer", {"Rose": 5}) if eng.setting("tiktok_thanks_gift") else \
+            eng.fill(eng.setting("tiktok_thanks_follow"), name="Test Viewer")
+        self.th_show("gift", text)
+        self.app.flash("Showing a test thank-you", GREEN)
 
     def tt_test(self):
         """Play a pretend big gift through the same rules (cooldowns reset so the test always shows)."""
