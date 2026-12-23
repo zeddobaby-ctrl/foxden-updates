@@ -1,14 +1,15 @@
 {
-  "version": "0.2.22.0",
+  "version": "0.2.23.0",
   "notes": [
-    "New Metro 2033 Starting Soon screen: a lamp-lit metro tunnel in FoxDen colours with a gas mask filter countdown",
-    "Pick it on the Starting Soon page (or as a preset in Themes); the Dashboard countdown and go-live sequence drive it"
+    "TikTok LIVE on the Reactions page: your fox reacts to new TikTok follows and big gifts by itself (turn it on there)",
+    "Big gifts (500 diamonds or more, you choose) can also show a scene for a few seconds, then go back",
+    "Live tiles for TikTok viewers, likes, diamonds and new follows. Needs Start TikTok Hub running with BetterTok open; read only, nothing is sent to TikTok"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/0c86b309ea7995f13bdafdd9256f4e87e267273b/switcher.pyw",
-      "sha256": "fb6be06bb6cd02ecf77539b24c2b381ecf724db2fe1161eee497abde82059618"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/f38c09baa6256eea7ea71f683df66a6f1695b92e/switcher.pyw",
+      "sha256": "bef67bbd9fb68f86b81c181e8f3519745addbb0fb2aeacd9cb9e489700a3b567"
     },
     {
       "path": "overlays/metro_2033_soon.html",
