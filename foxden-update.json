@@ -1,20 +1,25 @@
 {
-  "version": "0.2.23.0",
+  "version": "0.2.24.0",
   "notes": [
-    "TikTok LIVE on the Reactions page: your fox reacts to new TikTok follows and big gifts by itself (turn it on there)",
-    "Big gifts (500 diamonds or more, you choose) can also show a scene for a few seconds, then go back",
-    "Live tiles for TikTok viewers, likes, diamonds and new follows. Needs Start TikTok Hub running with BetterTok open; read only, nothing is sent to TikTok"
+    "TikTok thank-yous on screen: followers, gifters and sharers get a FoxDen thank-you on stream (Reactions > TikTok LIVE, click Add to OBS once)",
+    "Your own wording; follows that come in together share one thank-you, and gifts from one person are added up",
+    "Chat thank-yous stay in BetterTok. Needs Start TikTok Hub running; read only, nothing is sent to TikTok"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/f38c09baa6256eea7ea71f683df66a6f1695b92e/switcher.pyw",
-      "sha256": "bef67bbd9fb68f86b81c181e8f3519745addbb0fb2aeacd9cb9e489700a3b567"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/a9a15866ea57ddb71d46855b1cfd60324881ecff/switcher.pyw",
+      "sha256": "9e337ce03760d407410a076041749e707a25f43d2f6f9f9852c8a7ce1b8c5f34"
     },
     {
       "path": "overlays/metro_2033_soon.html",
       "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/0c86b309ea7995f13bdafdd9256f4e87e267273b/overlays/metro_2033_soon.html",
       "sha256": "de1e94d5b24d6fe2f016953c4220c9fb8d36a6ccfb399221838d3d5b107b66b9"
+    },
+    {
+      "path": "overlays/tiktok_thanks.html",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/a9a15866ea57ddb71d46855b1cfd60324881ecff/overlays/tiktok_thanks.html",
+      "sha256": "45e0ff935420b19e9e12173217c80f6c2481f9cf122314da1aa6b4e65e6228d1"
     }
   ]
 }
