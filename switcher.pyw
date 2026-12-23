@@ -66,7 +66,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.22.0"
+VERSION = "0.2.23.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -3415,6 +3415,147 @@ class LooksPage(ctk.CTkFrame):
         self.app.switch_to_scene(self.SCENE, True)
 
 
+
+# -- TikTok LIVE (read-only, through the FoxDen TikTok hub on this PC) --------
+
+TIKTOK_HUB_URL = "ws://127.0.0.1:47880/"
+TIKTOK_DEFAULTS = {"tiktok_reactions": False, "tiktok_follow_fox": True, "tiktok_gift_min": 500,
+                   "tiktok_gift_fox": "GG fox", "tiktok_gift_scene": "", "tiktok_gift_secs": 10,
+                   "tiktok_hub": TIKTOK_HUB_URL}
+TIKTOK_FOXES = {"Follow fox": "follow", "GG fox": "win", "Raid fox": "raid"}
+
+
+class TikTokHubLink:
+    """Read-only link to the FoxDen TikTok hub (BetterTok listener 2.x) on this PC. Calls on_message(msg) from
+    a background thread for every hub message (events and stats) and on_status(state). Never sends anything
+    to TikTok; the only thing it ever sends the hub is the word 'stats'."""
+
+    def __init__(self, url, on_message, on_status):
+        self.url = url or TIKTOK_HUB_URL
+        self.on_message = on_message
+        self.on_status = on_status
+        self.stop_event = threading.Event()
+        self.ws = None
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def stop(self):
+        self.stop_event.set()
+        ws = self.ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    def run(self):
+        try:
+            import websocket          # websocket-client, installed with obsws-python
+        except ImportError:
+            self.on_status("missing")
+            return
+        stop, wait = self.stop_event, 3
+        while not stop.is_set():
+            try:
+                self.ws = websocket.create_connection(self.url, timeout=5)
+                self.ws.settimeout(2)
+                self.on_status("connected")
+                wait = 3
+                while not stop.is_set():
+                    try:
+                        raw = self.ws.recv()
+                    except websocket.WebSocketTimeoutException:
+                        continue
+                    if not raw:
+                        break
+                    try:
+                        msg = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(msg, dict):
+                        self.on_message(msg)
+            except Exception:
+                pass
+            finally:
+                ws, self.ws = self.ws, None
+                if ws is not None:
+                    try:
+                        ws.close()
+                    except Exception:
+                        pass
+            if not stop.is_set():
+                self.on_status("waiting")
+            stop.wait(wait)
+            wait = min(wait * 2, 15)
+
+
+class TikTokRules:
+    """Turns TikTok hub events into Switcher actions. Pure logic (no OBS, no Tk) so it can be tested.
+
+    decide(event, now, scene) returns a list of actions:
+      ("fox", event, name, count)   play a Fox Reaction
+      ("scene", scene_name, secs)   show a scene for a while, then go back
+    Cooldowns keep a gift storm or a follow wave from spamming the stream."""
+
+    FOLLOW_GAP = 15        # seconds between follow foxes (a follow wave gets one fox)
+    GIFT_GAP = 20          # seconds between gift foxes
+    SCENE_GAP = 60         # seconds between scene switches
+    NO_SWITCH_SCENES = ("BRB", "Starting Soon", "Ending")
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.last = {"follow": -1e9, "gift": -1e9, "scene": -1e9}
+        self.seen = set()
+
+    def setting(self, key):
+        return self.settings.get(key, TIKTOK_DEFAULTS[key])
+
+    def gift_min(self):
+        try:
+            return max(1, int(self.setting("tiktok_gift_min")))
+        except (TypeError, ValueError):
+            return TIKTOK_DEFAULTS["tiktok_gift_min"]
+
+    def decide(self, ev, now, scene=""):
+        if not self.setting("tiktok_reactions") or not isinstance(ev, dict):
+            return []
+        key = (ev.get("type"), ev.get("ts"), ev.get("user"), ev.get("gift"), ev.get("count"))
+        if key in self.seen:          # the hub replays recent events on reconnect
+            return []
+        self.seen.add(key)
+        if len(self.seen) > 2000:
+            self.seen.clear()
+        t = ev.get("type")
+        name = str(ev.get("name") or ev.get("user") or "")[:30]
+        out = []
+        if t in ("follow", "follow_wave") and self.setting("tiktok_follow_fox"):
+            if now - self.last["follow"] >= self.FOLLOW_GAP:
+                self.last["follow"] = now
+                out.append(("fox", "follow", "" if t == "follow_wave" else name, ""))
+        elif t == "gift":
+            try:
+                diamonds = int(ev.get("diamonds") or 0)
+            except (TypeError, ValueError):
+                diamonds = 0
+            if diamonds < self.gift_min():
+                return []
+            fox = TIKTOK_FOXES.get(self.setting("tiktok_gift_fox"), "")
+            if fox and now - self.last["gift"] >= self.GIFT_GAP:
+                self.last["gift"] = now
+                out.append(("fox", fox, name, ""))
+            target = str(self.setting("tiktok_gift_scene") or "").strip()
+            if (target and target != scene and scene not in self.NO_SWITCH_SCENES
+                    and now - self.last["scene"] >= self.SCENE_GAP):
+                self.last["scene"] = now
+                try:
+                    secs = min(120, max(3, int(self.setting("tiktok_gift_secs"))))
+                except (TypeError, ValueError):
+                    secs = TIKTOK_DEFAULTS["tiktok_gift_secs"]
+                out.append(("scene", target, secs))
+        return out
+
+
 class ReactionsPage(ctk.CTkFrame):
     """Fox reactions: pick an event, type a name, click Play. One browser source does it all."""
 
@@ -3438,7 +3579,7 @@ class ReactionsPage(ctk.CTkFrame):
         self.prev_scene = ""
         host = ctk.CTkScrollableFrame(self, fg_color=BG)
         host.pack(fill="both", expand=True)
-        page_header(host, "Fox Reactions", "Your fox pops up on stream for raids, follows, wins and BRB.").pack(
+        page_header(host, "Fox Reactions", "Your fox pops up on stream for raids, follows, wins, BRB and TikTok LIVE gifts.").pack(
             fill="x", padx=32, pady=(28, 14))
 
         # -- 1. ready or not
@@ -3496,6 +3637,72 @@ class ReactionsPage(ctk.CTkFrame):
             c4, "Off. Uses your Twitch name from Settings (read only, no login). Follows and wins stay on the buttons.",
             color=MUTED, size=12, wraplength=740, justify="left")
         self.auto_note.pack(anchor="w", padx=20, pady=(0, 18))
+
+        # -- 3b. TikTok LIVE (through the FoxDen TikTok hub)
+        st = app.cfg.setdefault("settings", {})
+        self.tt_rules = TikTokRules(st)
+        self.tt_link = None
+        self.tt_queue = queue.Queue()
+        self.tt_return = None
+        ct = make_card(host)
+        ct.pack(fill="x", padx=32, pady=8)
+        thead = ctk.CTkFrame(ct, fg_color="transparent")
+        thead.pack(fill="x", padx=20, pady=(18, 4))
+        make_label(thead, "TikTok LIVE", bold=True).pack(side="left")
+        self.tt_dot = make_label(thead, "\u25cf", size=16, color=MUTED)
+        self.tt_dot.pack(side="right")
+        self.tt_state = make_label(thead, "Off", color=MUTED, size=12)
+        self.tt_state.pack(side="right", padx=6)
+        self.tt_on_var = tk.BooleanVar(value=bool(st.get("tiktok_reactions", False)))
+        ctk.CTkSwitch(ct, text="React to my TikTok LIVE by itself (follows and big gifts)", variable=self.tt_on_var,
+                      progress_color=ACCENT, text_color=TEXT, command=self.tt_toggle).pack(anchor="w", padx=20, pady=4)
+        make_label(ct, "Read only: it listens to the FoxDen TikTok hub on this PC (Start TikTok Hub, with BetterTok "
+                       "open) and never sends anything to TikTok.", color=MUTED, size=12, wraplength=740,
+                   justify="left").pack(anchor="w", padx=20, pady=(0, 8))
+        tiles = ctk.CTkFrame(ct, fg_color="transparent")
+        tiles.pack(fill="x", padx=20, pady=(0, 8))
+        self.tt_tiles = {}
+        for col, (key, label) in enumerate((("viewers", "Viewers"), ("likes", "Likes"),
+                                            ("diamonds", "Diamonds"), ("followers", "New follows"))):
+            box = ctk.CTkFrame(tiles, fg_color=BG, corner_radius=10)
+            box.grid(row=0, column=col, padx=(0, 10), sticky="w")
+            val = make_label(box, "-", size=20, bold=True)
+            val.pack(anchor="w", padx=14, pady=(8, 0))
+            make_label(box, label, color=MUTED, size=11).pack(anchor="w", padx=14, pady=(0, 8))
+            self.tt_tiles[key] = val
+        _b, rules = make_more(ct, "Choose what happens")
+        self.tt_follow_var = tk.BooleanVar(value=bool(st.get("tiktok_follow_fox", True)))
+        ctk.CTkCheckBox(rules, text="New follow: play the Follow fox with their name", variable=self.tt_follow_var,
+                        text_color=TEXT, fg_color=ACCENT, command=self.tt_save).pack(anchor="w", padx=12, pady=4)
+        grow = ctk.CTkFrame(rules, fg_color="transparent")
+        grow.pack(fill="x", padx=12, pady=4)
+        make_label(grow, "Big gift: at least", color=MUTED).pack(side="left")
+        self.tt_min_var = tk.StringVar(value=str(st.get("tiktok_gift_min", TIKTOK_DEFAULTS["tiktok_gift_min"])))
+        make_entry(grow, self.tt_min_var, width=70, placeholder="500").pack(side="left", padx=6)
+        make_label(grow, "diamonds plays", color=MUTED).pack(side="left")
+        self.tt_fox_var = tk.StringVar(value=st.get("tiktok_gift_fox", TIKTOK_DEFAULTS["tiktok_gift_fox"]))
+        make_combo(grow, self.tt_fox_var, ["GG fox", "Follow fox", "Raid fox", "No fox"], width=130).pack(
+            side="left", padx=6)
+        srow = ctk.CTkFrame(rules, fg_color="transparent")
+        srow.pack(fill="x", padx=12, pady=4)
+        make_label(srow, "and shows the scene", color=MUTED).pack(side="left")
+        self.tt_scene_var = tk.StringVar(value=st.get("tiktok_gift_scene", "") or "(don't switch)")
+        self.tt_scene_combo = make_combo(srow, self.tt_scene_var, ["(don't switch)"], width=200)
+        self.tt_scene_combo.pack(side="left", padx=6)
+        make_label(srow, "for", color=MUTED).pack(side="left")
+        self.tt_secs_var = tk.StringVar(value=str(st.get("tiktok_gift_secs", TIKTOK_DEFAULTS["tiktok_gift_secs"])))
+        make_entry(srow, self.tt_secs_var, width=50, placeholder="10").pack(side="left", padx=6)
+        make_label(srow, "seconds, then goes back", color=MUTED).pack(side="left")
+        brow = ctk.CTkFrame(rules, fg_color="transparent")
+        brow.pack(fill="x", padx=12, pady=(6, 4))
+        make_button(brow, "Save", self.tt_save, kind="primary", width=90).pack(side="left")
+        make_button(brow, "Test a big gift", self.tt_test, width=150).pack(side="left", padx=8)
+        make_label(rules, "Built-in limits: one follow fox every 15 s, one gift fox every 20 s, one scene switch a "
+                          "minute, and never away from BRB, Starting Soon or Ending.", color=MUTED, size=12,
+                   wraplength=720, justify="left").pack(anchor="w", padx=12, pady=(2, 12))
+        make_label(ct, "", size=4).pack()
+        if self.tt_on_var.get():
+            self.after(1500, self.tt_start)
 
         # -- 4. raid sound (set once)
         c3 = make_card(host)
@@ -3563,6 +3770,7 @@ class ReactionsPage(ctk.CTkFrame):
         if "Reactions" not in scenes:
             scenes = ["Reactions"] + scenes
         self.scene_combo.configure(values=scenes)
+        self.tt_scene_combo.configure(values=["(don't switch)"] + list(self.app.session.scenes))
         self.update_ready()
 
     SOUND_SOURCE = "Raid Sound"
@@ -3904,6 +4112,153 @@ class ReactionsPage(ctk.CTkFrame):
         finally:
             if self.auto_var.get():
                 self.after(1000, self.raid_poll)
+
+    # -- TikTok LIVE (read-only, FoxDen TikTok hub) ---------------------------
+
+    def tt_save(self, quiet=False):
+        st = self.app.cfg.setdefault("settings", {})
+        st["tiktok_reactions"] = bool(self.tt_on_var.get())
+        st["tiktok_follow_fox"] = bool(self.tt_follow_var.get())
+        try:
+            st["tiktok_gift_min"] = max(1, int(self.tt_min_var.get().strip()))
+        except ValueError:
+            st["tiktok_gift_min"] = TIKTOK_DEFAULTS["tiktok_gift_min"]
+            self.tt_min_var.set(str(st["tiktok_gift_min"]))
+        st["tiktok_gift_fox"] = self.tt_fox_var.get()
+        scene = self.tt_scene_var.get().strip()
+        st["tiktok_gift_scene"] = "" if scene.startswith("(") else scene
+        try:
+            st["tiktok_gift_secs"] = min(120, max(3, int(self.tt_secs_var.get().strip())))
+        except ValueError:
+            st["tiktok_gift_secs"] = TIKTOK_DEFAULTS["tiktok_gift_secs"]
+        self.tt_secs_var.set(str(st["tiktok_gift_secs"]))
+        if self.app.save_cfg() and not quiet:
+            self.app.flash("TikTok reactions saved", GREEN)
+
+    def tt_toggle(self):
+        self.tt_save(quiet=True)
+        if self.tt_on_var.get():
+            self.tt_start()
+        else:
+            self.tt_stop()
+
+    def tt_start(self):
+        if self.tt_link is not None:
+            return
+        url = self.app.cfg.get("settings", {}).get("tiktok_hub") or TIKTOK_HUB_URL
+        self.tt_link = TikTokHubLink(url, lambda m: self.tt_queue.put(("msg", m)),
+                                     lambda s: self.tt_queue.put(("status", s)))
+        self.tt_link.start()
+        self.tt_show_state("waiting")
+        self.after(300, self.tt_poll)
+
+    def tt_stop(self):
+        if self.tt_link is not None:
+            self.tt_link.stop()
+            self.tt_link = None
+        self.tt_show_state("off")
+
+    def tt_show_state(self, state):
+        text, color = {"connected": ("Hub connected", GREEN),
+                       "waiting": ("Waiting for the TikTok hub (Start TikTok Hub)", AMBER),
+                       "missing": ("websocket-client is missing (pip install websocket-client)", RED),
+                       "off": ("Off", MUTED)}.get(state, (state, MUTED))
+        try:
+            self.tt_state.configure(text=text, text_color=color if state != "off" else MUTED)
+            self.tt_dot.configure(text_color=color)
+        except Exception:
+            pass
+
+    def tt_poll(self):
+        if self.tt_link is None:
+            return
+        try:
+            for _ in range(200):
+                kind, msg = self.tt_queue.get_nowait()
+                if kind == "status":
+                    self.tt_show_state(msg)
+                else:
+                    self.tt_handle(msg)
+        except queue.Empty:
+            pass
+        except Exception:
+            pass        # one bad message never stops TikTok reactions
+        finally:
+            if self.tt_link is not None:
+                self.after(300, self.tt_poll)
+
+    def tt_handle(self, msg):
+        t = msg.get("type")
+        if t in ("hello", "stats"):
+            stats = msg.get("stats") if t == "hello" else msg
+            if isinstance(stats, dict):
+                for key, lbl in self.tt_tiles.items():
+                    val = stats.get(key)
+                    lbl.configure(text="-" if val is None else "{:,}".format(val) if isinstance(val, int) else str(val))
+            if t == "hello":      # don't react to the recent events the hub replays on connect
+                for ev in msg.get("recent") or []:
+                    self.tt_mark_seen(ev)
+            return
+        if t == "source":
+            if msg.get("source") == "waiting":
+                self.tt_state.configure(text="Hub running, waiting for the BetterTok app", text_color=AMBER)
+            return
+        self.tt_run(self.tt_rules.decide(msg, time.time(), self.app.session.active_scene or ""))
+
+    def tt_mark_seen(self, ev):
+        if isinstance(ev, dict):
+            self.tt_rules.seen.add((ev.get("type"), ev.get("ts"), ev.get("user"), ev.get("gift"), ev.get("count")))
+
+    def tt_run(self, actions):
+        session = self.app.session
+        for action in actions:
+            if not session.connected:
+                return
+            if action[0] == "fox":
+                _k, event, name, count = action
+                who = name or "someone"
+                self.push(self.url(event, name, count), "TikTok: {} {}".format(
+                    "follow from" if event == "follow" else "big gift from", who), quiet=True)
+            elif action[0] == "scene":
+                _k, scene, secs = action
+                if scene not in session.scenes:
+                    self.app.flash("TikTok gift: there's no OBS scene called '{}'".format(scene), AMBER, 8000)
+                    continue
+                back = session.active_scene
+                try:
+                    session.client.set_current_program_scene(scene)
+                    session.active_scene = scene
+                except Exception:
+                    continue
+                token = object()
+                self.tt_return = token
+                self.after(int(secs * 1000), lambda b=back, s=scene, tk_=token: self.tt_go_back(b, s, tk_))
+
+    def tt_go_back(self, back, scene, token):
+        session = self.app.session
+        if token is not self.tt_return or not session.connected or not back:
+            return
+        if session.active_scene != scene:
+            return        # you switched scenes yourself meanwhile; leave it
+        try:
+            session.client.set_current_program_scene(back)
+            session.active_scene = back
+        except Exception:
+            pass
+
+    def tt_test(self):
+        """Play a pretend big gift through the same rules (cooldowns reset so the test always shows)."""
+        self.tt_save(quiet=True)
+        if not self.app.need_connection():
+            return
+        rules = TikTokRules(dict(self.app.cfg.get("settings", {}), tiktok_reactions=True))
+        ev = {"type": "gift", "user": "test_viewer", "name": "Test Viewer", "gift": "Lion", "count": 1,
+              "diamonds": rules.gift_min(), "ts": time.time()}
+        actions = rules.decide(ev, time.time(), self.app.session.active_scene or "")
+        if not actions:
+            self.app.flash("Nothing to play: pick a fox or a scene for big gifts first", AMBER)
+            return
+        self.tt_run(actions)
 
     def clear(self):
         app = self.app
@@ -6281,6 +6636,10 @@ class App(ctk.CTk):
 
     def quit_app(self):
         self.stop_animation()
+        try:
+            self.pages["Reactions"].tt_stop()
+        except Exception:
+            pass
         self.pages["Stream Apps"].stop_kit()
         self.session.disconnect()
         if self.tray is not None:
