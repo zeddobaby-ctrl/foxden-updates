@@ -1,13 +1,14 @@
 {
-  "version": "0.2.25.0",
+  "version": "0.2.26.0",
   "notes": [
-    "New Christmas look on the Starting Soon page: the FoxDen fox by the tree in the snow, with your countdown"
+    "New TikTok Screens page: your Starting Soon, BRB and Ending screens on TikTok LIVE Studio, following OBS with a fox swipe",
+    "Off until you turn it on. It also gives you the same swipe as an OBS transition"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d65bc751aea0251dc1d3fec47f465bd08a6f095a/switcher.pyw",
-      "sha256": "014b39dae14212c64b7bcd1554d0b964f62844d13276739b4d455b0210747963"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/4dfec5a2ebee27538c7e0ced3165fb309bc0f25b/switcher.pyw",
+      "sha256": "f4b3ac4d187e1035ab475c9d8e3e7e537cfb88e700b92b034586955730bb7e7d"
     },
     {
       "path": "overlays/metro_2033_soon.html",
