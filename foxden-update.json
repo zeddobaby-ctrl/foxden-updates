@@ -1,15 +1,13 @@
 {
-  "version": "0.2.24.0",
+  "version": "0.2.25.0",
   "notes": [
-    "TikTok thank-yous on screen: followers, gifters and sharers get a FoxDen thank-you on stream (Reactions > TikTok LIVE, click Add to OBS once)",
-    "Your own wording; follows that come in together share one thank-you, and gifts from one person are added up",
-    "Chat thank-yous stay in BetterTok. Needs Start TikTok Hub running; read only, nothing is sent to TikTok"
+    "New Christmas look on the Starting Soon page: the FoxDen fox by the tree in the snow, with your countdown"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/a9a15866ea57ddb71d46855b1cfd60324881ecff/switcher.pyw",
-      "sha256": "9e337ce03760d407410a076041749e707a25f43d2f6f9f9852c8a7ce1b8c5f34"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d65bc751aea0251dc1d3fec47f465bd08a6f095a/switcher.pyw",
+      "sha256": "014b39dae14212c64b7bcd1554d0b964f62844d13276739b4d455b0210747963"
     },
     {
       "path": "overlays/metro_2033_soon.html",
@@ -20,6 +18,11 @@
       "path": "overlays/tiktok_thanks.html",
       "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/a9a15866ea57ddb71d46855b1cfd60324881ecff/overlays/tiktok_thanks.html",
       "sha256": "45e0ff935420b19e9e12173217c80f6c2481f9cf122314da1aa6b4e65e6228d1"
+    },
+    {
+      "path": "overlays/christmas_soon.html",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d65bc751aea0251dc1d3fec47f465bd08a6f095a/overlays/christmas_soon.html",
+      "sha256": "c5e44a32797b9ef64bb4b0eb7aaf7b1f68c995d12c5723939f2a3b9bc4e229b7"
     }
   ]
 }
