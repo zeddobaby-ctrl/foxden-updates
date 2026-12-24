@@ -66,7 +66,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.24.0"
+VERSION = "0.2.25.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -154,10 +154,11 @@ PAGES = {
     "Forza Horizon 6 Starting Soon": "overlays/forza_soon.html",
     "War Thunder Story": "overlays/war_thunder_story.html",
     "Metro 2033 Starting Soon": "overlays/metro_2033_soon.html",
+    "Christmas Starting Soon": "overlays/christmas_soon.html",
 }
 # Opaque full-scene backgrounds: "Create in OBS" puts these at the very bottom of the scene
 BACKGROUND_PAGES = {"Just Chatting background", "Chill Time background", "War Thunder Starting Soon", "Forza Horizon 6 Starting Soon", "War Thunder Story",
-                    "Metro 2033 Starting Soon"}
+                    "Metro 2033 Starting Soon", "Christmas Starting Soon"}
 
 # One-click presets: what each game theme should look like
 PRESETS = {
@@ -175,9 +176,12 @@ PRESETS = {
                                  "title": "FOX HUNT", "page": "Night sky", "minutes": "10"},
     "Starting Soon: Metro 2033": {"scene": "Starting Soon", "accent": "#F2793A", "category": "",
                                   "title": "FOX HUNT", "page": "Metro 2033 Starting Soon", "minutes": "10"},
+    "Starting Soon: Christmas": {"scene": "Starting Soon", "accent": "#F2793A", "category": "",
+                                 "title": "FOX HUNT", "page": "Christmas Starting Soon", "minutes": "10"},
 }
 # The Looks gallery shows Starting Soon screens only for now
-LOOK_NAMES = ["Starting Soon", "Starting Soon: Neon den", "Starting Soon: Night sky", "Starting Soon: Metro 2033"]
+LOOK_NAMES = ["Starting Soon", "Starting Soon: Neon den", "Starting Soon: Night sky", "Starting Soon: Metro 2033",
+              "Starting Soon: Christmas"]
 ANIM_KINDS = ["None", "Float", "Drift", "Sway", "Pulse"]
 
 
@@ -1509,7 +1513,7 @@ class DashboardPage(ctk.CTkFrame):
 
     # ---- Starting Soon countdown ---------------------------------------
     SOON_FILES = ("starting_soon/", "overlays/war_thunder_soon.html", "overlays/forza_soon.html", "overlays/war_thunder_story.html",
-                  "overlays/metro_2033_soon.html")
+                  "overlays/metro_2033_soon.html", "overlays/christmas_soon.html")
 
     @staticmethod
     def fmt_time(sec):
@@ -3264,6 +3268,7 @@ class LooksPage(ctk.CTkFrame):
         "Starting Soon: Neon den": "Neon den: neon-lit den.",
         "Starting Soon: Night sky": "Night sky: a night sky.",
         "Starting Soon: Metro 2033": "Metro 2033: a lamp-lit metro tunnel with a gas mask filter countdown.",
+        "Starting Soon: Christmas": "Christmas: the FoxDen fox by the tree in the snow.",
     }
 
     def __init__(self, master, app):
