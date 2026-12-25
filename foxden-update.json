@@ -1,14 +1,14 @@
 {
-  "version": "0.2.27.0",
+  "version": "0.2.28.0",
   "notes": [
-    "TikTok Screens now has 9:16 versions: Christmas Starting Soon, Be Right Back and Sleeping",
-    "Pick your own tall file per scene under TikTok version (9:16)"
+    "Dashboard and Scene Switcher are now one Scenes page: click a scene to switch, Options for the rest",
+    "Countdown, title and the multi-select tools are tucked away until you need them"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/cbd207955cf9eda42635e9d67571fc78306c391b/switcher.pyw",
-      "sha256": "8734425d1a107c8bed7b577362c3e6b861979184b81589c4c0ad96e4ccaa3e23"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/55f36c5cd0e55f0bed6a20c2745b11ae9af80ee5/switcher.pyw",
+      "sha256": "940384ec0b443787f08202bdae8b40ac9ef40f9149cfcd4090db53e3b455c1b9"
     },
     {
       "path": "overlays/metro_2033_soon.html",

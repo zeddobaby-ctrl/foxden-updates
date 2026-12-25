@@ -14,6 +14,7 @@ In `~/.config/obs-studio/global.ini` set `[General] FirstRun=false` and an `[OBS
 
 Linux OBS has no Browser Source, so "missing plugin" popups there are expected.
 7. `xvfb-run -a python3.12 screens_test.py ../../switcher.pyw`: TikTok Screens from real OBS to the viewer page (needs Python Playwright).
+8. `xvfb-run -a python3.12 scenes_test.py ../../switcher.pyw`: the Scenes page (tiles, Options panel, Manage view).
 6. `xvfb-run -a python3.12 ../updates/smooth_test.py switcher` (and `clipper`): the one-click update flow end to end.
 
 The update code (SmoothUpdater, UpdateCard, What's new sheet, Settings section list) is shared by both apps.

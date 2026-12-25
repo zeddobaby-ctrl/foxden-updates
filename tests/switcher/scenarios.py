@@ -84,7 +84,7 @@ def run():
     # title
     app.title_var.set("FOX HUNT | testing | FoxDen"); pump(2.5); flush_log("title")
     # dashboard countdown + go-live
-    d = app.pages["Dashboard"]; app.show_page("Dashboard"); pump(0.5)
+    d = app.pages["Scenes"]; app.show_page("Scenes"); pump(0.5)
     d.cd_minutes.set("1"); d.start_countdown(); pump(1); flush_log("countdown")
     check("countdown shows time", d.cd_label.cget("text") not in ("--:--", ""), d.cd_label.cget("text"))
     d.seq_from.set("Starting Soon"); d.seq_to.set("War Thunder"); d.start_sequence(); pump(1.5); flush_log("seq")
