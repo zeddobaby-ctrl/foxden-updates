@@ -1,6 +1,6 @@
 """FoxDen Switcher: a theme for every OBS scene.
 
-Pages: Dashboard, Scene Switcher (filter + multi-select), Scene Builder (canvas layout
+Pages: Scenes (tiles, options panel, Manage view), Scene Builder (canvas layout
 designer, v2.1), Themes (one theme per
 scene), AI Overlays, Stream Apps (FoxDen App Kit chat games and overlays), Auto Clipper (vertical highlight
 clips, needs free ffmpeg), Settings. Reads and writes the same config.json as switcher.py.
@@ -70,7 +70,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.27.0"
+VERSION = "0.2.28.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -1436,40 +1436,35 @@ class ThemePreview(ctk.CTkFrame):
 # ------------------------------------------------------------------ pages ----
 
 class DashboardPage(ctk.CTkFrame):
+    """Scenes: one tile per OBS scene (click to switch), its options at the side, extras folded away."""
+
     def __init__(self, master, app):
         super().__init__(master, fg_color=BG)
         self.app = app
+        self.option_scene = ""
+        self.grid_key = self.panel_key = None
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
         host = ctk.CTkScrollableFrame(self, fg_color=BG)   # scrolls when the window is small
-        host.pack(fill="both", expand=True)
+        host.grid(row=0, column=0, sticky="nsew")
         host.grid_columnconfigure(0, weight=1)
+        self.panel = ctk.CTkScrollableFrame(self, fg_color=CARD, width=270, corner_radius=16)
 
-        page_header(host, "Dashboard", "Your OBS connection and one-click themes.").grid(
-            row=0, column=0, sticky="ew", padx=32, pady=(28, 14))
+        top = ctk.CTkFrame(host, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=32, pady=(24, 10))
+        make_button(top, "Manage", lambda: app.show_page("Manage Scenes"), width=100).pack(side="right", anchor="n")
+        make_label(top, "Scenes", size=28, bold=True).pack(anchor="w")
+        self.status_label = make_label(top, "", size=13, color=MUTED)
+        self.status_label.pack(anchor="w")
 
-        status = make_card(host)
-        status.grid(row=1, column=0, sticky="ew", padx=32, pady=8)
-        self.status_label = make_label(status, "", size=15, bold=True)
-        self.status_label.pack(anchor="w", padx=16, pady=(14, 2))
-        self.scene_label = make_label(status, "", color=MUTED)
-        self.scene_label.pack(anchor="w", padx=16, pady=(0, 14))
+        self.grid_frame = ctk.CTkFrame(host, fg_color="transparent")
+        self.grid_frame.grid(row=1, column=0, sticky="ew", padx=28)
 
-        title_card = make_card(host)
-        title_card.grid(row=2, column=0, sticky="ew", padx=32, pady=8)
-        make_label(title_card, "Title (changes your OBS screen live; also paste into TikTok or Twitch)", bold=True).pack(
-            anchor="w", padx=16, pady=(14, 6))
-        row = ctk.CTkFrame(title_card, fg_color="transparent")
-        row.pack(fill="x", padx=16)
-        title_entry = make_entry(row, variable=app.title_var, width=520)
-        title_entry.pack(side="left")
-        title_entry.bind("<KeyRelease>", lambda _e: app.live_title_soon())
-        make_button(row, "Copy title", app.copy_title, width=110).pack(side="left", padx=8)
-        make_label(title_card, "", color=MUTED).pack()  # spacer
-        self.category_label = make_label(title_card, "", color=MUTED)
-        self.category_label.pack(anchor="w", padx=16, pady=(0, 14))
-
-        timer_card = make_card(host)
-        timer_card.grid(row=3, column=0, sticky="ew", padx=32, pady=8)
-        make_label(timer_card, "Starting Soon countdown", bold=True).pack(anchor="w", padx=16, pady=(14, 2))
+        timer_wrap = make_card(host)
+        timer_wrap.grid(row=2, column=0, sticky="ew", padx=32, pady=(14, 6))
+        _button, timer_card = make_more(timer_wrap, "Countdown and go live")
+        self.running_label = make_label(timer_wrap, "", size=12, color=GREEN)
+        self.running_label.pack(anchor="w", padx=24)
         self.cd_start = None             # time.time() when Start was pressed
         self.cd_total = 0.0              # seconds
         self.cd_label = make_label(timer_card, "--:--", size=30, bold=True)
@@ -1510,10 +1505,19 @@ class DashboardPage(ctk.CTkFrame):
                    wraplength=720, justify="left").pack(anchor="w", padx=16, pady=(2, 14))
         self.after(500, self.cd_tick)
 
-        make_label(host, "Scene themes", size=15, bold=True).grid(
-            row=4, column=0, sticky="w", padx=32, pady=(14, 4))
-        self.grid_frame = ctk.CTkFrame(host, fg_color="transparent")
-        self.grid_frame.grid(row=5, column=0, sticky="ew", padx=20)
+        title_wrap = make_card(host)
+        title_wrap.grid(row=3, column=0, sticky="ew", padx=32, pady=(6, 20))
+        _button, title_card = make_more(title_wrap, "Stream title")
+        make_label(title_card, "Changes your OBS screen live. Also paste it into TikTok or Twitch.",
+                   size=12, color=MUTED).pack(anchor="w", padx=16, pady=(0, 6))
+        row = ctk.CTkFrame(title_card, fg_color="transparent")
+        row.pack(fill="x", padx=16)
+        title_entry = make_entry(row, variable=app.title_var, width=420)
+        title_entry.pack(side="left")
+        title_entry.bind("<KeyRelease>", lambda _e: app.live_title_soon())
+        make_button(row, "Copy title", app.copy_title, width=110).pack(side="left", padx=8)
+        self.category_label = make_label(title_card, "", color=MUTED)
+        self.category_label.pack(anchor="w", padx=16, pady=(6, 8))
 
     # ---- Starting Soon countdown ---------------------------------------
     SOON_FILES = ("starting_soon/", "overlays/war_thunder_soon.html", "overlays/forza_soon.html", "overlays/war_thunder_story.html",
@@ -1591,6 +1595,10 @@ class DashboardPage(ctk.CTkFrame):
                         self.seq_to_scene, self.fmt_time(left)))
             if left is not None:
                 self.cd_label.configure(text=self.fmt_time(left), text_color=GREEN if left > 0 else MUTED)
+            note = "" if left is None or left <= 0 else "Countdown running: " + self.fmt_time(left)
+            if self.seq_armed and note:
+                note += ", then " + self.seq_to_scene
+            self.running_label.configure(text=note)
         finally:
             self.after(500, self.cd_tick)
 
@@ -1710,54 +1718,134 @@ class DashboardPage(ctk.CTkFrame):
             if var.get() and var.get() not in scenes:
                 var.set("")
         if session.connected:
-            self.status_label.configure(text="Connected to OBS", text_color=GREEN)
+            self.status_label.configure(text="Click a scene to switch to it.", text_color=MUTED)
         elif session.reconnecting:
             self.status_label.configure(text="OBS connection lost. Reconnecting...", text_color=AMBER)
         else:
-            self.status_label.configure(text="Not connected to OBS", text_color=MUTED)
-        active = session.active_scene or "-"
-        theme = theme_for_scene(app.cfg, session.active_scene) if session.active_scene else None
-        self.scene_label.configure(
-            text="Active scene: {}    Theme: {}".format(active, theme["name"] if theme else "none"))
+            self.status_label.configure(text="Connect to OBS (top right) to see all your scenes.", text_color=AMBER)
         self.category_label.configure(text="Category: {}".format(app.category_var.get()))
+        self.draw_tiles()
+        self.draw_panel()
 
-        themes = app.cfg["themes"]
-        key = (session.active_scene, tuple((t.get("name"), t.get("scene"), t.get("accent_color"), t.get("title"),
-                                            t.get("font"), t.get("category"), tuple(describe_theme(t)))
-                                           for t in themes))
-        if key == getattr(self, "grid_key", None):
-            return                      # nothing changed: don't tear down and rebuild the cards (that was the lag)
+    # ---- scene tiles -------------------------------------------------------
+    def tile_scenes(self):
+        """Every OBS scene, then any themed scene OBS doesn't have (yet), so nothing disappears."""
+        scenes = list(self.app.session.scenes) if self.app.session.connected else []
+        for theme in self.app.cfg.get("themes", []):
+            name = theme.get("scene")
+            if name and name not in scenes:
+                scenes.append(name)
+        return scenes
+
+    def draw_tiles(self):
+        app, session = self.app, self.app.session
+        scenes = self.tile_scenes()
+        columns = 2 if self.option_scene else 3
+        looks = []
+        for scene in scenes:
+            theme = theme_for_scene(app.cfg, scene) or {}
+            looks.append((scene, theme.get("name"), theme.get("accent_color"), scene in session.scenes))
+        key = (session.active_scene, self.option_scene, columns, tuple(looks))
+        if key == self.grid_key:
+            return                      # nothing changed: don't tear down and rebuild the tiles (that was the lag)
         self.grid_key = key
         for widget in self.grid_frame.winfo_children():
             widget.destroy()
-        if not themes:
-            make_label(self.grid_frame, "No themes yet. Create one in Scene Switcher or Themes.",
-                       color=MUTED).grid(row=0, column=0, padx=8, pady=8)
+        for column in range(3):
+            self.grid_frame.grid_columnconfigure(column, weight=1 if column < columns else 0,
+                                                 uniform="tiles" if column < columns else "")
+        if not scenes:
+            make_label(self.grid_frame, "No scenes to show yet.", color=MUTED).grid(row=0, column=0, padx=8, pady=8)
+        for index, (scene, theme_name, color, in_obs) in enumerate(looks):
+            active = session.connected and scene == session.active_scene
+            tile = ctk.CTkFrame(self.grid_frame, fg_color=ACCENT_SOFT if active else CARD, corner_radius=16,
+                                border_width=2, border_color=ACCENT if active else
+                                (PURPLE if scene == self.option_scene else CARD))
+            tile.grid(row=index // columns, column=index % columns, padx=4, pady=4, sticky="nsew")
+            bar = ctk.CTkFrame(tile, fg_color=color or PURPLE_SOFT, height=6, corner_radius=3)
+            bar.pack(fill="x", padx=18, pady=(14, 8))
+            name = make_label(tile, scene if len(scene) <= 22 else scene[:21] + "\u2026", size=18, bold=True)
+            name.pack(anchor="w", padx=18)
+            state = "ON AIR IN OBS" if active else ("Not in OBS yet" if not in_obs and session.connected else
+                                                   (theme_name or "No theme"))
+            sub = make_label(tile, state[:30], size=12, color=GREEN if active else MUTED)
+            sub.pack(anchor="w", padx=18)
+            row = ctk.CTkFrame(tile, fg_color="transparent")
+            row.pack(fill="x", padx=12, pady=(8, 12))
+            make_button(row, "Switch", lambda s=scene: app.switch_to_scene(s, True),
+                        kind="secondary" if active else "primary", width=90, height=32).pack(side="left", padx=4)
+            make_button(row, "Options", lambda s=scene: self.open_options(s), kind="ghost", width=80,
+                        height=32).pack(side="right", padx=4)
+            for widget in (tile, bar, name, sub):
+                widget.bind("<Button-1>", lambda _e, s=scene: app.switch_to_scene(s, True))
+                widget.configure(cursor="hand2")
+
+    # ---- options for one scene -------------------------------------------------
+    def open_options(self, scene):
+        self.option_scene = "" if scene == self.option_scene else scene
+        self.draw_tiles()
+        self.draw_panel()
+
+    def draw_panel(self):
+        app = self.app
+        scene = self.option_scene
+        if scene and scene not in self.tile_scenes():
+            scene = self.option_scene = ""
+        if not scene:
+            self.panel_key = None
+            self.panel.grid_forget()
             return
-        for index, theme in enumerate(themes):
-            cell = make_card(self.grid_frame)
-            cell.grid(row=index // 3, column=index % 3, padx=4, pady=4, sticky="nsew")
-            self.grid_frame.grid_columnconfigure(index % 3, weight=1)
-            bar = ctk.CTkFrame(cell, fg_color=theme.get("accent_color") or ACCENT, height=6, corner_radius=3)
-            bar.pack(fill="x", padx=20, pady=(14, 8))
-            make_label(cell, theme["name"], size=15, bold=True).pack(anchor="w", padx=20)
-            tag = theme["scene"] + ("   (active)" if theme["scene"] == session.active_scene else "")
-            make_label(cell, tag, color=GREEN if theme["scene"] == session.active_scene else MUTED).pack(
-                anchor="w", padx=20, pady=(0, 8))
-            ctk.CTkLabel(cell, text=(theme.get("title") or theme["name"])[:40], anchor="w", text_color=TEXT,
-                         font=safe_font(theme.get("font"), 14, bold=False), wraplength=240,
-                         justify="left").pack(fill="x", padx=20)
-            make_label(cell, "Category: {}".format(theme.get("category") or "-"), color=MUTED, size=12).pack(
-                anchor="w", padx=20, pady=(2, 0))
-            make_label(cell, "\n".join(describe_theme(theme)), color=MUTED, size=12, justify="left").pack(
-                anchor="w", padx=20, pady=(6, 10))
-            make_button(cell, "Switch + apply theme",
-                        lambda s=theme["scene"]: app.switch_to_scene(s, True), kind="primary").pack(
-                fill="x", padx=20, pady=(0, 14))
+        theme = theme_for_scene(app.cfg, scene)
+        settings = app.cfg["settings"]
+        picked = (settings.get("tiktok_tall") or {}).get(scene, "")
+        key = (scene, json.dumps(theme, sort_keys=True, default=str), scene_covers(settings, scene), picked)
+        self.panel.grid(row=0, column=1, sticky="nsew", padx=(0, 20), pady=20)
+        if key == self.panel_key:
+            return
+        self.panel_key = key
+        for widget in self.panel.winfo_children():
+            widget.destroy()
+
+        def line(text, **kwargs):
+            make_label(self.panel, text, wraplength=240, justify="left", **kwargs).pack(anchor="w", padx=10, pady=2)
+
+        def button(text, command, kind="secondary"):
+            make_button(self.panel, text, command, kind=kind, height=34).pack(fill="x", padx=10, pady=3)
+
+        make_button(self.panel, "Close", lambda: self.open_options(scene), kind="ghost", width=60, height=28).pack(
+            anchor="e", padx=6)
+        line(scene, size=18, bold=True)
+        if theme:
+            line("Theme: {}".format(theme["name"]), color=MUTED)
+            line("\n".join(describe_theme(theme)), size=12, color=MUTED)
+            button("Switch + apply theme", lambda: app.switch_to_scene(scene, True), "primary")
+            button("Apply theme only", lambda: app.apply_theme_only(scene))
+            button("Edit theme", lambda: app.edit_theme_for_scene(scene))
+        else:
+            line("No theme for this scene yet.", color=MUTED)
+            button("Switch to scene", lambda: app.switch_to_scene(scene, True), "primary")
+            button("Create theme", lambda: app.edit_theme_for_scene(scene))
+
+        line("TikTok", size=14, bold=True)
+        cover = tk.BooleanVar(value=scene_covers(settings, scene))
+        ctk.CTkSwitch(self.panel, text="Cover the game", variable=cover, progress_color=PURPLE,
+                      command=lambda: self.tiktok("set_cover", scene, cover)).pack(anchor="w", padx=10, pady=4)
+        if cover.get():
+            line("9:16 version: " + (os.path.basename(picked) if picked else "Automatic"), size=12, color=MUTED)
+            button("Choose 9:16 file", lambda: self.tiktok("pick_tall", scene))
+            if picked:
+                button("Use automatic", lambda: self.tiktok("set_tall", scene, ""))
+
+    def tiktok(self, action, *args):
+        page = self.app.pages["TikTok Screens"]
+        page.listed = None                 # its switches are redrawn next time it opens
+        getattr(page, action)(*args)
+        page.listed = None
+        self.draw_panel()
 
 
 class ScenesPage(ctk.CTkFrame):
-    """Scene Switcher: an expanded list of your OBS scenes with selection tools."""
+    """Manage scenes: an expanded list of your OBS scenes with selection tools."""
 
     def __init__(self, master, app):
         super().__init__(master, fg_color=BG)
@@ -1769,8 +1857,12 @@ class ScenesPage(ctk.CTkFrame):
 
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
-        page_header(self, "Scene Switcher", "Pick scenes, switch to them, and give each one its own theme.").grid(
-            row=0, column=0, columnspan=2, sticky="ew", padx=32, pady=(28, 14))
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=32, pady=(28, 14))
+        make_button(head, "Back to Scenes", lambda: self.app.show_page("Scenes"), width=150).pack(side="right",
+                                                                                                 anchor="n")
+        page_header(head, "Manage scenes", "Search, pick several scenes and change their themes together.").pack(
+            side="left")
 
         # left: expanded scene menu
         left = make_card(self, width=360)
@@ -7788,8 +7880,8 @@ def su_after_restart(app, bar, version, notes_fallback):
 
 
 SWITCHER_RELEASE_NOTES = [
-    "TikTok Screens now has 9:16 versions: Christmas Starting Soon, Be Right Back and Sleeping, made for tall",
-    "Pick your own tall file per scene under TikTok version (9:16)",
+    "Dashboard and Scene Switcher are now one Scenes page: click a scene to switch, Options for the rest",
+    "Countdown, title and the multi-select tools are tucked away until you need them",
 ]
 
 
@@ -8104,8 +8196,8 @@ class App(ctk.CTk):
         self.container.grid_rowconfigure(0, weight=1)
         self.pages = {
             "Starting Soon": LooksPage(self.container, self),
-            "Dashboard": DashboardPage(self.container, self),
-            "Scene Switcher": ScenesPage(self.container, self),
+            "Scenes": DashboardPage(self.container, self),
+            "Manage Scenes": ScenesPage(self.container, self),
             "Scene Builder": BuilderPage(self.container, self),
             "Themes": ThemesPage(self.container, self),
             "Reactions": ReactionsPage(self.container, self),
@@ -8204,7 +8296,7 @@ class App(ctk.CTk):
             self.nav_marks[name] = mark
 
         for group, items in (
-            ("STREAM", (("Starting Soon", "\u25f7"), ("Dashboard", "\u2302"), ("Scene Switcher", "\u21c4"),
+            ("STREAM", (("Starting Soon", "\u25f7"), ("Scenes", "\u2302"),
                         ("TikTok Screens", "\u25b6"))),
             ("LOOK", (("Themes", "\u25d0"), ("Scene Builder", "\u25a6"), ("Reactions", "\u2726"),
                       ("AI Overlays", "\u270e"))),
@@ -8227,7 +8319,7 @@ class App(ctk.CTk):
     def show_page(self, name):
         self.current_page = name
         for key, button in self.nav_buttons.items():
-            active = key == name
+            active = key == ("Scenes" if name == "Manage Scenes" else name)
             button.configure(fg_color=PURPLE_SOFT if active else "transparent",
                              text_color=TEXT if active else MUTED,
                              font=ctk.CTkFont(size=14, weight="bold" if active else "normal"))
@@ -8402,7 +8494,7 @@ class App(ctk.CTk):
                     self.on_scene_changed()
                     self.sync_animation()
             # Only redraw when something changed; redrawing every tick wiped the UI.
-            if events and self.current_page in ("Dashboard", "Scene Switcher"):
+            if events and self.current_page in ("Scenes", "Manage Scenes"):
                 self.refresh_pages()
         finally:
             self.after(TICK_MS, self.tick)
@@ -8486,7 +8578,7 @@ class App(ctk.CTk):
         self.pages["Themes"].load(theme, scene=scene)
 
     def live_title_soon(self):
-        """Called as you type in the Dashboard title box: waits for a short pause, then updates OBS."""
+        """Called as you type in the Scenes title box: waits for a short pause, then updates OBS."""
         if self._title_job is not None:
             self.after_cancel(self._title_job)
         self._title_job = self.after(700, self.apply_live_title)
