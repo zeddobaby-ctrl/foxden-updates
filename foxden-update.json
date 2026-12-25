@@ -1,14 +1,14 @@
 {
-  "version": "0.2.26.0",
+  "version": "0.2.27.0",
   "notes": [
-    "New TikTok Screens page: your Starting Soon, BRB and Ending screens on TikTok LIVE Studio, following OBS with a fox swipe",
-    "Off until you turn it on. It also gives you the same swipe as an OBS transition"
+    "TikTok Screens now has 9:16 versions: Christmas Starting Soon, Be Right Back and Sleeping",
+    "Pick your own tall file per scene under TikTok version (9:16)"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/4dfec5a2ebee27538c7e0ced3165fb309bc0f25b/switcher.pyw",
-      "sha256": "f4b3ac4d187e1035ab475c9d8e3e7e537cfb88e700b92b034586955730bb7e7d"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/cbd207955cf9eda42635e9d67571fc78306c391b/switcher.pyw",
+      "sha256": "8734425d1a107c8bed7b577362c3e6b861979184b81589c4c0ad96e4ccaa3e23"
     },
     {
       "path": "overlays/metro_2033_soon.html",
@@ -24,6 +24,21 @@
       "path": "overlays/christmas_soon.html",
       "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d65bc751aea0251dc1d3fec47f465bd08a6f095a/overlays/christmas_soon.html",
       "sha256": "c5e44a32797b9ef64bb4b0eb7aaf7b1f68c995d12c5723939f2a3b9bc4e229b7"
+    },
+    {
+      "path": "overlays/tall/christmas_soon.html",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/cbd207955cf9eda42635e9d67571fc78306c391b/overlays/tall/christmas_soon.html",
+      "sha256": "f6c9309996d37bc6c0c608f55370967b6f6a88ccea74bf190a40e39935f11ea0"
+    },
+    {
+      "path": "overlays/tall/brb.html",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/cbd207955cf9eda42635e9d67571fc78306c391b/overlays/tall/brb.html",
+      "sha256": "5dfd8b9755c6f95ffe682597ac0b8298a7d6d26a46a4e13692e87dc8bb153572"
+    },
+    {
+      "path": "overlays/tall/sleeping_by_the_fire.html",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/cbd207955cf9eda42635e9d67571fc78306c391b/overlays/tall/sleeping_by_the_fire.html",
+      "sha256": "a514ae1e20f538302c725f560d2ce6b8803cae7eb4638cd3620bdec2b743fb45"
     }
   ]
 }
