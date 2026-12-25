@@ -30,6 +30,7 @@ import hashlib
 import shutil
 import urllib.request
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -69,7 +70,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.26.0"
+VERSION = "0.2.27.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -3793,20 +3794,57 @@ def scene_layers(client, scene, files):
     return layers
 
 
+TIKTOK_TALL = {"christmas": "overlays/tall/christmas_soon.html", "brb": "overlays/tall/brb.html",
+               "sleeping": "overlays/tall/sleeping_by_the_fire.html"}
+
+
+def auto_tall(scene, layers):
+    """Which of the FoxDen 9:16 screens matches what this scene is showing (or "" if none)."""
+    shown = " ".join(unquote(urlsplit(l["url"]).path.rsplit("/", 1)[-1]) for l in layers)
+    shown = shown.lower().replace("-", " ").replace("_", " ")
+    if "christmas soon" in shown or "foxden christmas." in shown:
+        return "christmas"
+    if "sleeping by the fire" in shown:
+        return "sleeping"
+    low = scene.lower()
+    if "brb" in low or "be right back" in low:
+        return "brb"
+    return ""
+
+
+def tall_layer(settings, scene, layers, files):
+    """The 9:16 version of a scene's screen: the file you picked, else the matching FoxDen one, else None."""
+    path = (settings.get("tiktok_tall") or {}).get(scene, "")
+    if not path or not os.path.isfile(path):
+        name = auto_tall(scene, layers)
+        path = os.path.join(files.app_dir, *TIKTOK_TALL[name].split("/")) if name else ""
+    if not path or not os.path.isfile(path):
+        return None
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".html":
+        if not files.inside_app(path):
+            return None
+        query = next((urlsplit(l["url"]).query for l in layers if l["type"] == "page"), "")
+        return {"type": "page", "url": files.add(path, is_page=True) + ("?" + query if query else "")}
+    media = SCREEN_MEDIA.get(ext)
+    return {"type": media, "url": files.add(path)} if media else None
+
+
 class ScreenState:
     """What TikTok should show now. seq goes up on every scene change, which plays the swipe."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.seq, self.scene, self.cover, self.layers, self.card = 0, "", False, [], ""
+        self.tall = None
         self.test_until = 0.0
         self.closed = False      # sharing turned off: viewers still connected must show the game
 
-    def set(self, scene, cover, layers):
+    def set(self, scene, cover, layers, tall=None):
         with self.lock:
             if scene != self.scene:
                 self.seq += 1
-            self.scene, self.cover, self.layers = scene, cover, layers
+            self.scene, self.cover, self.layers, self.tall = scene, cover, layers, tall
             self.card = screen_card(scene) if cover and not layers else ""
 
     def test(self, seconds=6):
@@ -3820,7 +3858,8 @@ class ScreenState:
             if time.monotonic() < self.test_until:
                 return {"seq": "test", "cover": True, "layers": [], "card": "TikTok screen test"}
             return {"seq": self.seq, "cover": self.cover, "layers": self.layers if self.cover else [],
-                    "card": self.card if self.cover else ""}
+                    "card": self.card if self.cover else "", "tall": self.tall if self.cover else None,
+                    "v": VERSION}
 
 
 TIKTOK_VIEW_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>FoxDen TikTok screens</title>
@@ -3829,6 +3868,7 @@ TIKTOK_VIEW_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Fo
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent}
 #screen{position:fixed;inset:0;display:none;background:radial-gradient(circle at 50% 40%,#2f1a4f,#120b1a 75%)}
 #stage{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(100vw,177.78vh);height:min(100vh,56.25vw)}
+#stage.tall{width:min(100vw,56.25vh);height:min(100vh,177.78vw)}
 #stage>*{position:absolute;inset:0;width:100%;height:100%;border:0;object-fit:cover}
 .card{display:flex;flex-direction:column;align-items:center;justify-content:center;color:#F4EEFB;
  font:700 8vmin Impact,"Bebas Neue",sans-serif;letter-spacing:.4vmin;text-align:center;text-transform:uppercase}
@@ -3842,20 +3882,23 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent
 </style></head><body><div id="screen"><div id="stage"></div></div><div id="swipe"><img src="/fox.png" alt=""></div>
 <script>
 var box=document.getElementById("screen"),stage=document.getElementById("stage"),swipe=document.getElementById("swipe");
-var seq=null,shown="",misses=0;
+var seq=null,shown="",misses=0,ver=null,last={cover:false};
 function el(tag,attrs){var e=document.createElement(tag);for(var k in attrs)e.setAttribute(k,attrs[k]);return e}
 function draw(s){
- stage.textContent="";
+ last=s;stage.textContent="";
+ var tall=s.tall&&innerHeight>innerWidth;
+ stage.className=tall?"tall":"";
  box.style.display=s.cover?"block":"none";
  if(!s.cover)return;
- (s.layers||[]).forEach(function(l){
+ (tall?[s.tall]:s.layers||[]).forEach(function(l){
   if(l.type==="video"){var v=el("video",{src:l.url,autoplay:"",loop:"",playsinline:""});v.muted=true;stage.appendChild(v)}
   else stage.appendChild(el(l.type==="image"?"img":"iframe",{src:l.url}))});
- if(s.card){var c=el("div",{"class":"card"});c.appendChild(el("img",{src:"/fox.png"}));
+ if(s.card&&!tall){var c=el("div",{"class":"card"});c.appendChild(el("img",{src:"/fox.png"}));
   var t=el("span",{});t.textContent=s.card;c.appendChild(t);c.appendChild(el("i",{}));stage.appendChild(c)}
 }
 function apply(s){
- var next=JSON.stringify([s.cover,s.layers,s.card]),changed=seq!==null&&s.seq!==seq;
+ if(s.v){if(ver&&s.v!==ver)return location.reload();ver=s.v}
+ var next=JSON.stringify([s.cover,s.layers,s.card,s.tall]),changed=seq!==null&&s.seq!==seq;
  seq=s.seq;
  if(changed){shown=next;swipe.classList.remove("run");void swipe.offsetWidth;swipe.classList.add("run");
   clearTimeout(apply.t);apply.t=setTimeout(function(){draw(s)},500)}
@@ -3867,6 +3910,7 @@ function poll(){
  .then(function(){setTimeout(poll,200)});
 }
 swipe.addEventListener("animationend",function(){swipe.classList.remove("run")});
+addEventListener("resize",function(){draw(last)});
 poll();
 </script></body></html>
 """
@@ -3942,6 +3986,11 @@ def make_screen_server(state, files, port, host="0.0.0.0"):
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
+
+        def server_bind(self):                    # skip the slow name lookup, which froze the window
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = "foxden", self.server_address[1]
+
         allow_reuse_address = os.name != "nt"     # on Windows this would let two apps share the port
 
     return Server((host, port), Handler)
@@ -3986,7 +4035,7 @@ class ScreenShare:
         return "http://{}:{}/tiktok".format(lan_address(), self.port)
 
     def watch(self):
-        client, looked, scene, layers = None, 0.0, "", []
+        client, looked, scene, layers, tall = None, 0.0, "", [], None
         while not self.stop_event.is_set():
             info = self.connect_info()
             if info is None:
@@ -4006,9 +4055,11 @@ class ScreenShare:
                         layers = scene_layers(client, now, self.files) if cover else []
                     except Exception:
                         layers = []                 # fall back to the FoxDen card
+                    tall = tall_layer(self.settings, now, layers, self.files) if cover else None
                 elif cover and not self.state.cover:
                     layers = scene_layers(client, now, self.files)
-                self.state.set(now, cover, layers)
+                    tall = tall_layer(self.settings, now, layers, self.files)
+                self.state.set(now, cover, layers, tall)
             except Exception:
                 client = None
                 self.state.set("", False, [])
@@ -5239,6 +5290,14 @@ class TikTokScreensPage(ctk.CTkFrame):
 
         card = make_card(body)
         card.pack(fill="x", padx=8, pady=6)
+        make_label(card, "TikTok version (9:16)", size=14, bold=True).pack(anchor="w", padx=18, pady=(14, 2))
+        make_label(card, "Shown when LIVE Studio's picture is tall. Automatic uses the FoxDen tall screen that "
+                   "matches; otherwise the wide screen is shown.", size=12, color=MUTED).pack(anchor="w", padx=18)
+        self.tall_box = ctk.CTkFrame(card, fg_color="transparent")
+        self.tall_box.pack(fill="x", padx=18, pady=(8, 14))
+
+        card = make_card(body)
+        card.pack(fill="x", padx=8, pady=6)
         make_label(card, "Same swipe in OBS (Twitch)", size=14, bold=True).pack(anchor="w", padx=18, pady=(14, 2))
         make_label(card, "1. Save the swipe file.  2. In OBS, under Scene Transitions, click + and choose Stinger, "
                    "named " + TIKTOK_SWIPE_NAME + ".\n3. Pick the saved file, set Transition Point to "
@@ -5308,6 +5367,50 @@ class TikTokScreensPage(ctk.CTkFrame):
         # edited in place: the running share reads the same settings dict
         self.app.cfg["settings"]["tiktok_screen_scenes"] = chosen
         self.app.save_cfg()
+        self.list_tall()
+
+    def list_tall(self):
+        for child in self.tall_box.winfo_children():
+            child.destroy()
+        settings = self.app.cfg["settings"]
+        picked = settings.get("tiktok_tall") or {}
+        scenes = [s for s in (self.listed or []) if scene_covers(settings, s)]
+        if not scenes:
+            make_label(self.tall_box, "Scenes that cover the game appear here.", size=12, color=MUTED).grid(sticky="w")
+        for row, scene in enumerate(scenes):
+            make_label(self.tall_box, scene, size=13).grid(row=row, column=0, sticky="w", padx=(0, 16), pady=3)
+            name = os.path.basename(picked[scene]) if picked.get(scene) else "Automatic"
+            make_label(self.tall_box, name, size=12, color=MUTED).grid(row=row, column=1, sticky="w", padx=(0, 16))
+            make_button(self.tall_box, "Choose file", lambda n=scene: self.pick_tall(n), width=110, height=30).grid(
+                row=row, column=2, padx=(0, 8))
+            if picked.get(scene):
+                make_button(self.tall_box, "Automatic", lambda n=scene: self.set_tall(n, ""), width=100,
+                            height=30).grid(row=row, column=3)
+
+    def pick_tall(self, scene):
+        path = filedialog.askopenfilename(
+            title="TikTok version of " + scene,
+            filetypes=[("Video, picture or screen", "*.mp4 *.webm *.mov *.png *.jpg *.jpeg *.gif *.webp *.html")])
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".html" and not ScreenFiles(PAGES_DIR).inside_app(path):
+            messagebox.showinfo("Move it first", "HTML screens need to be inside the Switcher's folder.")
+            return
+        if ext != ".html" and ext not in SCREEN_MEDIA:
+            messagebox.showinfo("Not a screen", "Pick a video, a picture or an HTML screen.")
+            return
+        self.set_tall(scene, path)
+
+    def set_tall(self, scene, path):
+        chosen = dict(self.app.cfg["settings"].get("tiktok_tall") or {})
+        if path:
+            chosen[scene] = path
+        else:
+            chosen.pop(scene, None)
+        self.app.cfg["settings"]["tiktok_tall"] = chosen
+        self.app.save_cfg()
+        self.list_tall()
 
     def refresh(self):
         scenes = list(self.app.session.scenes) if self.app.session.connected else []
@@ -5323,6 +5426,7 @@ class TikTokScreensPage(ctk.CTkFrame):
             ctk.CTkSwitch(self.scene_box, text=scene, variable=var, progress_color=PURPLE,
                           command=lambda n=scene, v=var: self.set_cover(n, v)).grid(
                 row=i // 3, column=i % 3, sticky="w", padx=(0, 24), pady=4)
+        self.list_tall()
 
     def save_swipe(self):
         path = os.path.join(HERE, "foxden_swipe.webm")
@@ -7684,8 +7788,8 @@ def su_after_restart(app, bar, version, notes_fallback):
 
 
 SWITCHER_RELEASE_NOTES = [
-    "New TikTok Screens page: your Starting Soon, BRB and Ending screens on TikTok LIVE Studio, following OBS with a fox swipe",
-    "Off until you turn it on. It also gives you the same swipe as an OBS transition",
+    "TikTok Screens now has 9:16 versions: Christmas Starting Soon, Be Right Back and Sleeping, made for tall",
+    "Pick your own tall file per scene under TikTok version (9:16)",
 ]
 
 
