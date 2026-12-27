@@ -70,7 +70,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.29.0"
+VERSION = "0.2.30.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -3888,6 +3888,7 @@ def scene_layers(client, scene, files):
 
 TIKTOK_TALL = {"christmas": "overlays/tall/christmas_soon.html", "brb": "overlays/tall/brb.html",
                "sleeping": "overlays/tall/sleeping_by_the_fire.html"}
+TIKTOK_TALL_ANY = "overlays/tall/any_screen.html"      # every other screen: its title and countdown, 9:16
 
 
 def auto_tall(scene, layers):
@@ -3904,6 +3905,20 @@ def auto_tall(scene, layers):
     return ""
 
 
+def any_tall(scene, layers, files):
+    """The 9:16 screen for a scene with no tall design of its own: same title and countdown as the wide one."""
+    path = os.path.join(files.app_dir, *TIKTOK_TALL_ANY.split("/"))
+    if not os.path.isfile(path):
+        return None
+    wide = {}
+    for layer in layers:
+        if layer["type"] == "page":
+            wide.update({k: v[0] for k, v in parse_qs(urlsplit(layer["url"]).query).items()})
+    query = {k: wide[k] for k in ("title", "minutes", "go") if wide.get(k)}
+    query.setdefault("title", screen_card(scene))
+    return {"type": "page", "url": files.add(path, is_page=True) + "?" + urlencode(query)}
+
+
 def tall_layer(settings, scene, layers, files):
     """The 9:16 version of a scene's screen: the file you picked, else the matching FoxDen one, else None."""
     path = (settings.get("tiktok_tall") or {}).get(scene, "")
@@ -3911,7 +3926,7 @@ def tall_layer(settings, scene, layers, files):
         name = auto_tall(scene, layers)
         path = os.path.join(files.app_dir, *TIKTOK_TALL[name].split("/")) if name else ""
     if not path or not os.path.isfile(path):
-        return None
+        return any_tall(scene, layers, files)
     ext = os.path.splitext(path)[1].lower()
     if ext == ".html":
         if not files.inside_app(path):
@@ -3959,8 +3974,7 @@ TIKTOK_VIEW_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Fo
 <style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent}
 #screen{position:fixed;inset:0;display:none;background:radial-gradient(circle at 50% 40%,#2f1a4f,#120b1a 75%)}
-#stage{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(100vw,177.78vh);height:min(100vh,56.25vw)}
-#stage.tall{width:min(100vw,56.25vh);height:min(100vh,177.78vw)}
+#stage{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(100vw,56.25vh);height:min(100vh,177.78vw)}
 #stage>*{position:absolute;inset:0;width:100%;height:100%;border:0;object-fit:cover}
 .card{display:flex;flex-direction:column;align-items:center;justify-content:center;color:#F4EEFB;
  font:700 8vmin Impact,"Bebas Neue",sans-serif;letter-spacing:.4vmin;text-align:center;text-transform:uppercase}
@@ -3974,12 +3988,11 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent
 </style></head><body><div id="screen"><div id="stage"></div></div><div id="swipe"><img src="/fox.png" alt=""></div>
 <script>
 var box=document.getElementById("screen"),stage=document.getElementById("stage"),swipe=document.getElementById("swipe");
-var seq=null,shown="",misses=0,ver=null,last={cover:false};
+var seq=null,shown="",misses=0,ver=null;
 function el(tag,attrs){var e=document.createElement(tag);for(var k in attrs)e.setAttribute(k,attrs[k]);return e}
 function draw(s){
- last=s;stage.textContent="";
- var tall=s.tall&&innerHeight>innerWidth;
- stage.className=tall?"tall":"";
+ stage.textContent="";
+ var tall=!!s.tall;
  box.style.display=s.cover?"block":"none";
  if(!s.cover)return;
  (tall?[s.tall]:s.layers||[]).forEach(function(l){
@@ -4002,7 +4015,6 @@ function poll(){
  .then(function(){setTimeout(poll,200)});
 }
 swipe.addEventListener("animationend",function(){swipe.classList.remove("run")});
-addEventListener("resize",function(){draw(last)});
 poll();
 </script></body></html>
 """
@@ -5383,8 +5395,8 @@ class TikTokScreensPage(ctk.CTkFrame):
         card = make_card(body)
         card.pack(fill="x", padx=8, pady=6)
         make_label(card, "TikTok version (9:16)", size=14, bold=True).pack(anchor="w", padx=18, pady=(14, 2))
-        make_label(card, "Shown when LIVE Studio's picture is tall. Automatic uses the FoxDen tall screen that "
-                   "matches; otherwise the wide screen is shown.", size=12, color=MUTED).pack(anchor="w", padx=18)
+        make_label(card, "TikTok always gets a vertical screen. Automatic uses the FoxDen tall screen that "
+                   "matches, or a tall one with the same title and countdown.", size=12, color=MUTED).pack(anchor="w", padx=18)
         self.tall_box = ctk.CTkFrame(card, fg_color="transparent")
         self.tall_box.pack(fill="x", padx=18, pady=(8, 14))
 
@@ -7880,8 +7892,8 @@ def su_after_restart(app, bar, version, notes_fallback):
 
 
 SWITCHER_RELEASE_NOTES = [
-    "New BRB button at the top: one press for Be Right Back, press I'm back to return to your last scene",
-    "A wide FoxDen Be Right Back screen is put on your BRB scene the first time you press it",
+    "TikTok screens are always vertical (9:16) now, whatever size the link is in LIVE Studio",
+    "Screens without their own tall design get a tall FoxDen screen with the same title and countdown",
 ]
 
 
