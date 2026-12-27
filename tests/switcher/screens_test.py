@@ -125,16 +125,24 @@ with sync_playwright() as p:
     check("no tall file installed: wide screen", pg.locator("#stage img").count() == 1)
     shutil.copytree(os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), "overlays", "tall"), work + "/overlays/tall")
     pg.wait_for_timeout(3000)
-    check("tall picture: tall BRB screen", pg.locator("#stage.tall iframe").count() == 1, pg.inner_html("#stage")[:200])
+    check("tall BRB screen", pg.locator("#stage iframe").count() == 1, pg.inner_html("#stage")[:200])
     pg.screenshot(path="/tmp/sw_screens/4_tall_brb.png")
+    def shape():
+        r = pg.locator("#stage").bounding_box()
+        return r["width"] / r["height"]
     pg.set_viewport_size({"width": 1280, "height": 720}); pg.wait_for_timeout(800)
-    check("wide picture keeps the wide screen", pg.locator("#stage img").count() == 1 and pg.locator("#stage.tall").count() == 0)
+    check("stays 9:16 in a wide source", abs(shape() - 9 / 16) < 0.01 and pg.locator("#stage iframe").count() == 1, shape())
     pg.set_viewport_size({"width": 540, "height": 960})
     settings["tiktok_tall"] = {"T BRB": png}; pg.wait_for_timeout(3000)
-    check("your own tall file wins", pg.locator("#stage.tall img").count() == 1)
+    check("your own tall file wins", pg.locator("#stage img").count() == 1)
     settings["tiktok_tall"] = {}
     c.set_current_program_scene("T Starting Soon"); pg.wait_for_timeout(1600)
-    check("other screens fall back to the card", pg.locator("#stage.tall").count() == 0 and "STARTING SOON" in pg.inner_text("#stage").upper())
+    frame = pg.frame_locator("#stage iframe")
+    check("a screen without a design gets the tall one", "STARTING SOON" in frame.locator("#t").inner_text().upper())
+    pg.screenshot(path="/tmp/sw_screens/5_tall_any.png")
+    got = m.any_tall("Starting Soon", [{"url": "/f/a/embers.html?title=FOX+HUNT&minutes=5&go=9", "type": "page"}],
+                     m.ScreenFiles(work))
+    check("title and countdown carry over", got["url"].endswith("any_screen.html?title=FOX+HUNT&minutes=5&go=9"), got)
     L = [{"url": "/f/a/christmas_soon.html?minutes=5", "type": "page"}]
     got = m.tall_layer({}, "Starting Soon", L, m.ScreenFiles(work))
     check("Christmas countdown setting carries over", got and got["url"].endswith("christmas_soon.html?minutes=5"), got)
