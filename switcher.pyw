@@ -70,7 +70,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.28.0"
+VERSION = "0.2.29.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -7880,8 +7880,8 @@ def su_after_restart(app, bar, version, notes_fallback):
 
 
 SWITCHER_RELEASE_NOTES = [
-    "Dashboard and Scene Switcher are now one Scenes page: click a scene to switch, Options for the rest",
-    "Countdown, title and the multi-select tools are tucked away until you need them",
+    "New BRB button at the top: one press for Be Right Back, press I'm back to return to your last scene",
+    "A wide FoxDen Be Right Back screen is put on your BRB scene the first time you press it",
 ]
 
 
@@ -8239,6 +8239,8 @@ class App(ctk.CTk):
         # connection: one tidy pill on the right. The password box only shows while you're not connected.
         pill = ctk.CTkFrame(bar, fg_color=CARD, corner_radius=14)
         pill.pack(side="right", padx=(0, 20), pady=10)
+        self.brb_return = ""             # the scene "I'm back" goes to
+        self.brb_button = make_button(bar, "BRB", self.toggle_brb, kind="purple", width=110, height=36)
         self.update_badge = ctk.CTkButton(bar, text="", command=self.update_badge_clicked, height=36, corner_radius=12,
                                           fg_color=PURPLE, hover_color=PURPLE_HOVER, text_color="#ffffff",
                                           font=ctk.CTkFont(size=13, weight="bold"))
@@ -8351,6 +8353,7 @@ class App(ctk.CTk):
         self.status_chip.configure(text=text if len(text) <= 40 else text[:39] + "\u2026")
         self.status_dot.configure(text_color=color)
         self.connect_button.configure(text=button)
+        self.update_brb_button()
         if s.connected:
             self.login_box.pack_forget()
             self.connect_button.configure(fg_color="transparent", hover_color=PURPLE_SOFT, text_color=MUTED,
@@ -8364,6 +8367,83 @@ class App(ctk.CTk):
                 self.tray.title = "FoxDen Switcher: {}".format(self.status_chip.cget("text"))[:120]
             except Exception:
                 pass
+
+    # -- BRB -------------------------------------------------------------------
+
+    BRB_SOURCE = "FoxDen BRB"
+    BRB_PAGE = "overlays/brb.html"
+
+    def brb_scene(self):
+        for scene in self.session.scenes:
+            if scene.strip().lower() in ("brb", "be right back"):
+                return scene
+        return ""
+
+    def update_brb_button(self):
+        s = self.session
+        if not s.connected:
+            self.brb_button.pack_forget()
+            return
+        away = bool(s.active_scene) and s.active_scene == self.brb_scene()
+        if s.active_scene and not away:
+            self.brb_return = s.active_scene       # however you get to BRB, this is where you came from
+        self.brb_button.configure(text="I'm back" if away else "BRB",
+                                  fg_color=ACCENT if away else PURPLE,
+                                  hover_color=ACCENT_HOVER if away else PURPLE_HOVER,
+                                  text_color=ON_ACCENT if away else "#ffffff")
+        if not self.brb_button.winfo_manager():
+            self.brb_button.pack(side="right", padx=(0, 10))
+
+    def toggle_brb(self):
+        if not self.need_connection():
+            return
+        try:
+            self.refresh_scenes()
+            active = self.session.client.get_current_program_scene().current_program_scene_name
+            scene = self.brb_scene()
+            if scene and active == scene:
+                if not self.brb_return or self.brb_return not in self.session.scenes:
+                    self.show_page("Scenes")
+                    self.flash("Pick the scene to go back to", AMBER)
+                    return
+                self.switch_to_scene(self.brb_return)
+                return
+            created = not scene
+            if created:
+                scene = "BRB"
+                self.session.client.create_scene(scene)
+            self.brb_return = active
+            try:
+                self.add_brb_screen(scene, created)
+            except Exception as exc:          # the switch matters more than the screen
+                self.flash("BRB screen not added: {}".format(exc), AMBER, 8000)
+            if created:
+                self.refresh_scenes()
+        except Exception as exc:
+            self.on_obs_error(exc)
+            return
+        self.switch_to_scene(scene)
+
+    def add_brb_screen(self, scene, new_scene):
+        """Put the FoxDen BRB screen on top of the BRB scene, once. If you hide or delete it later, it stays that way."""
+        settings = self.cfg["settings"]
+        page = Path(PAGES_DIR) / self.BRB_PAGE
+        if not page.is_file() or (settings.get("brb_screen_added") and not new_scene):
+            return
+        client = self.session.client
+        if not any(i["sourceName"] == self.BRB_SOURCE for i in client.get_scene_item_list(scene).scene_items):
+            video = client.get_video_settings()
+            if any(i["inputName"] == self.BRB_SOURCE for i in client.get_input_list().inputs):
+                item = client.create_scene_item(scene, self.BRB_SOURCE, True).scene_item_id
+            else:
+                item = client.create_input(scene, self.BRB_SOURCE, "browser_source",
+                                           {"url": page.as_uri(), "width": 1920, "height": 1080,
+                                            "is_local_file": False}, True).scene_item_id
+            client.set_scene_item_transform(scene, item, {
+                "positionX": 0, "positionY": 0, "boundsType": "OBS_BOUNDS_SCALE_INNER", "boundsAlignment": 0,
+                "boundsWidth": video.base_width, "boundsHeight": video.base_height})
+        settings["brb_screen_added"] = True
+        self.save_cfg()
 
     def remember_toggled(self):
         self.cfg["settings"]["remember_password"] = bool(self.remember_var.get())
