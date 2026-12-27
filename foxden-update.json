@@ -1,14 +1,14 @@
 {
-  "version": "0.2.29.0",
+  "version": "0.2.30.0",
   "notes": [
-    "New BRB button at the top: one press for Be Right Back, press I'm back to return",
-    "A wide FoxDen Be Right Back screen is put on your BRB scene the first time you press it"
+    "TikTok screens are always vertical (9:16) now",
+    "Screens without their own tall design get a tall FoxDen screen with the same title and countdown"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/e62fdb709cffd90d1011501da9d1a6974ab53d4d/switcher.pyw",
-      "sha256": "c5e3aae512487a8634d1ff0b18fa081ef40839e8607423a2ea2c4548943bafef"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d660c9bd8ea8c1e3f874e8feba028463eb72cfa2/switcher.pyw",
+      "sha256": "9ba5f065e72da0c65d3f13dbfb671274d80926cac6c1cf7fc136e7a8a6f0d2df"
     },
     {
       "path": "overlays/metro_2033_soon.html",
@@ -44,6 +44,11 @@
       "path": "overlays/brb.html",
       "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/e62fdb709cffd90d1011501da9d1a6974ab53d4d/overlays/brb.html",
       "sha256": "b3bf9d302d3327724cd807de1e6c43c4f65a3809e7bc62cbc39ffbae6ba33117"
+    },
+    {
+      "path": "overlays/tall/any_screen.html",
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d660c9bd8ea8c1e3f874e8feba028463eb72cfa2/overlays/tall/any_screen.html",
+      "sha256": "8a65342c8cf399525ced5149e2fc42c500eccf313992be13bdf321093c5e0e8c"
     }
   ]
 }
