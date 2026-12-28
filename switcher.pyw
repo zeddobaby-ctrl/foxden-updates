@@ -70,7 +70,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.30.0"
+VERSION = "0.2.31.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -3973,9 +3973,10 @@ TIKTOK_VIEW_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Fo
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent}
-#screen{position:fixed;inset:0;display:none;background:radial-gradient(circle at 50% 40%,#2f1a4f,#120b1a 75%)}
-#stage{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:min(100vw,56.25vh);height:min(100vh,177.78vw)}
-#stage>*{position:absolute;inset:0;width:100%;height:100%;border:0;object-fit:cover}
+#screen{position:fixed;top:0;left:0;width:100%;height:100%;display:none;background:radial-gradient(circle at 50% 40%,#2f1a4f,#120b1a 75%)}
+#stage{position:absolute;left:0;top:0;width:100%;height:100%}
+#stage>*{position:absolute;top:0;left:0;width:100%;height:100%;border:0;object-fit:cover}
+#check{position:fixed;left:2%;top:2%;z-index:9;display:none;padding:12px;background:#9B4DFF;color:#fff;font:bold 24px sans-serif}
 .card{display:flex;flex-direction:column;align-items:center;justify-content:center;color:#F4EEFB;
  font:700 8vmin Impact,"Bebas Neue",sans-serif;letter-spacing:.4vmin;text-align:center;text-transform:uppercase}
 .card img{width:28vmin;height:28vmin;margin-bottom:4vmin}
@@ -3985,13 +3986,21 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent
 #swipe img{position:absolute;left:50%;top:50%;width:30vmin;height:30vmin;margin:-15vmin;transform:skewX(14deg)}
 #swipe.run{display:block;animation:swipe 1s ease-in-out}
 @keyframes swipe{0%{transform:translateX(-200vw) skewX(-14deg)}42%,58%{transform:translateX(0) skewX(-14deg)}100%{transform:translateX(200vw) skewX(-14deg)}}
-</style></head><body><div id="screen"><div id="stage"></div></div><div id="swipe"><img src="/fox.png" alt=""></div>
+</style></head><body><div id="screen"><div id="stage"></div></div><div id="swipe"><img src="/fox.png" alt=""></div><div id="check">FoxDen link loaded</div>
 <script>
 var box=document.getElementById("screen"),stage=document.getElementById("stage"),swipe=document.getElementById("swipe");
 var seq=null,shown="",misses=0,ver=null;
+// LIVE Studio draws the source with an older browser than its preview: stick to long-supported features.
+var check=document.getElementById("check"),checking=/[?&]check/.test(location.search);
+if(checking)check.style.display="block";
+function fit(){                      // the biggest centred 9:16 box in whatever size the source is
+ var W=window.innerWidth,H=window.innerHeight,w=Math.min(W,H*9/16),h=Math.min(H,W*16/9);
+ if(!w||!h)return;
+ stage.style.width=w+"px";stage.style.height=h+"px";stage.style.left=(W-w)/2+"px";stage.style.top=(H-h)/2+"px"}
+window.addEventListener("resize",fit);
 function el(tag,attrs){var e=document.createElement(tag);for(var k in attrs)e.setAttribute(k,attrs[k]);return e}
 function draw(s){
- stage.textContent="";
+ stage.textContent="";fit();
  var tall=!!s.tall;
  box.style.display=s.cover?"block":"none";
  if(!s.cover)return;
@@ -4010,9 +4019,15 @@ function apply(s){
  else if(next!==shown){shown=next;draw(s)}
 }
 function poll(){
- fetch("/state",{cache:"no-store",signal:AbortSignal.timeout(2000)}).then(function(r){return r.json()}).then(function(s){misses=0;apply(s)})
- .catch(function(){if(++misses===8){seq=null;shown="";draw({cover:false})}})   // app closed: never hide the game
- .then(function(){setTimeout(poll,200)});
+ var x=new XMLHttpRequest();
+ x.open("GET","/state?t="+Date.now());x.timeout=2000;
+ x.onloadend=function(){
+  try{var s=JSON.parse(x.responseText);misses=0;apply(s);
+   if(checking)check.textContent="Connected. Screen "+(s.cover?"ON":"off")+", "+window.innerWidth+" x "+window.innerHeight}
+  catch(e){if(checking)check.textContent="No answer from the app: "+e.message;
+   if(++misses===8){seq=null;shown="";draw({cover:false})}}   // app closed: never hide the game
+  setTimeout(poll,200)};
+ x.send();
 }
 swipe.addEventListener("animationend",function(){swipe.classList.remove("run")});
 poll();
