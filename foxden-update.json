@@ -1,14 +1,13 @@
 {
-  "version": "0.2.30.0",
+  "version": "0.2.31.0",
   "notes": [
-    "TikTok screens are always vertical (9:16) now",
-    "Screens without their own tall design get a tall FoxDen screen with the same title and countdown"
+    "Fix for TikTok screens staying blank on TikTok LIVE Studio's picture"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d660c9bd8ea8c1e3f874e8feba028463eb72cfa2/switcher.pyw",
-      "sha256": "9ba5f065e72da0c65d3f13dbfb671274d80926cac6c1cf7fc136e7a8a6f0d2df"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d1ca73c6f49e0df668ffa6b623b4ac666aa26aa2/switcher.pyw",
+      "sha256": "dbb7ffe8a3e1c22c67292e6308c50747c8364559615115c189314af37a2b11c3"
     },
     {
       "path": "overlays/metro_2033_soon.html",
