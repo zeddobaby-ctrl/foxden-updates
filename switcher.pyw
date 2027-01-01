@@ -70,7 +70,7 @@ TICK_MS = 1500              # how often the app checks OBS (connection + active 
 RECONNECT_EVERY = 3         # try to reconnect every N ticks (about 4.5 seconds)
 MAX_RECONNECT_TRIES = 65    # about 5 minutes, then it stops and says so
 SINGLE_INSTANCE_PORT = 47855  # loopback-only
-VERSION = "0.2.31.0"
+VERSION = "0.2.32.0"
 # Built-in update source: the app checks this by itself, so nobody has to paste a link.
 DEFAULT_UPDATE_URL = "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/main/foxden-update.json"
 # FoxDen App Kit (stream apps): downloaded from the same repo, installed next to this app by default
@@ -3945,6 +3945,7 @@ class ScreenState:
         self.seq, self.scene, self.cover, self.layers, self.card = 0, "", False, [], ""
         self.tall = None
         self.test_until = 0.0
+        self.reaction, self.reaction_id, self.reaction_until = None, 0, 0.0
         self.closed = False      # sharing turned off: viewers still connected must show the game
 
     def set(self, scene, cover, layers, tall=None):
@@ -3958,15 +3959,23 @@ class ScreenState:
         with self.lock:
             self.test_until = time.monotonic() + seconds
 
+    def react(self, url, seconds=9):
+        """Show a fox reaction over whatever TikTok has now; None takes it away."""
+        with self.lock:
+            self.reaction_id += 1
+            self.reaction = {"id": self.reaction_id, "url": url} if url else None
+            self.reaction_until = time.monotonic() + seconds
+
     def snapshot(self):
         with self.lock:
             if self.closed:
                 return {"seq": self.seq, "cover": False, "layers": [], "card": ""}
+            react = self.reaction if time.monotonic() < self.reaction_until else None
             if time.monotonic() < self.test_until:
-                return {"seq": "test", "cover": True, "layers": [], "card": "TikTok screen test"}
+                return {"seq": "test", "cover": True, "layers": [], "card": "TikTok screen test", "react": react}
             return {"seq": self.seq, "cover": self.cover, "layers": self.layers if self.cover else [],
                     "card": self.card if self.cover else "", "tall": self.tall if self.cover else None,
-                    "v": VERSION}
+                    "react": react, "v": VERSION}
 
 
 TIKTOK_VIEW_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>FoxDen TikTok screens</title>
@@ -3982,7 +3991,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent
 .card img{width:28vmin;height:28vmin;margin-bottom:4vmin}
 .card i{width:30vmin;height:1vmin;margin-top:3vmin;background:linear-gradient(90deg,#F2793A,#9B4DFF)}
 #swipe{position:fixed;top:0;bottom:0;left:-25vw;width:150vw;display:none;background:#1a0e26;transform:translateX(-200vw) skewX(-14deg);
- box-shadow:0 0 0 2.5vw #9B4DFF,0 0 0 5vw #F2793A}
+ box-shadow:0 0 0 2.5vw #9B4DFF,0 0 0 5vw #F2793A;z-index:2}
+#react{position:absolute;width:1920px;height:1080px;border:0;background:transparent;transform-origin:0 0;z-index:1}
 #swipe img{position:absolute;left:50%;top:50%;width:30vmin;height:30vmin;margin:-15vmin;transform:skewX(14deg)}
 #swipe.run{display:block;animation:swipe 1s ease-in-out}
 @keyframes swipe{0%{transform:translateX(-200vw) skewX(-14deg)}42%,58%{transform:translateX(0) skewX(-14deg)}100%{transform:translateX(200vw) skewX(-14deg)}}
@@ -3998,6 +4008,23 @@ function fit(){                      // the biggest centred 9:16 box in whatever
  if(!w||!h)return;
  stage.style.width=w+"px";stage.style.height=h+"px";stage.style.left=(W-w)/2+"px";stage.style.top=(H-h)/2+"px"}
 window.addEventListener("resize",fit);
+// A fox reaction: the 1920 x 1080 page OBS shows, cut to its middle and sat above TikTok's chat.
+var rid=0,fox=null;
+function placeFox(){
+ if(!fox)return;
+ var W=window.innerWidth,H=window.innerHeight,k=Math.min(W,H*9/16)/1000;
+ fox.style.transform="scale("+k+")";fox.style.left=(W-1920*k)/2+"px";fox.style.top=(H*0.78-1080*k)+"px"}
+window.addEventListener("resize",placeFox);
+function react(r){
+ var id=r?r.id:0;
+ if(id===rid)return;
+ rid=id;
+ if(fox){document.body.removeChild(fox);fox=null}
+ if(!r)return;
+ fox=el("iframe",{src:r.url,id:"react",allowtransparency:"true"});
+ fox.onload=function(){try{var d=this.contentDocument,c=d.createElement("style");
+  c.textContent="#stage{top:0;left:0;width:1920px;height:1080px}";d.head.appendChild(c)}catch(e){}};
+ document.body.appendChild(fox);placeFox()}
 function el(tag,attrs){var e=document.createElement(tag);for(var k in attrs)e.setAttribute(k,attrs[k]);return e}
 function draw(s){
  stage.textContent="";fit();
@@ -4013,7 +4040,7 @@ function draw(s){
 function apply(s){
  if(s.v){if(ver&&s.v!==ver)return location.reload();ver=s.v}
  var next=JSON.stringify([s.cover,s.layers,s.card,s.tall]),changed=seq!==null&&s.seq!==seq;
- seq=s.seq;
+ seq=s.seq;react(s.react);
  if(changed){shown=next;swipe.classList.remove("run");void swipe.offsetWidth;swipe.classList.add("run");
   clearTimeout(apply.t);apply.t=setTimeout(function(){draw(s)},500)}
  else if(next!==shown){shown=next;draw(s)}
@@ -4025,7 +4052,7 @@ function poll(){
   try{var s=JSON.parse(x.responseText);misses=0;apply(s);
    if(checking)check.textContent="Connected. Screen "+(s.cover?"ON":"off")+", "+window.innerWidth+" x "+window.innerHeight}
   catch(e){if(checking)check.textContent="No answer from the app: "+e.message;
-   if(++misses===8){seq=null;shown="";draw({cover:false})}}   // app closed: never hide the game
+   if(++misses===8){seq=null;shown="";react(null);draw({cover:false})}}   // app closed: never hide the game
   setTimeout(poll,200)};
  x.send();
 }
@@ -4127,6 +4154,45 @@ def lan_address():
         s.close()
 
 
+FOX_EVENTS = ("raid", "follow", "win")      # reactions that pop up over the stream and leave again
+
+
+def scene_shows(client, scene, source, seen=None, group=False):
+    """Is the source visibly in this scene, directly or inside a scene or group that is in it?"""
+    seen = set() if seen is None else seen
+    seen.add(scene)
+    get = client.get_group_scene_item_list if group else client.get_scene_item_list
+    for item in get(scene).scene_items:
+        if not item.get("sceneItemEnabled", True):
+            continue
+        name = item.get("sourceName")
+        if name == source:
+            return True
+        nested = item.get("isGroup") or item.get("sourceType") == "OBS_SOURCE_TYPE_SCENE"
+        if nested and name not in seen and scene_shows(client, name, source, seen, bool(item.get("isGroup"))):
+            return True
+    return False
+
+
+def put_on_live_scene(client, source):
+    """Make sure the source is on the scene that is live now. Returns the scene's name if it had to change it."""
+    resp = client.get_current_program_scene()
+    scene = getattr(resp, "current_program_scene_name", None) or getattr(resp, "scene_name", "")
+    if not scene or scene_shows(client, scene, source):
+        return ""
+    hidden = [i for i in client.get_scene_item_list(scene).scene_items if i.get("sourceName") == source]
+    if hidden:
+        item = hidden[0]["sceneItemId"]
+        client.set_scene_item_enabled(scene, item, True)
+    else:
+        item = client.create_scene_item(scene, source, True).scene_item_id
+        video = client.get_video_settings()
+        client.set_scene_item_transform(scene, item, {
+            "boundsType": "OBS_BOUNDS_SCALE_INNER", "boundsWidth": video.base_width,
+            "boundsHeight": video.base_height, "positionX": 0, "positionY": 0})
+    return scene
+
+
 class ScreenShare:
     """Runs the server, and follows OBS on its own connection so the swipe lands on time."""
 
@@ -4151,7 +4217,17 @@ class ScreenShare:
             self.server = None
 
     def link(self):
-        return "http://{}:{}/tiktok".format(lan_address(), self.port)
+        # the PC's name, not its number: LIVE Studio refuses the number, and the number can change
+        return "http://{}.local:{}/tiktok".format(socket.gethostname(), self.port)
+
+    def react(self, page_url):
+        """Play on TikTok the fox reaction OBS was just given (the same file:// page and settings)."""
+        parts = urlsplit(page_url)
+        path = url2pathname(parts.path)
+        event = parse_qs(parts.query).get("event", ["hide"])[0]
+        if event not in FOX_EVENTS or not self.files.inside_app(path) or not os.path.isfile(path):
+            return self.state.react(None)
+        self.state.react(self.files.add(path, is_page=True) + "?" + parts.query)
 
     def watch(self):
         client, looked, scene, layers, tall = None, 0.0, "", [], None
@@ -6058,8 +6134,18 @@ class ReactionsPage(ctk.CTkFrame):
             if self.SOURCE not in existing:
                 messagebox.showinfo("Set up first", "Click 'Set up in OBS' at the top of this page first.")
                 return
+            if self.event_of(url) in FOX_EVENTS:
+                try:
+                    added = put_on_live_scene(app.session.client, self.SOURCE)
+                    if added:
+                        done = "{} Added the fox to '{}'.".format(done, added)
+                except Exception:
+                    app.flash("Could not add the fox to your live scene", AMBER, 8000)
             app.session.client.set_input_settings(self.SOURCE, {"url": url, "is_local_file": False}, True)
             self._last_url = url
+            share = app.pages["TikTok Screens"].share
+            if share is not None:
+                share.react(url)
             if "event=raid" in url:
                 self.play_raid_sound()
             if self.event_of(url) not in self.LAUNCH_SAFE_EVENTS:
