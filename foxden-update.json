@@ -1,13 +1,15 @@
 {
-  "version": "0.2.31.0",
+  "version": "0.2.32.0",
   "notes": [
-    "Fix for TikTok screens staying blank on TikTok LIVE Studio's picture"
+    "Raid, Follow and GG put the fox on whichever scene is live",
+    "The same fox shows on the TikTok screen link",
+    "Copy link gives the PC-name address TikTok LIVE Studio accepts"
   ],
   "files": [
     {
       "path": "switcher.pyw",
-      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/d1ca73c6f49e0df668ffa6b623b4ac666aa26aa2/switcher.pyw",
-      "sha256": "dbb7ffe8a3e1c22c67292e6308c50747c8364559615115c189314af37a2b11c3"
+      "url": "https://raw.githubusercontent.com/zeddobaby-ctrl/foxden-updates/a313e1a3d4ae1fb7c4a82b177094cc7cac998fbf/switcher.pyw",
+      "sha256": "2d095ec9434d9a6567cdce1e2f4d2fd2494cb940a63a481ec36b439efa8812f7"
     },
     {
       "path": "overlays/metro_2033_soon.html",
